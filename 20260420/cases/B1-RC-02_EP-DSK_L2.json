@@ -1,0 +1,132 @@
+{
+  "case_id": "B1-RC-02_EP-DSK_L2",
+  "rc_node": {
+    "id": "B1-RC-02",
+    "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-02",
+        "type": "RC",
+        "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-02",
+        "to": "OB-006",
+        "mechanism": "autoanalyze被禁用或触发阈值（autovacuum_analyze_threshold）设置过高，导致表数据发生大量变更后，系统未能自动触发ANALYZE操作，表的统计信息无法及时更新，与实际数据分布产生严重偏差。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-003",
+        "mechanism": "优化器基于严重滞后的统计信息（如行数、数据分布）生成执行计划，错误地低估了中间结果集的大小，导致选择了错误的连接顺序或连接方式（如误用Hash Join），或错误地认为索引扫描成本过高而选择了全表扫描，从而产生性能突变的执行计划。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-024",
+        "mechanism": "错误的执行计划（如大量全表扫描、错误的Hash Join导致中间结果集膨胀）导致查询需要读取和处理远超预期的数据量，产生大量临时文件（temp files）并写入磁盘，同时查询执行时间变长，占用的磁盘空间（特别是临时文件目录和表空间）在短时间内急剧增长，最终触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因autoanalyze配置不当导致统计信息滞后，引发查询计划突变并耗尽磁盘空间",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_analyze_threshold": "1000000",
+        "temp_file_limit": "-1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，显示数据库主节点（Primary）的 `/data` 分区磁盘使用率超过90%阈值。告警显示空间在最近2小时内快速增长。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主节点，首先检查数据库总体空间使用情况和增长最快的对象。",
+        "commands_run": [
+          "df -h /data",
+          "gsql -d postgres -c \"SELECT datname, pg_database_size(oid) FROM pg_database ORDER BY 2 DESC;\"",
+          "gsql -d postgres -c \"SELECT schemaname, tablename, pg_relation_size(schemaname||'.'||tablename) as size FROM dbe_perf.tables WHERE schemaname NOT IN ('pg_catalog', 'dbe_perf') ORDER BY size DESC LIMIT 10;\"",
+          "du -sh /data/gaussdb/data/base/*/pgsql_tmp/* 2>/dev/null | sort -rh | head -5"
+        ],
+        "findings": "发现 `/data/gaussdb/data/base` 下的临时文件目录（pgsql_tmp）占用了超过100GB空间，且仍在增长。数据库总大小正常，但存在大量临时文件。检查 `pg_stat_activity` 发现多个长时间运行的复杂关联查询，其执行计划显示为全表扫描和Hash Join。",
+        "observed_obs": [
+          "OB-002",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "B1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-02：临时文件未清理通常是会话结束或数据库重启后自动清理，但当前会话活跃，非残留文件问题。",
+          "B1-RC-04：检查了相关会话的work_mem设置，虽然不高，但不足以解释为何优化器选择了产生如此巨大中间结果的执行计划。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA怀疑是执行计划问题导致产生了巨大的中间结果。选取一个正在运行的慢查询，获取其执行计划，并与历史正常时期的计划进行对比。同时检查相关表的统计信息新鲜度。",
+        "confirmed_rc": "B1-RC-02",
+        "evidence": "1. 使用 `EXPLAIN (ANALYZE, BUFFERS)` 分析问题查询，发现优化器严重低估了关键大表 `orders` 的行数（估算10万行，实际近2000万行），导致选择了错误的Nested Loop连接，产生了巨大的中间结果集并溢出到磁盘。\n2. 检查统计信息：`SELECT schemaname, tablename, last_analyze, last_autoanalyze, n_mod_since_analyze FROM dbe_perf.tables WHERE tablename = 'orders';` 结果显示 `last_autoanalyze` 为3周前，`n_mod_since_analyze` 高达1500万。\n3. 检查autoanalyze配置：`gsql -c 'SHOW autovacuum_analyze_threshold;'` 显示为 `1000000`。虽然 `n_mod_since_analyze` (1500万) 远超此阈值，但进一步检查发现 `autovacuum_analyze_scale_factor` 默认值为0.1，触发条件为 `阈值 + 表大小*比例因子`。对于上亿行的大表，阈值设置相对过低，但问题在于 `last_autoanalyze` 时间久远，说明可能曾有长时间的事务或锁阻止了autoanalyze执行，或者配置被临时修改过。检查历史参数日志确认 `autovacuum_analyze_threshold` 曾在一周前被误设置为一个极大值（如1000000000），后虽改回，但期间积累了大量变更未分析。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即手动更新关键表的统计信息，并调整autoanalyze配置，同时清理临时文件释放空间。",
+        "actions_taken": [
+          "1. 在业务低峰期，对 `orders` 及相关表执行手动ANALYZE：`gsql -d mydb -c 'ANALYZE VERBOSE orders, order_items;'`",
+          "2. 将 `autovacuum_analyze_threshold` 调整为更合理的值（如500000），并降低 `autovacuum_analyze_scale_factor`（如0.05），以对大表小表都更敏感：`gsql -c 'ALTER SYSTEM SET autovacuum_analyze_threshold TO 500000; ALTER SYSTEM SET autovacuum_analyze_scale_factor TO 0.05;'` 并重载配置。",
+          "3. 终止产生大量临时文件的异常查询会话（在确认可中断后）。",
+          "4. 观察确认新的查询执行计划恢复正常，临时文件不再增长，磁盘空间使用率下降。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

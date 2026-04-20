@@ -1,0 +1,117 @@
+{
+  "case_id": "B3-RC-02_EP-LCK_L1",
+  "rc_node": {
+    "id": "B3-RC-02",
+    "canonical_name": "DDL操作与DML争AccessExclusiveLock"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-02",
+        "type": "RC",
+        "canonical_name": "DDL操作与DML争AccessExclusiveLock",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-02",
+        "to": "OB-010",
+        "mechanism": "业务高峰期，一个长时间运行的DML事务（如大表UPDATE）持有了目标表的RowExclusiveLock。此时，一个在线DDL操作（如ALTER TABLE ADD COLUMN）尝试获取同一表的AccessExclusiveLock，该锁与RowExclusiveLock冲突，导致DDL操作被阻塞，形成锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-011",
+        "mechanism": "在DDL操作等待AccessExclusiveLock期间，另一个并发的DML事务（如DELETE）也尝试获取同一表的RowExclusiveLock。由于GaussDB的锁队列机制，该DELETE事务排在DDL事务之后等待。此时，第一个DML事务（UPDATE）尝试去更新被DELETE事务锁定的另一行数据，形成循环等待，触发死锁检测并记录死锁日志。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务高峰期在线DDL与DML并发导致死锁",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "deadlock_timeout": "1s",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示应用日志中出现大量数据库死锁错误，应用侧报错信息包含 'deadlock detected'。同时，业务反馈部分订单更新操作失败。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查当前锁等待和活跃事务情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, locktype, relation::regclass, mode, granted, fastpath FROM pg_locks WHERE NOT granted;\"",
+          "gsql -d postgres -c \"SELECT pid, state, query, xact_start, query_start FROM pg_stat_activity WHERE state NOT LIKE 'idle' ORDER BY xact_start;\"",
+          "gsql -d postgres -c \"SELECT pg_read_file(pg_current_logfile()) WHERE pg_read_file(pg_current_logfile()) LIKE '%deadlock%' LIMIT 5;\""
+        ],
+        "findings": "1. 发现一个ALTER TABLE orders ADD COLUMN coupon_amount decimal(10,2) DEFAULT 0; 语句处于'active'状态，但已运行超过2分钟，远超平时DDL执行时间。\n2. 锁查询显示该ALTER语句正在等待`orders`表上的`AccessExclusiveLock`。\n3. 同时发现多个UPDATE和DELETE语句也在等待`orders`表上的`RowExclusiveLock`。\n4. 查看数据库日志（$GAUSSLOG/pg_log/），确认近期有死锁记录，涉及进程为上述ALTER、UPDATE和DELETE语句。",
+        "observed_obs": [
+          "OB-010",
+          "OB-011"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-03",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": "B3-RC-03 (锁获取顺序不一致致死锁)：死锁日志分析显示，死锁环涉及三个事务，但根本诱因是其中一个事务（ALTER DDL）在申请高阶锁时被长时间阻塞，而非典型的应用事务间无序加锁。\nB3-RC-01 (长事务未及时提交持锁)：虽然存在长事务（UPDATE），但检查其`xact_start`时间，是在DDL操作开始之后，因此长事务是结果而非死锁的初始原因。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合锁等待链和死锁日志的时间线进行根因分析。",
+        "confirmed_rc": "B3-RC-02",
+        "evidence": "1. 时间线重建：首先，一个业务UPDATE事务(T1)开始并持有`orders`表的`RowExclusiveLock`。\n2. 随后，运维在业务高峰时段执行了在线DDL (T_ALTER)，该操作需要获取同一表的`AccessExclusiveLock`，与T1的锁冲突，因此T_ALTER被阻塞，形成`OB-010`。\n3. 接着，另一个业务DELETE事务(T2)开始，也需要`RowExclusiveLock`，它排在T_ALTER后面等待（因为T_ALTER先申请了更强的锁）。\n4. 最后，T1尝试去更新T2正在处理的行，形成T1->T2->T_ALTER->T1的循环等待，触发死锁检测(`OB-011`)。核心原因是DDL操作在业务高峰期与活跃DML竞争最高级别的表锁。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止死锁环中的事务，并制定DDL操作规范。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(pid);` 终止了死锁环中一个业务事务（T2），系统自动解除了死锁状态。",
+          "与运维团队沟通，立即停止在业务高峰期的在线DDL操作。",
+          "制定变更流程：所有表结构变更需在业务低峰期（如凌晨）进行，并提前使用 `SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%orders%';` 等命令确认目标表无活跃长事务。",
+          "评估并使用`ALTER TABLE ... ADD COLUMN ... NOT NULL DEFAULT ...`的快速加列特性（如果版本支持），以减少锁持有时间。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

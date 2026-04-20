@@ -1,0 +1,131 @@
+{
+  "case_id": "C1-RC-04_EP-QRY_L2",
+  "rc_node": {
+    "id": "C1-RC-04",
+    "canonical_name": "不合理并行查询配置"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-04",
+        "type": "RC",
+        "canonical_name": "不合理并行查询配置",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-04",
+        "to": "OB-016",
+        "mechanism": "并行查询配置参数（如max_parallel_workers_per_gather）设置过高，导致单个查询启动过多并行工作进程，每个进程都消耗CPU资源，使得系统CPU使用率被快速推高。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-017",
+        "mechanism": "大量并行工作进程在CPU上争抢执行时间，导致CPU队列中等待调度的进程数激增，系统负载平均值（load average）因此显著超过物理CPU核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-004",
+        "mechanism": "高系统负载导致CPU调度延迟增加，所有查询（包括并行查询本身和其他并发查询）的指令执行和上下文切换都变慢，最终表现为查询响应时间普遍升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "并行查询配置过高导致CPU过载与查询响应变慢",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示多个核心业务查询的响应时间（P99）较日常基线升高了3-5倍，部分前端请求超时。通过gsql连接到主库，执行简单查询也感觉有明显延迟。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先怀疑是锁等待或慢查询导致。检查pg_stat_activity和锁信息，未发现大量阻塞。随后检查系统资源。",
+        "commands_run": [
+          "top -H -p `head -1 /proc/`pidof gaussdb`/task/`pidof gaussdb`/children`",
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state='active' AND query NOT LIKE '%dbe_perf%' LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid WHERE a.state='active';\""
+        ],
+        "findings": "1. 操作系统层面显示，gaussdb进程的多个子进程CPU使用率都很高，系统整体CPU使用率持续在95%以上。2. 数据库活动会话中，存在多个状态为'active'的查询，其执行计划显示使用了并行扫描（Gather）。3. 未发现显著的锁等待。",
+        "observed_obs": [
+          "OB-016",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01: 锁等待不是主要原因，因为wait_event_type多为NULL或CPU。",
+          "B1-RC-01: 虽然看到并行扫描，但这是执行计划选择的结果，需要进一步分析为何选择并行以及为何消耗如此高CPU。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA深入分析CPU高消耗的源头和并行查询配置。检查系统负载和并行查询参数。",
+        "confirmed_rc": "C1-RC-04",
+        "evidence": "1. 执行 `uptime` 命令，显示 load average 为 48, 45, 42，而服务器物理CPU核心数为16。确认了OB-017。2. 查询数据库并行相关参数：`gsql -d postgres -c 'SHOW max_parallel_workers_per_gather;'` 返回结果为 '16'。3. 结合之前观察到的多个并行查询会话，计算得出：单个复杂查询可能启动最多16个并行工作进程，多个此类查询并发时，产生的进程数远超CPU核心数，导致严重的CPU资源争抢和调度负载。这正是CPU使用率高和负载高的直接原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低并行度以快速恢复，后续根据业务负载和硬件资源进行优化配置。",
+        "actions_taken": [
+          "在业务低峰期，通过gsql动态调整参数：`ALTER SYSTEM SET max_parallel_workers_per_gather TO 4;`",
+          "执行 `SELECT pg_reload_conf();` 使参数生效（部分会话可能需要重连）。",
+          "监控CPU使用率和负载平均值，观察到两者迅速下降至正常水平，查询响应时间恢复。",
+          "制定长期优化方案：根据测试，将 `max_parallel_workers_per_gather` 设置为CPU核心数的1/4，并考虑设置 `parallel_setup_cost` 和 `parallel_tuple_cost` 以更精细地控制优化器选择并行计划的倾向。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,209 @@
+{
+  "case_id": "A5-RC-02_EP-DAT_L4",
+  "rc_node": {
+    "id": "A5-RC-02",
+    "canonical_name": "倒换脚本配置错误"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-02",
+        "type": "RC",
+        "canonical_name": "倒换脚本配置错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "A3-RC-02",
+        "type": "RC",
+        "canonical_name": "备DN同步落后超阈值致接管被拒",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-02",
+        "to": "OB-034",
+        "mechanism": "容灾倒换脚本中错误地将主集群的同步模式从`SYNC`改为了`ASYNC`，导致主库提交事务后无需等待备库确认，主备复制延迟开始累积。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-035",
+        "mechanism": "由于复制延迟持续升高，备库的replay_lsn严重落后于主库的sent_lsn。当主库发生短暂网络抖动时，WAL sender进程因长时间无法收到备库的ACK确认而超时断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-055",
+        "mechanism": "WAL sender断开后，主备复制链路中断。此时主库因硬件故障宕机，CM触发故障切换。备库在启动接管流程前检查自身数据同步状态，发现与旧主的同步差距（replay lag）远超`synchronous_standby_names`中配置的`most_available_sync`阈值，因此拒绝提升为主库。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-041",
+        "mechanism": "由于唯一的备DN拒绝接管，整个数据分片（Shard）没有可用的主节点，导致该分片无法提供读写服务，集群进入不可用状态。"
+      },
+      {
+        "from": "A3-RC-02",
+        "to": "OB-055",
+        "mechanism": "备DN因同步落后超过配置的阈值，在CM发起选主时，其内部状态机判定自身数据不够新，不符合成为新主库的条件，因此主动拒绝接管请求。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-042",
+        "mechanism": "集群进入不可用状态后，CN节点无法连接到可用的DN主节点来处理查询，因此CN开始拒绝新的客户端连接请求，返回连接错误。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-044",
+        "mechanism": "客户端连接被拒绝的告警触发运维人员手动介入，尝试使用`cm_ctl switchover`命令强制切换。但由于备库拒绝接管，CM无法完成选主流程，选主状态一直停留在`starting`阶段。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-048",
+        "mechanism": "在选主流程卡住期间，运维人员为尽快恢复服务，尝试使用`gs_ctl build`命令从旧主的数据目录重建备库。然而，旧主服务器因硬件故障已发生静默数据损坏（Silent Corruption），导致从该数据目录备份中恢复出的数据页存在checksum校验失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA检查了主备节点间的网络监控（如ping、traceroute）和交换机日志，未发现网络中断或丢包率异常。同时，查询`pg_stat_replication`历史记录显示，在延迟升高期间`sent_lsn`和`write_lsn`仍在缓慢增长，说明网络链路并未完全中断，只是同步模式被更改。"
+    },
+    {
+      "wrong_rc_id": "A5-RC-03",
+      "wrong_rc_name": "备集群数据未追齐主集群",
+      "supporting_obs": [
+        "OB-034",
+        "OB-055"
+      ],
+      "refutation_evidence": "DBA检查了容灾演练日志和监控，发现备集群在倒换前最后一次健康检查显示`replay_lsn`与主集群的`flush_lsn`差距在MB级别（通过`select pg_current_wal_flush_lsn(), replay_lsn from pg_stat_get_wal_receiver();`在备库查询），属于可接受范围，并非长期未同步。问题根源是倒换时触发的同步模式变更，而非长期的数据差距。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换脚本配置错误与备库拒接导致集群不可用及数据损坏",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_standby1)",
+        "most_available_sync": "on",
+        "data_replicate_buffer_size": "16MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "在尝试从故障主DN重建备DN时，`gs_ctl build`进程报错退出，日志显示'page verification failed, calculated checksum XXXX but expected YYYY'，提示数据页checksum校验失败。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA首先回顾故障时间线。在checksum错误前，监控系统显示集群曾进入不可用状态，客户端连接全部失败。DBA登录CM服务器查看集群状态。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl check",
+          "tail -100 /var/log/gaussdb/cm/cm_agent.log"
+        ],
+        "findings": "`cm_ctl query`显示其中一个DN分片状态为`Unavailable`，其备DN状态为`Standby`但拒绝提升。CM日志显示多次选主尝试均因备库拒绝而失败。",
+        "observed_obs": [
+          "OB-041",
+          "OB-042",
+          "OB-044",
+          "OB-055"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-03",
+          "A3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过检查网络监控排除)",
+          "A5-RC-03 (通过检查容灾同步日志排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+60m",
+        "description": "DBA深入分析备库拒绝接管的原因。检查备库的`pg_log`，发现大量'WARNING: remote query failed: ERROR: could not connect to the primary server: FATAL: the standby's replication lag exceeds the maximum allowable lag'。这指向同步延迟超阈值。DBA进而审查在集群不可用前执行的容灾倒换演练脚本。",
+        "confirmed_rc": "A5-RC-02, A3-RC-02",
+        "evidence": "1. 在倒换脚本中发现一行命令：`gs_guc reload -Z datanode -N all -I all -c \"synchronous_standby_names='ANY 1(*)'\"`。该命令意图设置通配符，但在GaussDB 6.0中，此语法实际将同步模式降级为了异步(`ASYNC`)，导致主备延迟失去控制。\n2. 查询故障时间点前的`dbe_perf.replication_stat`视图历史快照，确认`sync_state`从`sync`变为了`async`，且`replay_lag`急剧上升至超过`most_available_sync`隐含的阈值（默认约16MB * 缓冲倍数）。\n3. 旧主服务器的硬件诊断日志确认，在宕机前磁盘控制器报告了ECC纠错计数激增，表明存在静默数据损坏，这解释了从旧主备份恢复时出现checksum错误的原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施",
+        "actions_taken": [
+          "1. 从健康的归档日志和基线备份中，使用正确的`gs_basebackup`和`gs_ctl build -b archive_xlog`命令重建受损的DN备库。",
+          "2. 修正容灾倒换脚本，将设置同步模式的命令改为正确的格式：`gs_guc reload -Z datanode -N all -I all -c \\\"synchronous_standby_names='ANY 1(dn_standby1)'\\\"`，并增加配置变更前的检查与回滚步骤。",
+          "3. 更换故障主DN服务器的磁盘硬件。",
+          "4. 在CM配置中明确设置`candidate_standby = on`的DN列表，并优化`synchronous_standby_names`和`most_available_sync`的阈值配置，使其更适应生产环境。",
+          "5. 建立容灾脚本变更的评审与预执行验证流程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

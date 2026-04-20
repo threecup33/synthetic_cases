@@ -1,0 +1,162 @@
+{
+  "case_id": "C1-RC-05_EP-QRY_L3",
+  "rc_node": {
+    "id": "C1-RC-05",
+    "canonical_name": "大量复杂排序/聚合并发执行"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-05",
+        "type": "RC",
+        "canonical_name": "大量复杂排序/聚合并发执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-05",
+        "to": "OB-016",
+        "mechanism": "大量并发执行的复杂排序和聚合操作（如多表JOIN后的ORDER BY、GROUP BY）属于CPU密集型任务，会持续消耗大量CPU周期，导致系统整体CPU使用率飙升并维持在90%以上。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-017",
+        "mechanism": "CPU使用率饱和导致大量进程在CPU运行队列中等待调度，系统负载平均值（load average）因此持续超过物理CPU核心数，反映出系统资源严重过载。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-014",
+        "mechanism": "高系统负载导致线程池中的工作线程处理速度变慢，无法及时完成现有任务并释放线程。新到达的查询请求因没有可用线程而被迫在等待队列中积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-005",
+        "mechanism": "查询请求在队列中等待分配线程的时间显著增加，导致查询从发起到开始执行的时间间隔变长，在外部观察表现为语句长时间处于‘running’状态但无实际进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "语句在队列中等待和在高负载CPU上缓慢执行的累积时间，最终导致从客户端视角观察到的端到端查询响应时间（RT）异常升高，触发应用超时和用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C1-RC-01",
+      "wrong_rc_name": "大量并发全表扫描",
+      "supporting_obs": [
+        "OB-016",
+        "OB-017"
+      ],
+      "refutation_evidence": "通过检查 `dbe_perf.statement` 视图，发现高CPU消耗的SQL语句执行计划中并未出现大量 `Seq Scan`（全表扫描），而是普遍包含 `Sort` 和 `Aggregate` 算子。同时，使用 `gsql -c \"EXPLAIN (ANALYZE, BUFFERS) <高消耗SQL>\"` 确认了执行计划以排序和聚合为主，且 `shared_blks_hit` 比例很高，说明数据大多在内存中，并非全表扫描导致的I/O瓶颈进而引发的CPU等待。"
+    }
+  ],
+  "narrative": {
+    "title": "报表系统上线后数据库CPU过载导致查询超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "500",
+        "thread_pool_attr": "'16,2,64'",
+        "work_mem": "16MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午10点，DBA收到应用团队告警，称新上线的报表系统多个核心查询出现大面积超时，用户无法正常生成报表。通过监控大盘初步查看，发现数据库主节点查询平均响应时间（P99）从平时的200ms飙升至15秒以上。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查数据库整体状态和等待事件。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "top -H -p `head -1 /home/omm/data/coordinator/postmaster.pid`"
+        ],
+        "findings": "`pg_stat_activity` 显示大量查询处于 `active` 状态，但 `wait_event` 多为 `CPU` 或为空，无明显锁等待。`top` 命令显示 `gaussdb` 进程的多个子线程CPU使用率接近100%，系统 `load average` 达到48（机器为32核）。",
+        "observed_obs": [
+          "OB-018",
+          "OB-016",
+          "OB-017"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：初步怀疑是大量全表扫描导致，但检查活跃查询的等待事件并非 `IO` 相关，且后续执行计划分析推翻了此假设。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "为了定位具体消耗CPU的SQL，DBA查询了性能视图并分析了执行计划。同时检查了线程池状态。",
+        "confirmed_rc": "C1-RC-05",
+        "evidence": "1. 查询 `dbe_perf.statement`，按总CPU时间排序：`SELECT query, total_cpu_time, calls FROM dbe_perf.statement ORDER BY total_cpu_time DESC LIMIT 10;`。结果前几名均为涉及多张大表关联、并带有复杂 `GROUP BY ... HAVING ... ORDER BY` 子句的报表查询。\n2. 对其中一条SQL执行 `gsql -c \"EXPLAIN (ANALYZE, COSTS OFF) <SQL>\"`，执行计划显示包含 `Sort` (使用16MB work_mem在内存排序) 和 `HashAggregate` 算子，且实际执行时间中绝大部分消耗在 `Sort` 和 `HashAggregate` 步骤。\n3. 检查线程池状态：`gsql -c \"SELECT * FROM threadpool_status();\"`。结果显示 `waiting_threads` 数量持续增长，达到数十个，而 `total_threads` 已接近配置上限，证实队列积压。\n4. 与应用团队确认，报表系统上线后，多个用户同时触发复杂报表查询，并发数约30+。综合证据表明，根因是大量并发执行的复杂排序和聚合操作耗尽了CPU资源。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和长期优化结合的策略。",
+        "actions_taken": [
+          "1. 【紧急】通过应用侧或数据库资源管理（如有）对报表查询进行限流，降低并发度。",
+          "2. 【优化】与开发团队 review 高消耗SQL，对 `GROUP BY` 和 `ORDER BY` 的列组合创建复合索引，将部分排序聚合操作转化为索引扫描，减少CPU消耗。例如：`CREATE INDEX idx_report_agg ON fact_table(dim_id, date_column);`。",
+          "3. 【调整】在业务低峰期，评估并适当调整 `work_mem` 参数，确保复杂排序能在内存中完成，避免溢出到磁盘（temp files）引入额外I/O延迟。",
+          "4. 【监控】将高CPU消耗的SQL加入日常监控，并考虑使用物化视图预计算部分聚合结果。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

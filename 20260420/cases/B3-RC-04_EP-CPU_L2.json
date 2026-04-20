@@ -1,0 +1,132 @@
+{
+  "case_id": "B3-RC-04_EP-CPU_L2",
+  "rc_node": {
+    "id": "B3-RC-04",
+    "canonical_name": "大批量更新未分批执行"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-04",
+        "type": "RC",
+        "canonical_name": "大批量更新未分批执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-04",
+        "to": "OB-010",
+        "mechanism": "一个未分批的大批量UPDATE语句（例如UPDATE t SET c1=c1+1 WHERE c2>0）会一次性锁定大量行，产生RowExclusiveLock。后续对该表的DML操作（如SELECT FOR UPDATE, UPDATE, DELETE）需要获取相同或冲突的行锁，从而在锁管理器上形成大量等待队列。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-018",
+        "mechanism": "大量会话因等待行锁而被阻塞，状态在pg_stat_activity中显示为'active'，但实际执行时间（query_start）远早于当前时间，且wait_event_type为'Lock'。这些会话虽然被阻塞，但后端进程仍处于活动状态，占用数据库连接和线程池资源。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量活跃的后端进程（包括阻塞者和被阻塞者）持续运行，竞争CPU资源以进行锁管理、WAL日志写入、以及尝试获取锁的循环检查。同时，其他未被阻塞的并发查询也在执行，共同导致系统CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "大批量更新引发行锁竞争导致CPU饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "lockwait_timeout": "20min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续时间超过10分钟。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先使用top命令确认是数据库进程（gaussdb）导致CPU高。随后通过gsql连接数据库，检查当前活动会话。",
+        "commands_run": [
+          "top -c -p `pidof gaussdb`",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, wait_event_type, wait_event, query FROM dbe_perf.session_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid, fastpath FROM pg_locks WHERE pid IN (SELECT pid FROM dbe_perf.session_stat_activity WHERE state != 'idle') AND mode LIKE '%Exclusive%' ORDER BY relation;\"",
+          "gsql -d postgres -c \"SELECT relation::regclass, count(*) as lock_count FROM pg_locks WHERE mode = 'RowExclusiveLock' AND granted GROUP BY relation ORDER BY lock_count DESC LIMIT 5;\""
+        ],
+        "findings": "1. gaussdb进程CPU占用率高达98%。2. pg_stat_activity显示有超过50个会话状态为'active'，其中大部分会话的query_start时间在15分钟前，且wait_event_type为'Lock'，等待的是同一个表't_order'。3. 在pg_locks中发现表't_order'上存在大量已授予的'RowExclusiveLock'，由一个pid为12345的会话持有。该会话正在执行一个UPDATE语句。4. 其他会话正在等待't_order'表上的行锁。",
+        "observed_obs": [
+          "OB-018",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02",
+          "B3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01: 全表扫描通常不会导致如此多会话长时间处于'active'且等待锁的状态。检查pg_stat_statements未发现近期有大量全表扫描的慢查询。",
+          "C1-RC-02: 高并发短查询通常不会导致锁等待事件集中在一个表上，且查询响应时间会普遍升高，而非大量会话长时间挂起。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析持有大量行锁的会话（pid=12345）正在执行的SQL语句。",
+        "confirmed_rc": "B3-RC-04",
+        "evidence": "执行命令 `gsql -d postgres -c \"SELECT query FROM dbe_perf.session_stat_activity WHERE pid = 12345;\"`，发现该会话正在执行：`UPDATE t_order SET status = 'processed' WHERE create_time < '2024-01-01';`。该表有数千万行记录，符合条件的记录约500万行。该UPDATE语句未使用分批（如LIMIT子句或游标），试图一次性更新所有目标行，导致长时间持有数百万行的RowExclusiveLock。这正是引发大规模锁等待（OB-010）和大量活跃会话（OB-018）的根源，进而导致CPU资源被大量用于锁管理和进程调度，最终表现为CPU饱和（OB-016）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "与开发团队沟通后，决定终止该长事务，并优化批量更新逻辑。",
+        "actions_taken": [
+          "1. 使用 `SELECT pg_terminate_backend(12345);` 终止持有锁的长更新会话。",
+          "2. 锁释放后，观察pg_stat_activity中阻塞的会话陆续恢复正常执行，CPU使用率在几分钟内下降至正常水平（~30%）。",
+          "3. 建议应用侧将大批量更新改造为分批执行，例如使用 `UPDATE ... WHERE id IN (SELECT id FROM ... WHERE create_time < '2024-01-01' LIMIT 10000)` 循环执行，并在每批之间短暂提交。",
+          "4. 审查并考虑调整 `lockwait_timeout` 参数，避免单个慢查询过度影响系统。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

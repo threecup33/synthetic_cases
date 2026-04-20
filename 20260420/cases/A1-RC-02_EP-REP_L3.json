@@ -1,0 +1,161 @@
+{
+  "case_id": "A1-RC-02_EP-REP_L3",
+  "rc_node": {
+    "id": "A1-RC-02",
+    "canonical_name": "网络分区致多数派DN失联"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-02",
+        "type": "RC",
+        "canonical_name": "网络分区致多数派DN失联",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-02",
+        "to": "OB-039",
+        "mechanism": "网络分区导致集群内多个DN节点之间无法正常交换心跳包，CM组件连续多次检测不到对端响应，记录心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM（Cluster Manager）根据连续的心跳超时判断这些DN节点已失联，将其状态标记为下线，并更新集群状态视图。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式部署中，当CM检测到超过半数的DN节点下线时，集群无法满足多数派（quorum）要求，CM会触发保护机制，将整个集群状态置为不可用，阻止新的读写操作。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-035",
+        "mechanism": "集群进入不可用状态后，主DN上的WAL sender进程会因集群协调服务（CM）的指令或内部状态异常而主动断开与备DN的连接，停止发送WAL日志。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-034",
+        "mechanism": "WAL sender进程断开导致主库产生的WAL日志无法传输到备库，备库的replay_lsn停滞不前，而主库的sent_lsn持续增长，表现为复制延迟持续升高直至无限大。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-041"
+      ],
+      "refutation_evidence": "通过gsql连接到尚可访问的CN节点，查询dbe_perf.session_memory_detail和dbe_perf.memory_node_detail视图，发现各DN节点的内存使用率（process_memory, shared_memory）均在正常水位（<70%），且无OOM Killer触发的系统日志。同时，检查pg_log中故障时间点附近的日志，未发现‘memory is temporarily unavailable’或‘out of memory’等内存不足的错误信息。排除了内存突增导致进程崩溃或CM主动驱逐节点的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因网络分区导致多数派DN失联引发复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "wal_sender_timeout": "60s",
+        "replconninfo1": "localhost:26001 localhost:26002"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示生产集群的多个业务备库复制延迟（replay_lag）持续升高，已超过10分钟。同时，应用侧反馈部分查询超时。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接主CN，检查复制状态和集群健康度。发现连接缓慢，部分查询超时。执行cm_ctl query命令查看集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pg_stat_replication;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "1. pg_stat_replication中部分WAL sender进程state为‘startup’或直接消失。2. cm_ctl query结果显示集群状态为‘Unavailable’，且3个DN节点（DN1, DN3, DN4）状态显示为‘Down’。",
+        "observed_obs": [
+          "OB-035",
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01：通过检查内存视图和日志，未发现内存异常。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "排除内存问题后，重点转向网络和节点间通信。登录到CM主节点和状态为Down的DN节点，检查网络连通性和CM日志。",
+        "confirmed_rc": "A1-RC-02",
+        "evidence": "1. 在CM主节点执行`ping`和`telnet`到DN1、DN3、DN4的CM端口均失败，但到其他DN节点正常。2. 检查`/var/log/cm/cm_agent.log`，发现大量错误日志：‘[FATAL] connect to agent on node DN1 port %port failed, detail: Connection timed out’。3. 进一步检查机房网络设备日志，确认在故障时间点，连接DN1、DN3、DN4所在机架的核心交换机的一个光纤模块出现故障，导致该区域网络分区。网络分区使得这三个DN节点与集群其他节点（包括CM主节点和多数派DN）失联，构成多数派故障。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络硬件，恢复集群服务。",
+        "actions_taken": [
+          "1. 联系网络团队更换故障的光纤模块。",
+          "2. 网络恢复后，在CM主节点使用`cm_ctl start -n DN1,DN3,DN4`命令逐个启动下线的DN节点。",
+          "3. 启动后，使用`cm_ctl switchover`或等待集群自动同步，恢复主备复制关系。",
+          "4. 验证`cm_ctl query`集群状态恢复为‘Normal’，并通过`gsql`检查`pg_stat_replication`确认复制延迟已消除。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,121 @@
+{
+  "case_id": "A3-RC-01_EP-REP_L1",
+  "rc_node": {
+    "id": "A3-RC-01",
+    "canonical_name": "网络抖动致选主超时"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-01",
+        "type": "RC",
+        "canonical_name": "网络抖动致选主超时",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-01",
+        "to": "OB-044",
+        "mechanism": "集群管理组件（CM）在检测到主DN异常后，启动选主流程。但由于网络间歇性丢包和延迟，各DN节点间的选主投票报文（如心跳、仲裁信息）无法在规定时间内可靠送达，导致选主流程反复超时，无法选出新的主DN。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-034",
+        "mechanism": "选主流程长时间无法完成，导致整个DN组（主备）处于无主状态。备DN因没有有效的主DN可连接，WAL接收进程（walreceiver）无法建立连接或持续断开，导致备库无法接收和应用新的WAL日志，复制延迟（sent_lsn与replay_lsn的差值）持续线性增长。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络抖动导致DN选主超时，引发主备复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "cmserver_heartbeat_timeout": "10s",
+        "cmserver_demote_delay_timeout": "30s",
+        "replconninfo1": "localhost='192.168.1.11' localport=26001 remotehost='192.168.1.12' remoteport=26001"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示某业务库的DN组（dn_6001_6002）主备复制延迟持续升高，已超过10分钟，且延迟量（sent_lsn - replay_lsn）仍在不断增长。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录OM管理节点，首先检查复制状态和集群状态。",
+        "commands_run": [
+          "gsql -p 25308 -d postgres -c \"SELECT * FROM dbe_perf.gs_stat_replication WHERE application_name LIKE '%6001%';\"",
+          "cm_ctl query -Cvid all",
+          "cm_ctl query -Cvs"
+        ],
+        "findings": "1. gs_stat_replication查询显示，备DN（6002）的state为'catchup'，但sent_lsn与replay_lsn差值巨大且sent_lsn长时间未更新。2. cm_ctl查询显示，DN实例6001和6002的状态均为'Unknown'，且集群状态为'Unavailable'。这超出了仅复制延迟问题的范畴。",
+        "observed_obs": [
+          "OB-034",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "A3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01（网络带宽不足）：检查网络监控，该时段内DN间网络带宽利用率低于30%。",
+          "E1-RC-02（备库I/O能力不足）：检查备DN（6002）的磁盘I/O监控，await和utilization指标正常。",
+          "A3-RC-02（备DN同步落后超阈值致接管被拒）：当前问题是整个DN组无主，并非备DN拒绝接管。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入检查CM日志和网络状况，定位根本原因。",
+        "confirmed_rc": "A3-RC-01",
+        "evidence": "1. 查看CM日志（/var/log/cm/cm_agent-*.log），发现大量关于与DN实例6001、6002心跳超时的记录，且触发了多次'Demoting the primary DN'的日志，但紧接着是'Wait for promote timeout'。这表明CM尝试降级原主并启动选主，但选主未成功。2. 同时在CM Server日志中发现选主投票报文丢失的警告。3. 联系网络团队核查，确认在告警时段，承载DN节点间流量的物理交换机存在短暂的端口闪断和报文重传率飙升，与CM日志中的超时时间点完全吻合。网络抖动导致选主必需的共识通信无法完成。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络问题，并手动干预恢复集群。",
+        "actions_taken": [
+          "网络团队修复交换机故障端口。",
+          "确认网络稳定后，通过cm_ctl手动指定一个DN为主节点：`cm_ctl switchover -D /gaussdb/data/dn6001 -v`。",
+          "切换成功后，验证集群状态恢复为Normal，主备复制延迟迅速追平。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

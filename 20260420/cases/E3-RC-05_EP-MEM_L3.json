@@ -1,0 +1,165 @@
+{
+  "case_id": "E3-RC-05_EP-MEM_L3",
+  "rc_node": {
+    "id": "E3-RC-05",
+    "canonical_name": "运维账号权限不足"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-05",
+        "type": "RC",
+        "canonical_name": "运维账号权限不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-05",
+        "to": "OB-005",
+        "mechanism": "运维人员使用权限不足的账号执行`VACUUM FULL`，该操作需要AccessExclusiveLock，但账号无权限获取该锁，导致SQL语句在获取锁阶段长时间等待，表现为语句长时间running无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-018",
+        "mechanism": "`VACUUM FULL`语句因等待锁而长时间处于active状态，阻塞了后续其他需要清理锁的autovacuum worker进程，导致大量autovacuum worker进程堆积在`pg_stat_activity`视图中，显示为大量active查询。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-015",
+        "mechanism": "每个活跃的autovacuum worker进程都占用一个数据库连接/线程。大量因锁等待而堆积的autovacuum worker进程持续占用线程资源，导致数据库活跃线程数迅速达到`max_connections`配置上限，新连接无法建立。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-020",
+        "mechanism": "活跃线程数达到上限后，系统无法创建新的进程来处理内存回收等任务。同时，大量已存在的进程因等待锁而持续占用内存且无法释放。当物理内存被占满后，操作系统开始将内存页交换到swap分区，导致swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-019",
+        "mechanism": "swap的频繁读写严重拖慢系统性能，但内存需求仍在增长（如新的查询尝试分配work_mem）。当物理内存和swap空间均被严重消耗时，Linux内核的OOM Killer被触发，选择并终止占用内存大的进程（如某个GaussDB的backend进程）以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E3-RC-01",
+      "wrong_rc_name": "前置环境条件检查未通过",
+      "supporting_obs": [
+        "OB-005",
+        "OB-018"
+      ],
+      "refutation_evidence": "DBA检查了运维脚本的前置检查日志，确认磁盘空间、内存阈值、版本号等检查均通过。同时，通过`gsql -d postgres -U omm -c \"SELECT * FROM dbe_perf.session_stat WHERE query LIKE '%VACUUM%'\"`查询，发现失败的`VACUUM FULL`操作是由一个普通运维账号`op_user`发起的，而非脚本中预设的具有高权限的`omm`用户，排除了环境检查失败导致脚本中止的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "权限不足的VACUUM FULL操作引发锁等待链式反应最终触发OOM",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "autovacuum_max_workers": "10",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警：主机物理内存使用率超过95%，swap使用率在5分钟内从10%飙升到80%，随后告警升级，检测到OOM Killer事件，一个GaussDB的backend进程被终止。应用侧报告部分查询超时。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主机，首先确认OOM事件。使用`free -h`和`dmesg | tail -20`确认了swap激增和OOM Killer日志。然后连接数据库检查当前状态。",
+        "commands_run": [
+          "gsql -d postgres -U omm -c \"SELECT count(*), state FROM pg_stat_activity GROUP BY state;\"",
+          "gsql -d postgres -U omm -c \"SELECT datname, usename, query, state, wait_event_type, wait_event FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start;\"",
+          "gsql -d postgres -U omm -c \"SHOW max_connections;\""
+        ],
+        "findings": "发现数据库活跃连接数(`active`状态)高达950+，接近`max_connections=1000`的上限。其中大量查询是`autovacuum: VACUUM`，且`wait_event_type`为`Lock`。同时发现一条由用户`op_user`发起的`VACUUM FULL public.big_table`语句已运行超过1小时，状态为`active`，也在等待锁。",
+        "observed_obs": [
+          "OB-018",
+          "OB-015",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "E3-RC-01",
+          "B3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E3-RC-01 (被red_herring部分证据排除)",
+          "B3-RC-02 (DDL与DML争锁是表象，但根本原因是权限不足的账号发起了需要高锁的DDL)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA深入分析`VACUUM FULL`卡住的原因。检查该操作的锁等待情况，并验证执行账号的权限。",
+        "confirmed_rc": "E3-RC-05",
+        "evidence": "执行`gsql -d postgres -U omm -c \"SELECT pg_blocking_pids(pid) FROM pg_stat_activity WHERE query LIKE '%VACUUM FULL%big_table%';\"`发现该语句没有被其他PID阻塞。进一步检查权限：`gsql -d postgres -U omm -c \"\\du op_user\"` 并对比`VACUUM FULL`所需权限。发现`op_user`仅有表的`SELECT, INSERT, UPDATE, DELETE`权限，但缺少执行`VACUUM FULL`（需要成为表所有者或具有超级用户权限）所需的权限。该账号通过运维平台执行清理任务时，配置错误使用了低权限账号。由于权限不足，其`VACUUM FULL`请求在内部获取`AccessExclusiveLock`时失败并进入等待，但未向客户端返回明确的权限错误，而是表现为无限期等待锁，从而引发了后续的连锁反应。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止问题会话，修正权限配置，并临时增加资源缓解问题。",
+        "actions_taken": [
+          "1. 使用`omm`账号执行`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'op_user' AND query LIKE '%VACUUM FULL%';`，终止卡住的`VACUUM FULL`会话。",
+          "2. 锁被释放后，堆积的autovacuum worker进程得以继续执行，活跃连接数逐渐下降。",
+          "3. 修改运维平台任务配置，将执行`VACUUM FULL`等高风险DDL操作的账号从`op_user`更正为具有适当权限（如表所有者）的专用运维账号。",
+          "4. 为`op_user`账号明确禁止执行`VACUUM FULL`命令，或将其从相关运维角色中移除。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

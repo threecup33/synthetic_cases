@@ -1,0 +1,120 @@
+{
+  "case_id": "B4-RC-04_EP-CPU_L1",
+  "rc_node": {
+    "id": "B4-RC-04",
+    "canonical_name": "连接数超过线程池容量"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-04",
+        "type": "RC",
+        "canonical_name": "连接数超过线程池容量",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-04",
+        "to": "OB-015",
+        "mechanism": "应用层连接池配置不当，导致并发连接请求数持续超过数据库线程池的`thread_pool_attr`配置上限。新连接无法立即分配到工作线程，只能在操作系统层面排队等待，表现为活跃线程数达到配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-016",
+        "mechanism": "由于活跃线程数已达上限，大量已建立的连接在有限的线程池内并发执行查询。这些查询（包括大量短查询）在CPU上激烈争抢时间片，导致系统上下文切换开销剧增，CPU资源被大量消耗在调度而非有效计算上，整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "应用连接池配置不当导致线程池饱和引发CPU告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_attr": "'16, 2, (nobind)'",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示主库节点CPU使用率持续超过95%，持续10分钟。通过`top`命令确认，`gaussdb`进程的CPU占用率极高。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库，首先怀疑是慢查询或锁等待导致CPU堆积。使用gsql连接数据库，查询当前活跃会话和等待事件。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state != 'idle';\"",
+          "gsql -d postgres -c \"SELECT count(*) FROM dbe_perf.session WHERE state = 'active';\"",
+          "gsql -d postgres -c \"SHOW thread_pool_attr;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status;\""
+        ],
+        "findings": "1. 发现大量`active`状态的会话，但`wait_event`多为`CPU`或`None`，无明显锁等待。2. 活跃会话数高达480个。3. `thread_pool_attr`配置为`'16, 2, (nobind)'`，表示线程池大小为16个组，每组2个线程，共32个工作线程。4. `thread_wait_status`视图显示几乎所有工作线程状态均为`working`，且`total_wait_time`很低，说明线程都在忙碌执行。",
+        "observed_obs": [
+          "OB-015",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02 (高并发短查询CPU争抢)：虽然现象符合，但进一步检查应用日志发现，同一时段应用发起的连接数远超平时，且连接建立后立即执行简单查询。问题的源头是连接数激增，而非单纯的查询并发度高。",
+          "B4-RC-01 (线程池大小配置不足)：线程池配置为32个，对于常规业务负载是足够的。但当前活跃连接数（480）远超线程池容量，表明问题在于连接数超限，而非线程池静态配置过小。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合应用日志和数据库连接数监控，确认根因。",
+        "confirmed_rc": "B4-RC-04",
+        "evidence": "1. 应用侧监控显示，由于一个定时任务脚本配置错误，其连接池`maxTotal`参数被误设为500，且未设置合理的等待超时。该脚本在告警时段启动，瞬间尝试建立近500个数据库连接。2. 数据库端`max_connections`为5000，未触达上限，但`thread_pool_attr`限制同时工作的线程只有32个。这导致480个活跃连接在32个线程上轮转，引发了极度的CPU调度竞争。使用命令`gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state = 'active';\"`结果与之前一致，证实了连接数远超线程池容量。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急限制异常连接源，并优化应用配置。",
+        "actions_taken": [
+          "紧急联系应用团队，停止配置错误的定时任务脚本。",
+          "在数据库的`pg_hba.conf`中临时限制该应用服务器的连接数（通过修改规则或使用`reject`方法）。",
+          "指导应用团队修正连接池配置，将`maxTotal`调整至合理范围（如50），并设置`maxWaitMillis`（连接获取超时时间）。",
+          "建议对数据库线程池配置`thread_pool_attr`进行评估，但指出根本原因在于应用连接管理，而非数据库线程池过小。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

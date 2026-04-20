@@ -1,0 +1,222 @@
+{
+  "case_id": "C3-RC-04_EP-CLU_L4",
+  "rc_node": {
+    "id": "C3-RC-04",
+    "canonical_name": "备份文件未定期清理"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-04",
+        "type": "RC",
+        "canonical_name": "备份文件未定期清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "C3-RC-05",
+        "type": "RC",
+        "canonical_name": "日志文件无限增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-04",
+        "to": "OB-024",
+        "mechanism": "备份脚本未配置清理策略，导致备份目录下累积了大量历史备份文件，持续占用磁盘空间，最终使数据盘使用率超过95%的告警阈值。"
+      },
+      {
+        "from": "C3-RC-05",
+        "to": "OB-025",
+        "mechanism": "日志轮转配置错误（log_rotation_size设置过大），导致pg_log目录下的日志文件无限增长，持续占用磁盘空间，加剧了磁盘使用率上升。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-004",
+        "mechanism": "磁盘空间不足导致数据库进程在写入数据文件或WAL日志时，I/O操作需要等待可用空间或进行空间回收，磁盘I/O等待时间增加，进而导致查询响应时间升高。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-005",
+        "mechanism": "磁盘空间接近耗尽，数据库后台进程（如checkpointer、bgwriter）和用户事务在执行需要磁盘写入的操作时被阻塞，表现为语句长时间处于running状态但无进展。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-042",
+        "mechanism": "数据库内部因磁盘空间问题出现性能严重下降和进程阻塞，导致新的客户端连接请求无法被正常处理和响应，gsql连接返回超时或拒绝连接错误。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-042",
+        "mechanism": "大量活跃会话因等待I/O而挂起，消耗了所有可用连接槽位，导致新的连接请求无法建立，客户端连接全部被拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "集群管理器（CM）检测到主DN无法接受任何新的客户端连接，且内部健康检查也失败，判定该DN故障。由于是单主备架构，备DN因同步延迟或配置问题未能及时接管，CM将整个集群状态标记为不可用（Unavailable）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-025",
+        "OB-024"
+      ],
+      "refutation_evidence": "检查归档状态：使用 gsql 连接数据库，查询 `SELECT * FROM pg_stat_archiver;`，发现 `last_archived_time` 是最新的，`failed_count` 为0。同时检查 `archive_command` 配置和归档目标目录，确认WAL文件已被正常归档和清理，归档进程未阻塞。因此WAL目录增长并非由于归档失败。"
+    },
+    {
+      "wrong_rc_id": "C3-RC-02",
+      "wrong_rc_name": "大量临时文件未清理",
+      "supporting_obs": [
+        "OB-024",
+        "OB-004"
+      ],
+      "refutation_evidence": "检查临时文件目录：登录数据库节点，检查 `$GAUSSLOG/pg_tmp*` 和 `$GAUSSDATA/base/pgsql_tmp` 目录。使用 `du -sh` 命令发现其总大小仅几百MB，与已占用的数百GB磁盘空间相比微不足道。同时查询 `dbe_perf.session_stat_activity` 未发现大量正在执行排序/哈希的会话。排除了临时文件堆积导致磁盘满的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "备份与日志文件堆积致磁盘耗尽引发集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "数据目录": "/gaussdb/data/dn1",
+        "备份目录": "/gaussdb/backup",
+        "日志目录": "/gaussdb/data/dn1/pg_log"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：GaussDB集群状态变为'不可用'。DBA尝试使用gsql连接数据库，均返回'connection refused'或超时错误。CM管理界面显示集群状态为'Unavailable'，主DN状态为'Down'。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先通过SSH登录主数据库节点，检查数据库进程状态。使用 `cm_ctl query` 确认CM认为主DN异常。尝试手动启动主DN进程：`gs_ctl start -D /gaussdb/data/dn1 -Z single_node`，启动失败，日志中提示 'No space left on device'。",
+        "commands_run": [
+          "cm_ctl query",
+          "gs_ctl start -D /gaussdb/data/dn1 -Z single_node",
+          "tail -n 50 /gaussdb/data/dn1/pg_log/postgresql-*.log"
+        ],
+        "findings": "数据库启动失败，直接原因为磁盘空间不足。检查磁盘使用率：`df -h /gaussdb`，发现 `/gaussdb` 挂载点使用率已达99%。",
+        "observed_obs": [
+          "OB-024"
+        ],
+        "hypotheses_considered": [],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "需要定位是哪个目录或文件占用了大量空间。使用 `du -sh /gaussdb/*` 和 `du -sh /gaussdb/data/dn1/*` 进行逐层分析。发现 `/gaussdb/backup` 目录占用约400GB，`/gaussdb/data/dn1/pg_log` 目录占用约150GB，两者合计已远超磁盘容量。同时，业务反馈最近几天部分复杂查询变慢，应用有超时。",
+        "commands_run": [
+          "du -sh /gaussdb/*",
+          "du -sh /gaussdb/data/dn1/*",
+          "gsql -d postgres -c \"SELECT pg_database_size('my_db');\"",
+          "gsql -d postgres -c \"SELECT schemaname, tablename, pg_total_relation_size(schemaname||'.'||tablename) FROM pg_tables WHERE schemaname NOT LIKE 'pg_%' AND schemaname != 'information_schema' ORDER BY 3 DESC LIMIT 5;\""
+        ],
+        "findings": "备份目录存在大量以日期命名的 `.tar.gz` 文件，时间跨度超过半年，显然未定期清理。pg_log目录下日志文件体积巨大，单个文件超过1GB，且数量众多。数据库实际数据文件大小（`pg_database_size`）正常，未发生突增。业务查询变慢与磁盘I/O等待有关。",
+        "observed_obs": [
+          "OB-025",
+          "OB-027",
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-02",
+          "C3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01 (通过检查归档状态排除)",
+          "C3-RC-02 (通过检查临时文件目录大小排除)",
+          "C3-RC-03 (通过检查表大小排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "深入分析备份和日志配置。检查备份脚本 `crontab -l` 和脚本内容，发现脚本只有备份命令，没有删除过期备份的逻辑。检查数据库日志配置 `cat /gaussdb/data/dn1/postgresql.conf | grep log`，发现 `log_rotation_size = 100MB` 配置正确，但 `log_filename` 模式可能导致旧文件未被覆盖？进一步检查发现，是运维人员错误地将日志轮转的清理脚本移除了，导致旧的 `.log` 和 `.log.csv` 文件一直堆积。",
+        "confirmed_rc": "C3-RC-04, C3-RC-05",
+        "evidence": "1. 备份目录 `/gaussdb/backup` 下存在超过180个历史全量备份文件，最早的为6个月前，总大小约400GB。备份脚本中无 `find /gaussdb/backup -mtime +30 -name \"*.tar.gz\" -delete` 之类的清理命令。2. 日志目录 `/gaussdb/data/dn1/pg_log` 下存在超过1000个日志文件，总大小150GB。经查，原有的日志清理脚本 `/usr/local/bin/clean_old_logs.sh` 已被误删除，导致日志无限累积。这两个独立原因共同耗尽了磁盘空间。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理：立即删除过期的备份文件（保留最近7天）和部分最早的历史日志文件，释放磁盘空间。2. 启动数据库：磁盘空间释放后，使用 `cm_ctl start` 启动集群，恢复服务。3. 修复配置：在备份脚本中添加自动清理过期备份的逻辑（如保留最近30天）。恢复或重新部署日志定期清理脚本（如每日清理7天前的日志）。4. 加强监控：在监控平台中添加对备份目录和日志目录大小的专项监控，设置使用率告警阈值（如80%）。",
+        "actions_taken": [
+          "find /gaussdb/backup -mtime +7 -name \"*.tar.gz\" -exec rm {} \\;",
+          "find /gaussdb/data/dn1/pg_log -mtime +3 -name \"*.log*\" -exec rm {} \\;",
+          "cm_ctl start",
+          "编辑备份cron job，添加清理命令",
+          "部署新的日志清理脚本并加入cron"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,163 @@
+{
+  "case_id": "A4-RC-03_EP-QRY_L3",
+  "rc_node": {
+    "id": "A4-RC-03",
+    "canonical_name": "CN与DN连接中断"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-03",
+        "type": "RC",
+        "canonical_name": "CN与DN连接中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-03",
+        "to": "OB-039",
+        "mechanism": "CN节点与部分DN之间的网络链路中断，导致CN无法通过心跳机制感知这些DN的状态，心跳包连续丢失。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）连续收到CN上报的DN心跳超时告警，达到预设阈值后，CM判定这些DN节点已离线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "由于部分DN被判定下线，集群无法提供完整的数据服务能力，但仍有部分DN可用，因此集群状态从‘正常’切换为‘降级’运行。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-005",
+        "mechanism": "在降级状态下，CN发往已下线DN的查询请求会因无法建立连接或等待响应而长时间挂起，在pg_stat_activity中显示为‘running’状态但无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量查询语句长时间挂起，导致应用端等待超时，整体查询响应时间（P99/P999）出现异常升高，引发用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-01",
+      "wrong_rc_name": "CN进程OOM崩溃",
+      "supporting_obs": [
+        "OB-005",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过 `top` 命令和 `gsql -c \"SELECT pid, query, state FROM dbe_perf.session_statistics WHERE state='active';\"` 检查，发现CN进程（gaussdb）内存占用稳定，无异常增长或崩溃重启迹象。同时，系统日志（/var/log/messages）中未发现OOM Killer杀死gaussdb进程的记录。CN进程本身仍在运行并能接受新连接，只是部分查询卡住，这与OOM导致进程崩溃重启的现象不符。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式集群因CN与DN网络中断导致查询响应飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "'16,128,128'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示核心业务接口P99响应时间从正常的200ms飙升至15秒以上，大量请求超时。通过gsql连接到CN节点，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查CN节点自身状态，排除CN进程问题。然后检查活跃会话和集群状态。",
+        "commands_run": [
+          "top -b -n 1 | grep -E '(gaussdb|PID)'",
+          "gsql -p 25308 -d postgres -c \"SELECT pid, query, state, wait_event, wait_event_type FROM dbe_perf.session_statistics WHERE state='active' ORDER BY query_start;\"",
+          "cm_ctl query -Cvid",
+          "cm_ctl query -cms"
+        ],
+        "findings": "1. CN进程CPU和内存使用率正常，无OOM迹象。2. pg_stat_activity显示大量查询状态为‘active’，wait_event_type为‘Client’或空，但长时间无进展。3. cm_ctl查询显示集群状态为‘Degraded’，并提示DN1和DN2节点状态异常。",
+        "observed_obs": [
+          "OB-005",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (通过进程状态和系统日志排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "聚焦于DN节点异常和CN-DN网络连通性排查。登录CM节点和异常DN所在物理机进行检查。",
+        "confirmed_rc": "A4-RC-03",
+        "evidence": "1. 在CM节点执行 `cm_ctl query -detail`，显示DN1和DN2的‘心跳状态’连续失败，最后状态为‘Unknown’。2. 在CN节点上尝试使用 `gsql -h <DN1_IP> -p <DN_PORT>` 直接连接DN1和DN2，均连接超时。3. 在CN节点执行 `ping <DN1_IP>` 和 `traceroute <DN1_IP>`，发现网络包在到达核心交换机后丢失。同时检查CN节点网络配置，发现绑定给业务流量的网卡eth1的RX/TX错误包计数激增。最终确认是CN节点的一块物理网卡（eth1）出现间歇性故障，导致通往部分DN（DN1, DN2）所在网段的网络连接中断。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时切换网络路径并修复硬件。",
+        "actions_taken": [
+          "1. 紧急联系网络团队，将CN节点的业务流量通过备用网卡（eth2）和备用路由策略进行切换。",
+          "2. 切换后，在CN节点验证到DN1和DN2的网络连通性恢复。",
+          "3. 观察CM状态：`cm_ctl query -Cvid`，等待DN1和DN2状态恢复为‘Normal’，集群状态自动恢复为‘Normal’。",
+          "4. 安排硬件维护，更换CN节点故障网卡。",
+          "5. 复盘并建议增加CN到DN的网络链路冗余监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,120 @@
+{
+  "case_id": "C5-RC-01_EP-NET_L1",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-NET",
+  "entry_ob": {
+    "id": "OB-032",
+    "canonical_name": "网络带宽使用率接近上限"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-034",
+        "mechanism": "主备同步的WAL数据传输与跨数据中心的数据迁移任务共享同一物理网络链路，导致WAL传输队列积压，备库回放位置持续落后于主库发送位置。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-032",
+        "mechanism": "网络监控系统检测到主备同步链路（以及数据迁移任务）的流量持续超过物理网卡带宽的90%，触发了网络带宽使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "跨数据中心数据迁移导致主备复制延迟与网络带宽告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_commit": "on",
+        "max_wal_senders": "10",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到网络监控系统告警，显示数据库主节点所在服务器的出向网络带宽使用率持续超过95%，已持续15分钟。同时，数据库监控平台显示主备复制延迟（replay_lag）正在持续增长，从几秒已攀升至数分钟。",
+        "observed_obs": [
+          "OB-032",
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查复制状态和网络连接。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"",
+          "gsql -d postgres -c \"SELECT pg_current_wal_lsn();\"",
+          "ss -tpn | grep -E ':5432|:5433'",
+          "iftop -i eth0 -P"
+        ],
+        "findings": "pg_stat_replication显示备库的replay_lsn落后sent_lsn约500MB，且差距在扩大。`ss`命令显示除备库连接外，还有一个到远程IP（非备库地址）的持久TCP连接占用大量发送缓冲区。`iftop`实时流量显示，到该远程IP的流量占用了约80%的出口带宽，剩余带宽被主备同步流量挤占，导致其传输缓慢。",
+        "observed_obs": [
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02",
+          "C5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-02：主备同步数据量突增。检查近期业务并无大事务或批量数据写入，WAL生成速率（`pg_stat_bgwriter`）平稳，排除此因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA进一步排查占用带宽的远程连接，发现是运维团队正在执行一个未通知DBA的跨数据中心表迁移任务，使用`gs_dump`和`gsql`管道的方式，直接从生产主库向灾备中心拉取全量数据。",
+        "confirmed_rc": "C5-RC-01",
+        "evidence": "1. 在数据库服务器上执行 `ps aux | grep gs_dump`，找到了正在运行的 `gs_dump -h 本地IP -p 5432 -U mig_user -t large_table --data-only` 进程。2. 该进程由运维账号发起，目标地址是另一个数据中心的IP。3. 停止该迁移进程后，网络带宽使用率在1分钟内降至30%，`pg_stat_replication`中的复制延迟开始快速下降。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即停止占用带宽的在线数据迁移任务，并制定规范的离线迁移流程。",
+        "actions_taken": [
+          "与业务方协调后，使用 `kill -TERM <gs_dump_pid>` 终止迁移进程。",
+          "建议后续大数据量迁移使用`gs_basebackup`构建备库或从备份恢复的方式，避免直接在生产主库上进行全量拉取。",
+          "如需在线迁移，必须安排在业务低峰期，并评估和预留必要的网络带宽。",
+          "建立运维操作通知制度，涉及数据库流量的操作需提前同步给DBA。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,134 @@
+{
+  "case_id": "D2-RC-01_EP-BKP_L2",
+  "rc_node": {
+    "id": "D2-RC-01",
+    "canonical_name": "硬件故障致数据页损坏"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-01",
+        "type": "RC",
+        "canonical_name": "硬件故障致数据页损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-01",
+        "to": "OB-048",
+        "mechanism": "存储介质（如SSD/HDD）出现物理坏块或位翻转，导致存储在数据页中的原始数据发生静默损坏。当数据库进程读取该损坏的数据页时，会计算其checksum并与页头存储的checksum值进行比对，因数据不一致而触发校验失败。"
+      },
+      {
+        "from": "OB-048",
+        "to": "OB-056",
+        "mechanism": "当GaussDB DN进程在读取数据页时检测到checksum校验失败，这是一个严重的数据完整性问题。为了保护数据一致性，DN进程会主动触发panic并异常退出，以防止将损坏的数据进一步传播或用于查询计算。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-050",
+        "mechanism": "gs_basebackup备份进程在运行时需要与主DN建立连接并读取数据文件。当目标DN进程因数据页损坏而异常退出后，备份进程无法连接到该DN，连接中断导致备份任务失败，进程以非0退出码退出。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "数据页损坏导致DN异常退出及备份失败",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "data_checksums": "on",
+        "wal_log_hints": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "夜间例行全量备份任务失败告警。运维平台显示，使用gs_basebackup对集群进行物理备份时，进程异常退出，返回码为1。备份日志中仅显示\"connection to server was lost\"，未完成任何数据文件的拷贝。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查备份目标路径和网络连通性，然后登录集群检查DN状态。发现其中一个DN（dn_6002）进程不存在，而其他DN和CN均运行正常。尝试手动启动该DN失败，进程日志显示在启动恢复过程中读取某个特定数据文件时发生错误。",
+        "commands_run": [
+          "cm_ctl query",
+          "gs_ctl start -D /gaussdb/data/dn_6002 -M standby",
+          "tail -100 /gaussdb/data/dn_6002/pg_log/postgresql-*.log"
+        ],
+        "findings": "cm_ctl查询显示dn_6002状态为Down。手动启动命令报错，进程日志中包含关键信息：\"PANIC: invalid page in block 12345 of relation base/16384/54321\" 和 \"checksum verification failed\"。",
+        "observed_obs": [
+          "OB-056",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-04",
+          "A1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-04（存储层静默错误）：虽然现象类似，但日志明确提示了checksum校验失败，这通常表明数据在存储后发生了物理改变，更指向硬件故障而非纯粹的静默逻辑错误。",
+          "A1-RC-03（存储介质硬件故障）：这是一个可能的根因，但A1类别描述的是导致多数派DN故障的硬件问题。本案例中仅单个DN受影响，集群未进入不可用状态，因此归入D2类别（数据存储不一致）下的硬件故障更为精确。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "根据错误日志定位到具体的损坏数据页。为了进一步确认是存储硬件问题，在操作系统层面使用dd命令尝试读取损坏文件对应的磁盘块，并检查磁盘SMART状态。",
+        "confirmed_rc": "D2-RC-01",
+        "evidence": "1. 数据库日志明确记录数据页checksum校验失败（OB-048），并导致DN进程panic退出（OB-056）。2. 使用`dd if=/dev/sdb1 of=/dev/null bs=8k skip=12345 count=1`读取对应物理块时，命令执行缓慢并最终报告I/O错误。3. 使用`smartctl -a /dev/sdb`检查磁盘，发现`Reallocated_Sector_Ct`（重映射扇区计数）和`Current_Pending_Sector`（当前待处理扇区）数值异常增高，确认磁盘存在物理坏道。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是单个DN的数据文件损坏，且集群其他节点正常，采取从健康副本恢复该DN的策略。",
+        "actions_taken": [
+          "1. 联系硬件团队更换故障磁盘。",
+          "2. 使用cm_ctl工具将故障DN（dn_6002）从集群中临时移除：`cm_ctl set --param --agent --node=node2 --dn=dn_6002 -d down`。",
+          "3. 在更换磁盘后的新存储上，使用gs_basebackup从该分片的主DN（dn_6001）拉取一份完整的数据目录：`gs_basebackup -h <primary_ip> -p <port> -D /new_data/dn_6002 -X stream`。",
+          "4. 修改新数据目录的配置（如postgresql.conf中的端口、数据目录路径等），确保与原有配置一致。",
+          "5. 使用cm_ctl将恢复后的dn_6002重新加入集群：`cm_ctl set --param --agent --node=node2 --dn=dn_6002 -d up`。",
+          "6. 验证集群状态全为Normal，并重新执行备份任务，确认成功。",
+          "7. 对损坏数据页对应的表执行`VACUUM FULL`或从逻辑备份中恢复受影响的数据（如果应用层有报错）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

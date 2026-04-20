@@ -1,0 +1,124 @@
+{
+  "case_id": "C3-RC-02_EP-QRY_L1",
+  "rc_node": {
+    "id": "C3-RC-02",
+    "canonical_name": "大量临时文件未清理"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-02",
+        "type": "RC",
+        "canonical_name": "大量临时文件未清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-02",
+        "to": "OB-024",
+        "mechanism": "数据库进程（如排序、Hash连接）在执行复杂查询时，若内存不足会生成临时文件（temp files）到磁盘。这些文件在事务结束后应由操作系统或数据库进程清理，但因磁盘I/O压力大或进程异常，大量临时文件未被及时删除，持续占用磁盘空间，导致磁盘使用率快速上升并超过阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-004",
+        "mechanism": "磁盘使用率超过95%后，文件系统接近写满状态，数据库进行任何写操作（如WAL写入、检查点刷脏、生成新的临时文件）时，都会因磁盘空间不足而严重阻塞。I/O等待队列激增，所有需要读写磁盘的查询（包括原本简单的查询）响应时间都出现异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "磁盘临时文件堆积导致查询性能急剧下降",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "temp_file_limit": "-1",
+        "work_mem": "4MB",
+        "maintenance_work_mem": "64MB",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午业务高峰时段，DBA收到应用团队告警，多个关键业务查询响应时间从平时的毫秒级骤升至数十秒，部分查询超时失败，用户投诉系统卡顿。通过监控大盘初步观察，数据库主节点CPU和内存使用率正常，但磁盘I/O等待时间（await）指标异常飙升。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主库，首先检查是否有锁等待或慢查询堆积。使用gsql连接数据库，查询当前活动会话和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT datname, temp_files, temp_bytes FROM pg_stat_database WHERE datname NOT LIKE 'template%';\"",
+          "df -h /gaussdb",
+          "find /gaussdb/data/dn1/pg_tblspc -name \"pgsql_tmp*\" -type f | wc -l",
+          "ls -lh /gaussdb/data/dn1/base/pgsql_tmp | head -20"
+        ],
+        "findings": "1. pg_stat_activity显示大量查询状态为‘active’，但执行时间远超正常。2. pg_stat_database显示temp_files和temp_bytes在过去24小时激增。3. 操作系统层面，数据库数据盘（/gaussdb）使用率已达98%。4. 在数据库临时文件目录（pgsql_tmp）下发现数十万个未清理的临时文件，总大小超过200GB。",
+        "observed_obs": [
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-04",
+          "C4-RC-01",
+          "C3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-04: work_mem不足导致磁盘排序，但检查发现work_mem配置为4MB，虽可能触发临时文件，但非本次磁盘满的直接原因。",
+          "C4-RC-01: 磁盘I/O时延高是现象而非根本原因，且I/O等待高是由于磁盘空间不足引起。",
+          "C3-RC-03: 表/索引膨胀会导致数据库文件增大，但检查pg_database_size未发现近期有单个库或表尺寸的突增。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "综合排查信息，确认根因是大量临时文件未清理导致磁盘写满。进一步分析临时文件产生的原因和未清理的原因。",
+        "confirmed_rc": "C3-RC-02",
+        "evidence": "1. 查询`dbe_perf.session_stat`和`dbe_perf.session_memory`视图，结合历史监控，发现凌晨有一批复杂的报表分析作业并发执行，这些作业涉及大表关联和排序，消耗了大量work_mem并生成了海量临时文件。2. 检查系统日志（/gaussdb/data/dn1/pg_log），未发现数据库进程异常退出的记录，排除了因进程崩溃导致临时文件句柄未释放的常见原因。3. 检查参数`temp_file_limit`设置为-1（无限制），这允许临时文件无限增长。4. 磁盘空间被临时文件占满后，数据库任何需要扩展文件或写WAL的操作都变得极其缓慢，直接表现为所有查询响应时间升高。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘空间以恢复业务，并调整配置防止问题复发。",
+        "actions_taken": [
+          "1. 紧急措施：在业务低峰期，停止相关报表作业。使用操作系统命令`rm -f /gaussdb/data/dn1/base/pgsql_tmp/*` 清理历史临时文件。监控磁盘使用率下降至70%。",
+          "2. 优化配置：在postgresql.conf中调整`temp_file_limit`为一个合理的值（如100GB），防止单个查询耗尽磁盘空间。根据业务需求适当调大`work_mem`（如至16MB），减少临时文件的产生频率。",
+          "3. 建立监控：将数据库临时文件目录大小纳入日常监控，设置磁盘使用率超过85%的告警阈值。",
+          "4. 业务规范：与开发团队沟通，优化复杂报表查询的SQL，避免产生过大的中间结果集，并安排其在系统负载较低的时段执行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,221 @@
+{
+  "case_id": "B2-RC-02_EP-THR_L4",
+  "rc_node": {
+    "id": "B2-RC-02",
+    "canonical_name": "存储子系统被并发任务挤占致I/O排队"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-02",
+        "type": "RC",
+        "canonical_name": "存储子系统被并发任务挤占致I/O排队",
+        "role": "root_cause"
+      },
+      {
+        "id": "C4-RC-02",
+        "type": "RC",
+        "canonical_name": "checkpoint期间full_page_writes致I/O突发",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-021",
+        "type": "OB",
+        "canonical_name": "checkpoint频率异常高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-02",
+        "to": "OB-028",
+        "mechanism": "大量并发查询（如报表生成、数据导出）同时发起，对存储子系统产生密集的随机和顺序I/O请求，导致磁盘I/O队列深度增加，平均等待时间（await）显著上升。"
+      },
+      {
+        "from": "C4-RC-02",
+        "to": "OB-021",
+        "mechanism": "由于业务写入量激增，WAL日志生成速度加快，导致checkpoint间隔缩短，频繁触发。checkpoint进程需要将脏页刷写到磁盘，这是一个高I/O负载的操作。"
+      },
+      {
+        "from": "OB-021",
+        "to": "OB-028",
+        "mechanism": "频繁的checkpoint进程与业务查询的I/O请求在存储层形成竞争，进一步加剧了磁盘I/O队列的拥塞，使得I/O等待时间（await）持续处于高位。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-031",
+        "mechanism": "高I/O等待时间直接转化为应用层可感知的存储读写延迟增加，表现为数据页读取和WAL写入的响应时间变长。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-005",
+        "mechanism": "数据库查询执行过程中，需要从磁盘读取数据页或写入WAL日志。存储读写延迟的突增导致这些I/O操作耗时极长，使得正在执行的SQL语句长时间处于‘running’状态，但实际进展缓慢。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量SQL语句因等待I/O而执行时间变长，导致整体查询响应时间（P99/P95）出现异常升高，业务端感知到系统变慢。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-015",
+        "mechanism": "由于每个查询的响应时间变长，处理单个请求所需的线程持有时间增加。在高并发下，有限的线程池资源被这些慢查询长时间占用，导致活跃线程数迅速达到配置的最大值（max_thread_pool_size）。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当活跃线程数达到上限后，新的客户端连接请求无法立即分配到工作线程，只能进入线程池的等待队列，形成积压。应用端开始出现连接超时或排队告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B2-RC-01",
+      "wrong_rc_name": "等待行锁被其他事务阻塞",
+      "supporting_obs": [
+        "OB-005",
+        "OB-010"
+      ],
+      "refutation_evidence": "DBA通过gsql连接数据库，查询`dbe_perf.wait_events`和`pg_catalog.pg_locks`视图，发现虽然有大量`DataFileRead`和`WALWrite`等待事件，但涉及`RowExclusiveLock`或`RowShareLock`的锁等待数量极少，且`pg_stat_activity`中`wait_event_type`和`wait_event`字段指向I/O，而非Lock。同时检查`pg_log/`目录下的日志，未发现死锁（deadlock）记录。这排除了行锁竞争是主要阻塞原因。"
+    },
+    {
+      "wrong_rc_id": "B2-RC-03",
+      "wrong_rc_name": "客户端未读取结果致发送缓冲区满",
+      "supporting_obs": [
+        "OB-005"
+      ],
+      "refutation_evidence": "DBA使用`netstat -anp | grep gaussdb`和`ss -tnp`命令检查数据库端口的网络连接状态，发现发送队列（Send-Q）并未持续积压。同时，在数据库端使用`dbe_perf.session_stat`视图监控各会话的发送字节数，发现数据在正常传输给客户端。此外，通过调整应用日志级别，确认客户端程序在持续接收查询结果，并未发生‘僵尸’连接。因此，客户端未读取结果的假设不成立。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发查询与频繁Checkpoint叠加导致I/O瓶颈，引发线程池队列积压",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_thread_pool_size": "200",
+        "shared_buffers": "32GB",
+        "checkpoint_timeout": "5min",
+        "full_page_writes": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：数据库连接池队列积压超过阈值，应用端大量请求超时。DBA登录运维平台，发现主库（Primary）的线程池活跃线程数持续在200（max_thread_pool_size），等待队列长度超过50且持续增长。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过gsql连接到主库，检查当前活动会话状态。发现大量会话状态为‘active’，但执行时间（query_start）已远超平时。初步怀疑是锁或慢查询导致。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query_start, now()-query_start as duration, wait_event_type, wait_event, query FROM dbe_perf.session_stat WHERE state='active' ORDER BY duration DESC LIMIT 20;\""
+        ],
+        "findings": "查询结果显示，排名靠前的会话执行时间长达300-600秒，等待事件（wait_event）多为‘DataFileRead’和‘WALWrite’，等待事件类型（wait_event_type）为‘IO’。查询语句多为业务报表类复杂SELECT和批量UPDATE。",
+        "observed_obs": [
+          "OB-005",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (通过检查锁视图和等待事件排除)",
+          "B2-RC-03 (通过检查网络状态和会话统计排除)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "排除锁和客户端问题后，DBA将注意力转向系统资源。检查操作系统级监控，发现数据库所在服务器的磁盘utilization持续100%，平均await高达200ms以上。同时，检查数据库内部统计信息。",
+        "commands_run": [
+          "iostat -x 1 5",
+          "gsql -d postgres -c \"SELECT checkpoints_timed, checkpoints_req, checkpoint_write_time, checkpoint_sync_time, buffers_checkpoint, buffers_clean FROM dbe_perf.stat_bgwriter;\""
+        ],
+        "findings": "iostat显示sdb磁盘的%util为100%，await在150-300ms间波动。`stat_bgwriter`显示最近5分钟内请求触发的checkpoint（checkpoints_req）次数异常增多，checkpoint写时间（checkpoint_write_time）占比很高。结合业务反馈，当时正好有批量数据导入和多个并发报表任务在执行。",
+        "observed_obs": [
+          "OB-028",
+          "OB-031",
+          "OB-021"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-02",
+          "B2-RC-02"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA综合分析所有证据。高并发的业务查询（报表+批量导入）本身产生了巨大的I/O压力（B2-RC-02）。同时，批量导入导致WAL日志激增，频繁触发checkpoint（C4-RC-02）。checkpoint进程为了确保数据一致性，在`full_page_writes=on`时会写入完整页，产生了额外的、密集的顺序写I/O。这两股I/O洪流在存储层汇聚，严重超出了底层磁盘（很可能是SATA盘或配置不当的RAID）的处理能力，形成了持久的I/O排队。",
+        "confirmed_rc": "B2-RC-02, C4-RC-02",
+        "evidence": "1. `dbe_perf.session_stat`中大量会话等待`DataFileRead`/`WALWrite`。2. `iostat`显示磁盘await持续>150ms，util 100%。3. `dbe_perf.stat_bgwriter`显示`checkpoints_req`在短时间内陡增，`buffers_checkpoint`数值巨大。4. 时间线与业务侧发起的批量数据导入和并发报表任务完全吻合。两个根因共同作用，导致I/O成为系统性瓶颈。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取短期缓解和长期优化结合的策略。",
+        "actions_taken": [
+          "短期：1. 与业务方协调，立即暂停非紧急的批量数据导入和大型报表查询任务，降低即时I/O负载。2. 临时调大`checkpoint_timeout`和`max_wal_size`，减少checkpoint频率，但需警惕WAL目录空间风险。",
+          "长期：1. 规划将数据库存储迁移至更高性能的SSD或NVMe设备。2. 优化批量任务执行计划，错峰执行，避免与在线查询高峰重叠。3. 评估对超大表进行分区，减少单次操作的数据扫描范围。4. 考虑使用连接池中间件，对查询进行更细粒度的排队和流控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,122 @@
+{
+  "case_id": "A4-RC-02_EP-MEM_L1",
+  "rc_node": {
+    "id": "A4-RC-02",
+    "canonical_name": "CN磁盘满致WAL写入失败"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-02",
+        "type": "RC",
+        "canonical_name": "CN磁盘满致WAL写入失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-02",
+        "to": "OB-024",
+        "mechanism": "CN节点的数据盘（包含WAL目录）被大量临时文件或日志占满，导致磁盘使用率迅速达到100%。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-019",
+        "mechanism": "磁盘满导致数据库进程（如WAL writer）无法写入新的WAL日志，进程因I/O错误而频繁重试并申请内存，同时操作系统因无法将内存页交换到磁盘而内存耗尽，最终触发OOM Killer强制终止进程以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点磁盘满引发OOM Killer，导致集群查询响应异常",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "wal_log_directory": "/gaussdb/data/dn1/pg_xlog",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示集群中一个CN节点的内存使用率急剧下降，并伴随有OOM Killer事件日志。同时，从该CN节点发起的业务查询大量超时或连接被拒绝。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录告警CN节点，检查系统日志确认OOM Killer杀死了数据库关键进程。随后检查数据库进程状态和资源使用情况。",
+        "commands_run": [
+          "tail -100 /var/log/messages | grep -i oom",
+          "gsql -p 25308 -d postgres -c \"SELECT pid, state, query FROM pg_stat_activity WHERE state != 'idle';\"",
+          "df -h /gaussdb",
+          "du -sh /gaussdb/data/dn1/pg_xlog/* | sort -rh | head -20"
+        ],
+        "findings": "1. 系统日志确认postgres进程因OOM被kill。2. gsql连接失败，提示无法连接到服务器。3. `df -h`显示`/gaussdb`挂载点使用率为100%。4. `du`命令发现`pg_xlog`目录下存在大量未归档的WAL日志文件，且`pg_xlog`子目录`archive_status`中存在大量`.ready`文件，表明归档命令长期失败，导致WAL无法被清理。",
+        "observed_obs": [
+          "OB-024",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "C2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (CN进程OOM崩溃)：虽然现象是OOM，但根本诱因是磁盘满导致进程行为异常和内存回收失败，而非单纯的进程内存泄漏或配置错误。",
+          "C2-RC-02 (work_mem过大致并发内存消耗)：检查数据库参数`work_mem`配置为默认值，且当时并无异常大量复杂查询运行，排除了该原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步排查磁盘满的原因，发现是配置的WAL归档命令因存储端故障长期执行失败，且未设置归档超时或失败告警，导致WAL日志在`pg_xlog`目录下无限堆积，最终写满磁盘。",
+        "confirmed_rc": "A4-RC-02",
+        "evidence": "1. 检查`postgresql.conf`中`archive_command`配置，其指向一个已失效的NFS路径。2. 查询`pg_stat_archiver`视图（通过在其他正常节点连接），确认`last_failed_time`持续有值且`failed_count`巨大。3. 磁盘满后，尝试手动创建小文件失败，确认无可用空间。CN节点作为协调节点，其WAL写入失败直接影响事务提交和进程运行，进而引发内存连锁反应。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘空间，修复归档配置，重启CN节点服务。",
+        "actions_taken": [
+          "1. 临时清理`pg_xlog`目录中较早的、已确认在备库完成回放的WAL日志文件（在评估可清理范围后操作）。",
+          "2. 修复`archive_command`配置，指向正确的可用归档存储，并设置合理的超时。",
+          "3. 调整`postgresql.conf`中的`wal_keep_segments`参数，防止未归档日志过快积累。",
+          "4. 使用`cm_ctl`命令重启故障CN节点：`cm_ctl restart -n cn1`。",
+          "5. 验证CN节点重启后状态及归档恢复情况：`gsql -c 'SELECT * FROM pg_stat_archiver;'`。",
+          "6. 建立对归档失败和磁盘使用率的常态化监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

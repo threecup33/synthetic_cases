@@ -1,0 +1,124 @@
+{
+  "case_id": "C1-RC-03_EP-QRY_L1",
+  "rc_node": {
+    "id": "C1-RC-03",
+    "canonical_name": "autovacuum进程CPU占用过高"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum进程CPU占用过高",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-03",
+        "to": "OB-016",
+        "mechanism": "多个autovacuum worker进程被触发，对多个大表进行全表扫描以清理死元组，这些进程持续占用高CPU资源，导致系统整体CPU使用率持续超过90%。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "系统CPU资源被autovacuum进程大量占用，导致用户查询进程无法获得足够的CPU时间片，查询执行速度变慢，响应时间从毫秒级上升至秒级甚至分钟级。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发业务时段autovacuum进程CPU争抢导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_max_workers": "10",
+        "autovacuum_vacuum_cost_limit": "2000",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "autovacuum_analyze_scale_factor": "0.1",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午业务高峰时段，DBA收到应用告警，多个核心业务查询响应时间从平时的100ms左右飙升至5-10秒，部分查询超时，用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查当前活动会话和系统资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "top -c -u gaussdb",
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, backend_start, xact_start, query_start, state, wait_event_type, wait_event, query FROM dbe_perf.session_stat WHERE state='active' AND query NOT LIKE '%autovacuum%' ORDER BY query_start;\""
+        ],
+        "findings": "1. `pg_stat_activity`显示大量用户查询处于‘active’状态，但执行时间远超预期。2. `top`命令显示数据库进程（gaussdb）的CPU使用率持续在95%以上。3. 用户查询的`wait_event_type`多为‘CPU’，表明在等待CPU资源。",
+        "observed_obs": [
+          "OB-016",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02",
+          "C1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：检查慢查询执行计划，未发现大量新增的全表扫描，排除此原因。",
+          "C1-RC-02：检查并发连接数和查询模式，与平日高峰时段相似，但CPU占用率远高于历史同期，排除单纯的高并发短查询争抢。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA进一步排查高CPU占用的具体进程，聚焦于数据库维护进程。",
+        "confirmed_rc": "C1-RC-03",
+        "evidence": "执行命令 `gsql -d postgres -c \"SELECT pid, datname, usename, query, query_start FROM dbe_perf.session_stat WHERE query LIKE '%autovacuum%' AND state='active';\"` 发现同时有8个autovacuum worker进程在运行。结合 `top` 命令查看具体进程，确认这些autovacuum进程的CPU占用率合计超过70%。进一步查询 `SELECT schemaname, relname, n_dead_tup, last_autovacuum FROM dbe_perf.stat_all_tables WHERE n_dead_tup > 10000 ORDER BY n_dead_tup DESC LIMIT 10;` 发现多个核心业务表死元组数量激增（超过百万），触发了autovacuum。由于`autovacuum_max_workers`设置为10且`autovacuum_vacuum_cost_limit`较高，多个worker同时进行全表扫描清理，消耗了大量CPU资源。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低autovacuum进程的CPU占用，并优化相关表维护策略。",
+        "actions_taken": [
+          "1. 动态调整参数，降低autovacuum对系统的影响：`gsql -d postgres -c 'ALTER SYSTEM SET autovacuum_vacuum_cost_limit = 200;'` 并执行 `gsql -d postgres -c 'SELECT pg_reload_conf();'`。此举旨在降低单个autovacuum worker的I/O（进而CPU）消耗速率。",
+          "2. 对于死元组最多的两个超大表，在业务低峰期手动执行VACUUM ANALYZE：`gsql -d postgres -c 'VACUUM (VERBOSE, ANALYZE) schema_name.table_name;'`",
+          "3. 评估并调整`autovacuum_vacuum_scale_factor`和`autovacuum_analyze_scale_factor`，对写入频繁的大表使用更低的scale factor或设置基于行数的阈值（`autovacuum_vacuum_threshold`），使其更频繁但更轻量地触发清理。",
+          "4. 建议业务侧评估批量更新/删除逻辑，减少单次事务产生死元组的数量。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

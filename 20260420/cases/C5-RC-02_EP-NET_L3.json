@@ -1,0 +1,181 @@
+{
+  "case_id": "C5-RC-02_EP-NET_L3",
+  "rc_node": {
+    "id": "C5-RC-02",
+    "canonical_name": "主备同步数据量突增"
+  },
+  "entry_point": "EP-NET",
+  "entry_ob": {
+    "id": "OB-032",
+    "canonical_name": "网络带宽使用率接近上限"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-02",
+        "type": "RC",
+        "canonical_name": "主备同步数据量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-02",
+        "to": "OB-034",
+        "mechanism": "主备同步的WAL数据量在短时间内急剧增加，超过了备库回放进程的处理能力，导致备库的replay_lsn持续落后于主库的sent_lsn，复制延迟不断累积。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-033",
+        "mechanism": "主库为了追赶延迟，WAL sender进程会以最大速率发送WAL数据，导致主备间网络链路持续满载。网络设备在高负载下出现队列溢出，导致丢包率上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-004",
+        "mechanism": "网络丢包导致TCP重传，增加了应用层（数据库连接）的响应延迟。同时，主备同步占用了大量网络带宽，导致业务查询的网络I/O等待时间变长，整体查询响应时间升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "部分对网络延迟敏感的复杂查询（如涉及多表关联或返回大量数据的查询），在响应时间异常升高后，最终表现为在pg_stat_activity中长时间处于‘active’状态，看起来无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-032",
+        "mechanism": "DBA在排查语句Hang问题时，通过系统监控工具（如iftop, nethogs）发现主备节点间的网络流量异常高，占用了接近物理带宽上限，从而定位到网络带宽饱和这一表象。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-01",
+      "wrong_rc_name": "大量数据复制/迁移占用带宽",
+      "supporting_obs": [
+        "OB-032"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到主库，查询`dbe_perf.session_stat`和`pg_stat_activity`，未发现任何长时间运行的`COPY`、`INSERT ... SELECT`或使用`gs_dump`/`gs_restore`工具的会话。同时检查了后台任务调度记录，确认在告警时间段内没有安排数据迁移作业。因此排除了人为或应用层发起的数据复制操作。"
+    }
+  ],
+  "narrative": {
+    "title": "主备同步WAL激增导致网络带宽饱和与业务查询延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_wal_senders": "8",
+        "synchronous_commit": "on",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到网络监控告警，显示数据库主节点（IP: 10.0.0.1）与备节点（IP: 10.0.0.2）之间的千兆网络链路带宽使用率持续超过95%，告警阈值是90%。",
+        "observed_obs": [
+          "OB-032"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先怀疑是业务层的数据迁移或批量操作导致。登录主库，检查当前活跃会话和近期任务。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, application_name, state, query, now()-query_start AS duration FROM pg_stat_activity WHERE state='active' AND backend_type='client backend' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT * FROM dbe_perf.session_stat WHERE current_statement LIKE '%COPY%' OR current_statement LIKE '%INSERT INTO%SELECT%';\""
+        ],
+        "findings": "未发现长时间运行的数据复制类SQL。但注意到多个业务查询的`duration`字段显示响应时间比平时长很多（从秒级变为分钟级）。同时，应用侧开始报告部分查询超时。",
+        "observed_obs": [
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-01：排查未发现任何数据复制/迁移任务，相关会话和作业记录为空。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "排除业务层原因后，DBA将注意力转向数据库内部。检查主备复制状态和网络质量。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, application_name, sent_location, write_location, flush_location, replay_location, sync_state FROM pg_stat_replication;\"",
+          "ssh 10.0.0.1 \"ping -c 10 10.0.0.2 | grep 'packet loss'\"",
+          "ssh 10.0.0.1 \"sar -n DEV 1 5 | grep -E '(eth0|IFACE)'\""
+        ],
+        "findings": "1. 主备复制状态显示，备库的`replay_location`严重落后于主库的`sent_location`，延迟（`sent_location` - `replay_location`）达到数百MB且仍在增长（OB-034）。2. ping测试显示有约0.5%的丢包（OB-033）。3. sar命令确认eth0网卡发送速率接近千兆线速。",
+        "observed_obs": [
+          "OB-033",
+          "OB-034"
+        ],
+        "hypotheses_considered": [],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA深入分析WAL生成速率，以定位同步数据量突增的源头。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')/1024/1024 AS total_wal_mb;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT schemaname, relname, n_tup_ins+n_tup_upd+n_tup_del AS total_changes FROM pg_stat_user_tables ORDER BY total_changes DESC LIMIT 5;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT * FROM pg_stat_bgwriter WHERE checkpoints_timed+checkpoints_req > 0 ORDER BY stats_reset DESC LIMIT 1;\""
+        ],
+        "confirmed_rc": "C5-RC-02",
+        "evidence": "1. 对比一小时前后的`total_wal_mb`，发现WAL增长了约50GB，远超平时每小时约5GB的水平。2. `pg_stat_user_tables`显示，某张核心业务表（`user_operation_log`）的`total_changes`在过去一小时内激增了数千万，是平时的10倍以上。经与应用开发确认，该时段有一个未通知的、逻辑有误的批量任务在持续更新此表，且未使用批量提交，产生了海量的WAL日志。这直接导致了主备同步数据量（WAL）的突增。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急停止异常的批量任务，并优化后续批量操作。",
+        "actions_taken": [
+          "协调应用负责人，立即停止并回滚有问题的批量更新任务。",
+          "在业务低峰期，建议开发将大批量DML操作改为分批提交，并评估使用临时表或`UNLOGGED`表以减少WAL生成的可能性。",
+          "短期监控：增加对`pg_stat_replication`中复制延迟的告警，并监控核心表的DML变化速率。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

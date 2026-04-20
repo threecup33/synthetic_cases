@@ -1,0 +1,132 @@
+{
+  "case_id": "D3-RC-04_EP-QRY_L2",
+  "rc_node": {
+    "id": "D3-RC-04",
+    "canonical_name": "约束冲突（唯一键/外键）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-04",
+        "type": "RC",
+        "canonical_name": "约束冲突（唯一键/外键）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-04",
+        "to": "OB-010",
+        "mechanism": "一个批量INSERT语句因违反唯一键约束而失败回滚，但其在回滚前已获取了目标表的行级锁。后续尝试对相同数据行进行INSERT或UPDATE的事务，因等待前一个事务持有的锁而被阻塞，形成锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-005",
+        "mechanism": "被阻塞的事务在等待锁释放期间，在pg_stat_activity中状态保持为‘active’，但执行时间（query_start）持续增长，查询本身无实际进展，表现为长时间running。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量并发事务因锁等待而长时间处于running状态，无法完成。应用端感知到的查询（事务）完成时间显著变长，整体响应时间（TP99）异常升高，最终触发应用超时告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "批量导入违反唯一键引发连锁锁等待导致查询响应飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "statement_timeout": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统显示应用TP99响应时间从平均50ms飙升至超过5秒，大量查询超时。应用日志报错‘Query timeout’。DBA收到告警。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查当前活动会话，发现大量会话状态为‘active’，但执行时间远超正常范围。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query, wait_event_type, wait_event FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid, pg_blocking_pids(pid) AS blocked_by FROM pg_locks WHERE NOT granted OR pid IN (SELECT unnest(pg_blocking_pids(pid)) FROM pg_locks WHERE NOT granted);\""
+        ],
+        "findings": "1. 发现超过20个会话执行时间超过30秒，都在执行对表‘user_orders’的INSERT操作。2. 锁查询显示这些会话都在等待‘tuple’锁（行锁），且被同一个PID（假设为12345）的会话阻塞。会话12345的状态也是‘active’，执行一个复杂的多表JOIN查询，与‘user_orders’表无关。",
+        "observed_obs": [
+          "OB-005",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (等待行锁被其他事务阻塞) 和 B3-RC-01 (长事务未及时提交持锁) 看似合理，但阻塞源会话12345的查询并未对‘user_orders’表进行DML操作，理论上不应持有该表的行锁，锁来源存疑。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "深入分析阻塞源会话12345的历史。检查其最近执行过的语句，并查看数据库日志（pg_log）中是否有相关错误。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT usename, application_name, backend_start, xact_start FROM pg_stat_activity WHERE pid = 12345;\"",
+          "grep \"12345\" /var/log/gaussdb/pg_log/postgresql-*.log | tail -20",
+          "gsql -d postgres -c \"SELECT query, query_start FROM dbe_perf.statement_history WHERE pid = 12345 ORDER BY query_start DESC LIMIT 10;\""
+        ],
+        "confirmed_rc": "D3-RC-04",
+        "evidence": "1. 在statement_history中，发现会话12345在锁等待开始前约35秒，执行过一条‘INSERT INTO user_orders SELECT ... FROM source_table’的批量导入语句。2. 在数据库错误日志中，紧接着该语句的时间点，找到记录：‘ERROR: duplicate key value violates unique constraint \"user_orders_pkey\"’。3. 这表明会话12345的批量INSERT因违反主键唯一约束而失败。但在GaussDB/openGauss中，即使语句失败回滚，在回滚完成前，该语句已获取的锁（包括行锁）可能仍会短暂持有，直到回滚过程结束。如果回滚涉及大量数据或系统负载高，回滚可能较慢，导致锁持有时间延长，从而阻塞其他会话。"
+      },
+      {
+        "phase": "resolution",
+        "description": "定位到根本原因后，采取紧急措施恢复业务，并制定长期预防方案。",
+        "actions_taken": [
+          "1. 紧急处理：使用‘SELECT pg_terminate_backend(12345);’终止阻塞源会话，强制释放其持有的锁。观察显示，被阻塞的INSERT会话迅速完成，系统响应时间恢复正常。",
+          "2. 原因修复：通知应用开发团队，审查并修复批量导入脚本的逻辑，确保导入数据在应用层或通过‘ON CONFLICT’子句处理好唯一键冲突问题。",
+          "3. 监控加固：在数据库中针对‘user_orders’表配置更详细的锁超时（lock_timeout）设置，并优化批量作业的执行窗口，避免在业务高峰运行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

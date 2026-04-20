@@ -1,0 +1,121 @@
+{
+  "case_id": "D3-RC-01_EP-DSK_L1",
+  "rc_node": {
+    "id": "D3-RC-01",
+    "canonical_name": "权限配置错误"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-01",
+        "type": "RC",
+        "canonical_name": "权限配置错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-01",
+        "to": "OB-025",
+        "mechanism": "归档进程（archiver）的执行账号权限配置错误，导致其无法成功执行归档命令。WAL日志文件在pg_xlog目录下持续堆积，无法被及时清理，导致WAL目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "由于WAL日志文件无法被归档和清理，pg_xlog目录占用的磁盘空间持续快速增加，最终导致数据库所在分区的磁盘使用率超过告警阈值（如90%）。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "归档进程权限错误导致WAL堆积与磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive_path/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）所在数据盘的使用率已达到95%，超过预设的90%阈值。告警信息显示磁盘空间正在快速消耗。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主节点，首先检查数据库总体大小和表空间使用情况，未发现异常增长。随后检查数据库日志目录和WAL目录。",
+        "commands_run": [
+          "df -h /data",
+          "gsql -d postgres -c \"SELECT pg_database_size('postgres');\"",
+          "du -sh /data/openGauss/data/pg_xlog/",
+          "ls -lh /data/openGauss/data/pg_xlog/ | head -20"
+        ],
+        "findings": "1. 数据库总大小正常。2. /data/openGauss/data/pg_xlog/ 目录占用空间巨大，超过100GB，且内部有大量未归档的WAL文件（.0000000X开头），数量远超wal_keep_segments配置。3. 检查pg_log日志，发现大量重复的归档失败警告：\"archive command failed with exit code 1\"。",
+        "observed_obs": [
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01：归档进程被长事务阻塞。检查pg_stat_activity未发现异常长事务。",
+          "C3-RC-06：主备复制延迟。检查备库状态（gs_ctl query -D /data/openGauss/standby_data）显示同步流复制正常，sent_lsn与replay_lsn差距很小。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于归档命令执行失败的原因。尝试手动执行归档命令，并检查归档目标路径的权限。",
+        "confirmed_rc": "D3-RC-01",
+        "evidence": "1. 手动以数据库运行用户（如omm）身份执行归档命令失败：`sudo -u omm cp /data/openGauss/data/pg_xlog/000000010000000000000001 /archive_path/`，提示\"Permission denied\"。2. 检查发现归档目标目录 /archive_path 的属主和权限为 root:root 755，数据库运行用户 omm 对该目录只有读和执行权限，没有写权限。3. 核对数据库参数文件 postgresql.conf，确认 archive_command 配置为 'cp %p /archive_path/%f'，但未考虑执行用户的权限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正归档目标目录的权限，并清理积压的WAL日志以释放磁盘空间。",
+        "actions_taken": [
+          "1. 修正归档目录权限：`chown omm:dbgrp /archive_path` 并确保有写权限。",
+          "2. 手动执行归档命令测试成功。",
+          "3. 由于WAL积压严重，暂时调大wal_keep_segments，并手动清理部分已确认可归档的旧WAL文件（需谨慎操作）。",
+          "4. 观察一段时间，确认归档进程恢复正常，pg_xlog目录大小稳定，磁盘使用率下降。",
+          "5. 将目录权限配置纳入部署规范。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

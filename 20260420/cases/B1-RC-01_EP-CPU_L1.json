@@ -1,0 +1,119 @@
+{
+  "case_id": "B1-RC-01_EP-CPU_L1",
+  "rc_node": {
+    "id": "B1-RC-01",
+    "canonical_name": "缺少必要索引"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-01",
+        "type": "RC",
+        "canonical_name": "缺少必要索引",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-01",
+        "to": "OB-001",
+        "mechanism": "由于表 `t_order` 缺少 `user_id` 字段上的索引，当应用频繁执行基于 `user_id` 的查询时，优化器无法使用索引扫描，只能选择代价更高的全表扫描来定位数据行。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-016",
+        "mechanism": "高并发场景下，大量查询同时进行全表扫描，需要遍历并处理表中的所有数据页。这个过程是CPU密集型操作，导致数据库进程的CPU使用率持续处于高位，超过了90%的告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发查询因缺少索引触发全表扫描，导致数据库节点CPU持续告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示业务数据库主DN节点（dn_6001）的CPU使用率持续超过95%，持续时间超过10分钟。告警期间，业务侧反馈部分查询响应变慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录告警节点，首先检查当前活跃会话和资源消耗情况，以定位消耗CPU的源头。",
+        "commands_run": [
+          "gsql -p 26000 -d postgres -c \"SELECT pid, query, state, application_name, now()-query_start AS duration FROM dbe_perf.session WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT datname, usename, client_addr, count(*) FROM dbe_perf.session GROUP BY 1,2,3 ORDER BY count DESC LIMIT 5;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT query, calls, total_time, mean_time, rows FROM dbe_perf.statement ORDER BY total_time DESC LIMIT 5;\""
+        ],
+        "findings": "发现大量活跃会话（超过200个）都在执行同一条查询：`SELECT * FROM t_order WHERE user_id = $1`。`dbe_perf.statement` 视图显示该语句调用次数极高，平均执行时间（mean_time）从平时的几毫秒上升到了几百毫秒，总耗时（total_time）排名第一。",
+        "observed_obs": [
+          "OB-004",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02 (高并发短查询CPU争抢)：虽然并发高，但查询已从‘短查询’变为‘慢查询’，平均耗时显著增加，不符合典型短查询特征。",
+          "B1-RC-10 (连接数过高致资源争抢)：连接数未达到配置上限（max_connections=1000），且问题集中在特定查询上，非全局资源争抢。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "针对消耗最高的SQL语句，分析其执行计划，以确定性能瓶颈的根本原因。",
+        "confirmed_rc": "B1-RC-01",
+        "evidence": "使用 `EXPLAIN (ANALYZE, BUFFERS)` 分析问题查询，发现执行计划为 `Seq Scan on t_order`，过滤条件 `Filter: (user_id = $1)`。检查表 `t_order` 的索引定义，确认 `user_id` 字段上没有创建任何索引。`dbe_perf.statement` 中该语句的 `shared_blks_hit` 与 `shared_blks_read` 比值极低，表明发生了大量物理读，这正是全表扫描的典型特征。"
+      },
+      {
+        "phase": "resolution",
+        "description": "为高频查询条件创建索引，消除全表扫描，并观察系统负载变化。",
+        "actions_taken": [
+          "在业务低峰期，使用 gsql 连接数据库：`gsql -p 26000 -d mydb -c \"CREATE INDEX CONCURRENTLY idx_t_order_user_id ON t_order(user_id);\"`",
+          "创建索引后，再次执行 `EXPLAIN ANALYZE SELECT * FROM t_order WHERE user_id = 12345;`，确认执行计划已变为 `Index Scan using idx_t_order_user_id on t_order`。",
+          "观察监控平台，CPU使用率在索引创建完成后10分钟内从95%以上逐渐回落至正常水平（30%以下）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,127 @@
+{
+  "case_id": "C3-RC-03_EP-QRY_L1",
+  "rc_node": {
+    "id": "C3-RC-03",
+    "canonical_name": "表/索引膨胀致空间持续增长"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-03",
+        "type": "RC",
+        "canonical_name": "表/索引膨胀致空间持续增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-03",
+        "to": "OB-027",
+        "mechanism": "由于表上存在大量UPDATE/DELETE操作，且autovacuum未能及时清理死元组，导致表和索引物理文件膨胀，占用的磁盘空间持续快速增长，反映在pg_database_size视图上就是数据库大小突增。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-004",
+        "mechanism": "表和索引的物理文件膨胀后，即使查询只涉及少量有效数据，数据库引擎也需要扫描更多的数据页（包括大量无效的死元组），导致I/O开销显著增加，查询响应时间从毫秒级上升到秒级甚至分钟级。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "核心业务表膨胀导致查询性能急剧下降",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "autovacuum_analyze_scale_factor": "0.1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，核心业务系统的多个关键查询响应时间从平时的100ms以内飙升至10秒以上，部分查询超时，导致用户操作卡顿和投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先通过gsql连接到主库，检查当前活动会话和慢查询。发现多个会话在执行相同的几个业务查询，状态为‘active’，且已运行较长时间。检查系统资源（CPU、内存、I/O）未见明显瓶颈。初步怀疑是执行计划突变或锁等待。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state = 'active' AND query NOT LIKE '%pg_stat_activity%' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.statement WHERE query like '%关键业务表名%' ORDER BY total_time DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted FROM pg_locks WHERE pid IN (SELECT pid FROM pg_stat_activity WHERE state = 'active');\""
+        ],
+        "findings": "发现多个慢查询都涉及同一张核心业务表（例如`t_order`）。执行计划显示为顺序扫描（Seq Scan），但该表上存在相关索引。未发现明显的锁等待。",
+        "observed_obs": [
+          "OB-001",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (缺少必要索引)：检查表结构发现存在相关索引，排除。",
+          "B3-RC-01 (锁资源竞争)：检查pg_locks未发现相关表的排他锁等待，排除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA进一步检查表的统计信息和物理大小。发现该表的数据文件异常庞大，远超其逻辑数据量。同时检查数据库整体空间使用情况，发现近期增长迅猛。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT schemaname, tablename, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_stat_user_tables WHERE tablename = 't_order';\"",
+          "gsql -d postgres -c \"SELECT pg_size_pretty(pg_relation_size('t_order')), pg_size_pretty(pg_total_relation_size('t_order'));\"",
+          "gsql -d postgres -c \"SELECT pg_size_pretty(pg_database_size('业务库名')) as db_size;\"",
+          "gsql -d postgres -c \"SELECT pg_size_pretty(pg_database_size('业务库名')) - (SELECT pg_database_size('业务库名') FROM history_size_table WHERE date = '昨天') as growth;\""
+        ],
+        "confirmed_rc": "C3-RC-03",
+        "evidence": "关键发现：1. 表`t_order`的死元组数量（n_dead_tup）高达数百万，占活元组（n_live_tup）比例超过50%，且`last_autovacuum`时间远早于当前时间，表明autovacuum未能有效清理。2. 该表的物理大小（pg_total_relation_size）是逻辑数据估算大小的3倍以上，存在严重膨胀。3. 数据库总大小（pg_database_size）在过去一周内增长了超过200GB，与业务数据增量严重不符。这些证据共同指向表/索引膨胀是导致查询需要扫描过多无效数据页，进而引发性能下降的根本原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "针对表膨胀问题，采取紧急和长期的修复措施。",
+        "actions_taken": [
+          "紧急措施：在业务低峰期，对膨胀最严重的`t_order`表执行`VACUUM FULL`操作，以回收空间并重建表和索引。命令：`gsql -d postgres -c \"VACUUM FULL VERBOSE ANALYZE t_order;\"`。",
+          "参数调优：调整该表的autovacuum参数，降低触发阈值，提高清理积极性。命令：`gsql -d postgres -c \"ALTER TABLE t_order SET (autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_cost_limit = 2000);\"`。",
+          "长期监控：将表膨胀率（(pg_relation_size - 估算逻辑大小) / 估算逻辑大小）和死元组比例纳入日常监控告警。",
+          "应用优化：建议开发团队评估业务逻辑，减少不必要的UPDATE操作，或考虑使用分区表管理历史数据。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

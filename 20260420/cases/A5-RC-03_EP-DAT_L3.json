@@ -1,0 +1,165 @@
+{
+  "case_id": "A5-RC-03_EP-DAT_L3",
+  "rc_node": {
+    "id": "A5-RC-03",
+    "canonical_name": "备集群数据未追齐主集群"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-03",
+        "type": "RC",
+        "canonical_name": "备集群数据未追齐主集群",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-03",
+        "to": "OB-034",
+        "mechanism": "备集群因自身资源或处理能力问题，无法及时应用从主集群接收到的WAL日志，导致备库的replay_lsn持续落后于主库的sent_lsn，复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-035",
+        "mechanism": "主库的WAL sender进程需要等待备库确认接收并应用WAL日志。当备库复制延迟过高，主库的WAL发送缓冲区可能被积压的WAL日志填满，或主库等待超时，最终导致WAL sender进程与备库的连接断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-037",
+        "mechanism": "在GaussDB主备架构中，WAL日志通常需要先归档才能被清理。WAL sender进程断开导致主备同步中断，主库会持续生成WAL日志但无法发送给备库，归档进程尝试归档这些积压的WAL时，可能因归档目标存储空间不足、权限问题或网络问题而执行失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-055",
+        "mechanism": "当主集群因故障触发容灾倒换流程时，需要备集群的DN接管服务。但备DN在启动前会进行数据一致性检查，发现自身数据（LSN）与主集群最后可用的归档或流复制位点存在巨大差距（数据未追齐），且无法通过流复制补齐，因此拒绝执行接管操作。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-048",
+        "mechanism": "备DN拒绝接管后，容灾倒换失败。运维人员尝试手动修复或检查备集群状态时，使用gs_check工具或查询系统表进行数据页校验，发现由于长时间复制中断和归档失败，备库部分数据页可能处于不完整或陈旧状态，导致checksum校验失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-035",
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA检查了主备集群间的网络状态，使用`ping`和`gs_ctl query -D <data_dir>`命令验证网络连通性和复制连接状态，发现网络链路正常，主备IP可以互通，且历史监控显示在复制延迟开始升高前网络并无中断告警。排除了网络作为根本原因。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换因备库数据延迟未追齐失败并引发数据页校验告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)",
+        "archive_mode": "on",
+        "archive_command": "gs_archive -a -f %p",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，显示容灾演练中，备集群在接管时失败。随后，日常巡检脚本报告在备集群的某个DN上发现数据页checksum校验失败。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA首先登录备集群，尝试手动触发倒换并查看日志。使用`cm_ctl switchover -n <node_id> -D <data_dir>`命令失败。查看备DN的`pg_log`日志，发现大量\"standby cannot accept the switchover request due to inconsistent LSN\"的报错。同时，检查主集群历史监控，发现告警前存在复制延迟。",
+        "commands_run": [
+          "cm_ctl switchover -n 2 -D /gaussdb/data/dn1",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log | grep -E '(switchover|LSN|reject)'",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_get_wal_senders();\"",
+          "gsql -p 26000 -d postgres -c \"SELECT now() - pg_last_xact_replay_timestamp() AS replication_lag;\""
+        ],
+        "findings": "1. 备DN日志明确拒绝接管，原因为LSN不一致。2. 查询主库`pg_stat_get_wal_senders`视图，发现对应备库的`sent_lsn`与`flush_lsn`差距巨大，且`state`曾一度为`stopped`。3. 历史监控图表显示，在约12小时前，主备复制延迟（OB-034）开始从秒级持续增长至小时级。",
+        "observed_obs": [
+          "OB-055",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过检查网络连通性和历史网络监控记录排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA深入分析延迟开始升高时间点的日志。检查主库`pg_log`，发现约12小时前开始持续出现`archive command failed`的ERROR日志。检查备库`pg_log`，发现在相近时间点，WAL receiver日志显示连接正常，但应用速度缓慢。进一步检查备库所在服务器的资源历史记录，发现当时因其他业务进程导致磁盘IO利用率持续100%，CPU负载过高。这导致备库回放WAL的速度远低于主库产生WAL的速度，数据严重未追齐。当主库WAL sender因缓冲区满或超时断开后（OB-035），备库彻底失去了追齐数据的机会。",
+        "confirmed_rc": "A5-RC-03",
+        "evidence": "1. 主库归档日志（`pg_log`）中连续出现`archive command failed`错误（OB-037），对应时间点与复制延迟开始暴增的时间点吻合。2. 备库服务器资源监控历史记录显示，在问题发生时磁盘IO等待时间（await）和CPU负载（load average）异常高，证实备库处理能力不足。3. 通过`gs_ctl query -D <备库数据目录>`查询备库当前回放位点，与主库故障时刻的WAL归档位点比较，存在数十GB的WAL差距，证实数据未追齐。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理备库服务器上无关的高IO进程，释放资源。2. 由于主备差距过大且归档失败，无法通过流复制快速追平。采用从主库执行`gs_basebackup`重新搭建问题备DN的方式。3. 修复归档配置，确保归档命令可靠执行。4. 加强备集群服务器的资源监控与隔离，避免资源争抢。5. 对报checksum错误的数据页，在重建备库后自动修复。",
+        "actions_taken": [
+          "在备库服务器排查并终止非数据库高IO进程。",
+          "在主库使用`gs_basebackup -D /new_backup -h <primary_ip> -p <port> -U replication`获取全量备份。",
+          "停止问题备DN，替换数据目录，修改配置文件后重启。",
+          "检查并修正`archive_command`，测试归档成功。",
+          "配置服务器级别的cgroup，限制数据库进程的资源使用。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

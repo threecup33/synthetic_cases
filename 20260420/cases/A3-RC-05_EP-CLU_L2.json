@@ -1,0 +1,131 @@
+{
+  "case_id": "A3-RC-05_EP-CLU_L2",
+  "rc_node": {
+    "id": "A3-RC-05",
+    "canonical_name": "备DN健康检查长期不通过"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-05",
+        "type": "RC",
+        "canonical_name": "备DN健康检查长期不通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-05",
+        "to": "OB-039",
+        "mechanism": "备DN因健康检查失败（如进程假死、资源耗尽），无法响应集群管理器（CM）发送的心跳探测请求，导致CM连续多次收不到备DN的心跳响应。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "当CM连续检测到某个DN的心跳超时次数超过配置的故障阈值（如连续3次），CM会将该DN标记为故障状态，触发下线流程，并在集群状态中记录该DN已下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式GaussDB集群中，DN是数据存储单元。当CM检测到超过半数的DN（多数派）下线后，集群无法保证数据一致性和服务可用性，CM会主动将集群状态置为不可用（Unavailable），拒绝所有新的读写请求。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备DN健康检查失败导致GaussDB分布式集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "cmserver_heartbeat_timeout": "5s",
+        "cmserver_demote_delay_time": "15s",
+        "cmserver_heartbeat_retry_times": "3"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，提示GaussDB集群状态为“不可用”。通过业务应用验证，所有SQL连接均被拒绝，业务完全中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录集群管理节点，使用cm_ctl工具检查集群整体状态。发现集群状态为Unavailable，且超过半数的DN（2/3）显示为Down状态。进一步查看CM的详细状态和日志，确认CM已触发DN下线流程。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl query -Cvd",
+          "tail -100 /gaussdb/app/log/cm/cm_server-*.log"
+        ],
+        "findings": "cm_ctl query结果显示集群状态为“Unavailable”。详细视图显示DN1状态为Primary，但DN2和DN3状态均为“Down”。CM日志显示大量关于DN2和DN3心跳超时的错误信息，并最终记录“demote xxx dn”的操作。",
+        "observed_obs": [
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-02",
+          "A3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01：网络抖动通常具有瞬时性，且CM日志未显示网络层（如ping）的普遍性丢包或延迟异常，仅表现为特定DN的心跳无响应。A3-RC-02：备DN拒绝接管通常发生在选主阶段，当前现象是备DN在正常运行期间被CM主动下线，且日志未显示备DN因同步落后而拒绝接管的记录。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA登录到状态为Down的DN2和DN3节点，检查GaussDB进程和系统资源。发现DN2和DN3的gaussdb进程虽然存在，但CPU使用率为0%，且通过strace跟踪发现进程阻塞在某个系统调用上，无法处理任何外部请求，包括CM的心跳。这导致CM的心探持续失败，达到重试次数后将其下线。由于多数派DN（2/3）下线，集群进入不可用状态。",
+        "confirmed_rc": "A3-RC-05",
+        "evidence": "1. 在DN2和DN3节点执行 `ps aux | grep gaussdb` 确认进程存在但状态异常（STAT为S，表示休眠）。2. 执行 `top -p <pid>` 观察进程CPU使用率持续为0%。3. 执行 `strace -p <pid>` 发现进程卡在 `futex` 或 `epoll_wait` 等系统调用，无进展，表明进程内部Hang住。4. CM日志序列清晰展示了从“heartbeat timeout”到“demote”的过程，符合健康检查失败的处理逻辑。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于进程已Hang死，无法恢复，采取强制重启故障DN节点，并监控其启动后重新加入集群。",
+        "actions_taken": [
+          "在DN2和DN3节点，使用 `cm_ctl stop -n <node_id> -D <data_dir>` 强制停止故障DN进程（因进程Hang，可能需要加 -m immediate 或 kill -9 辅助）。",
+          "使用 `cm_ctl start -n <node_id> -D <data_dir>` 启动DN进程。",
+          "使用 `cm_ctl query -Cv` 持续观察，直到所有DN状态恢复为Normal，集群状态恢复为Available。",
+          "后续安排对DN2和DN3节点的GaussDB日志及系统日志进行深入分析，排查导致进程Hang的根本原因（如可能的bug或资源死锁）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

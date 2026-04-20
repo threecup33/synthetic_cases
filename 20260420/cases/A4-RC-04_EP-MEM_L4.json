@@ -1,0 +1,230 @@
+{
+  "case_id": "A4-RC-04_EP-MEM_L4",
+  "rc_node": {
+    "id": "A4-RC-04",
+    "canonical_name": "CN配置参数错误"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-04",
+        "type": "RC",
+        "canonical_name": "CN配置参数错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-022",
+        "type": "OB",
+        "canonical_name": "进程other内存使用率高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-04",
+        "to": "OB-018",
+        "mechanism": "CN节点上 max_connections 参数被误设为远高于系统处理能力的值（如10000），导致应用瞬间建立大量连接并提交查询，pg_stat_activity 视图显示大量 active 状态的会话。"
+      },
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "业务应用因突发流量或连接池配置不当，同时向数据库发起远超正常水平的连接请求和查询，导致 pg_stat_activity 中活跃会话数激增。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-015",
+        "mechanism": "大量活跃查询需要线程处理，而 GaussDB 线程池的 max_thread_num 配置有限，导致活跃线程数迅速达到上限，无法为新的查询分配执行线程。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "由于活跃线程数已达上限，新到达的查询请求无法立即获得执行线程，只能在线程池队列中等待，造成队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-016",
+        "mechanism": "大量积压的查询请求和正在执行的查询持续消耗CPU资源进行解析、优化和执行，导致系统CPU使用率持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-022",
+        "mechanism": "高CPU使用率通常伴随高内存分配请求。大量并发查询（特别是涉及排序、hash join的查询）会申请大量 work_mem 等动态内存，导致 GaussDB 进程的“其他内存”（非 shared_buffers）使用率急剧升高。"
+      },
+      {
+        "from": "OB-022",
+        "to": "OB-020",
+        "mechanism": "当 GaussDB 进程的私有内存消耗持续增长，挤占大量物理内存时，操作系统开始将部分不活跃的内存页交换（swap）到磁盘，以腾出物理内存，导致 swap 使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-019",
+        "mechanism": "随着 swap 使用率上升，系统可用物理内存进一步枯竭。当 GaussDB 进程或其子进程尝试申请更多内存，而系统已无物理内存且 swap 空间也接近耗尽时，Linux OOM Killer 被触发，选择高内存占用的进程（如 gaussdb）进行强制终止，以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-01",
+      "wrong_rc_name": "CN进程OOM崩溃",
+      "supporting_obs": [
+        "OB-019",
+        "OB-022"
+      ],
+      "refutation_evidence": "检查操作系统日志 /var/log/messages，发现 OOM Killer 杀死的进程是 gaussdb 的一个子进程（如 WAL writer、checkpointer），而非 CN 主进程本身。使用 gs_ctl status -D /path/to/data 检查 CN 进程状态，发现其仍在运行，只是服务不可用，这与进程直接 OOM 崩溃的表现不符。"
+    },
+    {
+      "wrong_rc_id": "A4-RC-02",
+      "wrong_rc_name": "CN磁盘满致WAL写入失败",
+      "supporting_obs": [
+        "OB-024",
+        "OB-025"
+      ],
+      "refutation_evidence": "使用 df -h 命令检查 CN 节点数据目录、WAL 目录（pg_xlog/pg_wal）所在磁盘分区，发现磁盘使用率仅为 65%，远未达到阈值。同时，检查 pg_log 下的数据库日志，未发现 'could not write to WAL' 或 'No space left on device' 等与磁盘满直接相关的错误信息。排除了因磁盘空间不足导致 WAL 写入失败进而引发连锁反应的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "CN节点max_connections配置错误与突发高并发共同触发OOM",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "10000",
+        "max_thread_num": "1024",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统连续告警：1) CN-01 节点内存使用率超过95%，swap使用率快速上升。2) 随后告警显示 CN-01 节点有进程被 OOM Killer 终止。3) 业务侧反馈大量应用连接失败，查询超时。",
+        "observed_obs": [
+          "OB-019",
+          "OB-020"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 登录 CN-01 节点，首先检查系统状态和数据库进程。",
+        "commands_run": [
+          "top -c -u omm",
+          "free -h",
+          "dmesg | grep -i kill",
+          "gs_ctl status -D /gaussdb/data/dn1"
+        ],
+        "findings": "1) top 显示多个 gaussdb 进程 CPU 使用率很高，物理内存几乎耗尽，swap 持续增长。2) dmesg 显示 oom-killer 杀死了 pid 为 xxxx 的进程，经查是 gaussdb 的一个后台进程。3) CN 主进程仍在运行。初步排除 CN 主进程直接崩溃（A4-RC-01）。检查磁盘空间，发现数据盘使用率正常（65%），排除磁盘满（A4-RC-02）。",
+        "observed_obs": [
+          "OB-016",
+          "OB-022",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (CN进程仍在运行)",
+          "A4-RC-02 (磁盘空间充足)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "深入数据库内部，检查会话和线程状态。",
+        "commands_run": [
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE node_name = 'CN-01';\"",
+          "gsql -p 25308 -d postgres -c \"SHOW max_connections; SHOW max_thread_num;\""
+        ],
+        "findings": "1) pg_stat_activity 显示有超过 3000 个活跃（active）状态的会话，远超平时。2) thread_wait_status 显示活跃线程数已达 max_thread_num (1024)，且队列中有大量等待线程。3) 发现 max_connections 参数被错误地设置为 10000。结合业务反馈，确认在故障前有突发流量。",
+        "observed_obs": [
+          "OB-018",
+          "OB-015",
+          "OB-014"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-10",
+          "A4-RC-04"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "综合分析，确认根因是配置错误与业务突发的共同作用。",
+        "confirmed_rc": "A4-RC-04, B1-RC-10",
+        "evidence": "1) 参数证据：CN 节点的 max_connections 被误设为 10000，为突发海量连接提供了条件。2) 状态证据：pg_stat_activity 中活跃会话数激增至 3000+，thread_wait_status 显示线程池满载且队列积压。3) 时间关联：业务日志确认在故障时刻有营销活动上线，连接请求暴增。4) 因果链：错误的高连接数配置（A4-RC-04）和实际的突发高并发（B1-RC-10）共同导致大量活跃查询（OB-018）-> 线程耗尽与队列积压（OB-015, OB-014）-> 高CPU与高内存消耗（OB-016, OB-022）-> 内存耗尽触发 swap 和 OOM Killer（OB-020, OB-019）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施恢复服务，并修正配置。",
+        "actions_taken": [
+          "1. 紧急联系业务方，暂停部分非核心流量。",
+          "2. 在业务低峰期，使用 gsql 连接 CN，执行 `ALTER SYSTEM SET max_connections = 2000;` 并重启 CN 节点使配置生效（将参数调整至与硬件资源匹配的合理值）。",
+          "3. 建议业务优化连接池配置，避免瞬时建立过多连接。",
+          "4. 审查所有 CN/DN 节点的关键参数配置，建立参数变更审核流程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,122 @@
+{
+  "case_id": "E1-RC-01_EP-DSK_L1",
+  "rc_node": {
+    "id": "E1-RC-01",
+    "canonical_name": "网络带宽不足致同步延迟"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-01",
+        "type": "RC",
+        "canonical_name": "网络带宽不足致同步延迟",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-01",
+        "to": "OB-034",
+        "mechanism": "主备节点间网络带宽不足，导致WAL日志传输速率远低于主库生成速率，备库回放位置持续落后于主库发送位置，复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-024",
+        "mechanism": "由于复制延迟持续升高，主库必须保留大量尚未被备库接收和确认的WAL日志文件，无法被pg_archivecleanup或checkpoint清理，导致pg_xlog/pg_wal目录占用的磁盘空间持续增长，最终触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备网络带宽不足引发WAL积压与磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_wal_senders": "8",
+        "max_replication_slots": "8"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发主库节点磁盘使用率超过90%的告警，告警对象为主库数据目录所在磁盘分区。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库节点，首先检查磁盘空间占用详情，发现pg_xlog目录异常巨大。随后检查主备复制状态，发现复制延迟极高。初步怀疑是复制异常导致WAL积压。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "du -sh /gaussdb/data/pg_xlog",
+          "gsql -p 26000 -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_location, write_location, flush_location, replay_location, sync_priority FROM pg_stat_replication;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS replication_lag_bytes FROM pg_stat_replication;\""
+        ],
+        "findings": "1. /gaussdb/data/pg_xlog目录占用超过200GB。2. pg_stat_replication视图显示备库状态为'streaming'，但replay_lsn严重落后于sent_lsn，延迟超过100GB。",
+        "observed_obs": [
+          "OB-024",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-02：检查备库节点iostat，未发现磁盘I/O等待异常。",
+          "E1-RC-03：查询近期无超大事务（SELECT * FROM pg_stat_activity WHERE state='active' AND xact_start IS NOT NULL ORDER BY xact_start;），且业务无批量数据导入。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "排除备库I/O和大事务因素后，聚焦网络问题。在主备节点间进行网络带宽测试，发现实际传输速率远低于网络标称带宽。结合业务高峰时段WAL生成速率，确认网络带宽是瓶颈。",
+        "confirmed_rc": "E1-RC-01",
+        "evidence": "1. 使用iperf3测试主备间TCP带宽，稳定速率仅为50Mbps，而业务高峰时主库WAL生成速率峰值可达80Mbps。2. 查询历史监控，发现网络带宽使用率在告警前持续接近100%。3. 网络延迟（ping）在业务时段有轻微升高。综合判断，网络带宽不足是复制延迟的根本原因，进而导致主库WAL积压和磁盘空间告警。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时清理部分归档WAL以释放空间，并协调网络团队扩容主备间带宽。",
+        "actions_taken": [
+          "在主库执行：gsql -p 26000 -d postgres -c \"SELECT pg_switch_wal();\" 尝试切换WAL段。",
+          "手动将部分已归档的WAL文件移动到其他存储（需确认备库不再需要）。",
+          "联系网络运维团队，将主备数据库节点间的网络链路从1Gbps升级至10Gbps。",
+          "升级后观察pg_stat_replication视图，复制延迟逐渐下降，pg_xlog目录大小恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

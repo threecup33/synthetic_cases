@@ -1,0 +1,134 @@
+{
+  "case_id": "E3-RC-03_EP-CLU_L2",
+  "rc_node": {
+    "id": "E3-RC-03",
+    "canonical_name": "目标节点资源不足（磁盘/内存）"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-03",
+        "type": "RC",
+        "canonical_name": "目标节点资源不足（磁盘/内存）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-03",
+        "to": "OB-024",
+        "mechanism": "运维操作（如数据导入、备份恢复）需要大量磁盘空间写入临时文件或数据文件，导致目标节点的磁盘使用率迅速上升并超过阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-056",
+        "mechanism": "当磁盘使用率达到100%时，数据库进程（DN）无法继续写入WAL日志或数据文件，导致I/O操作失败，进程因无法处理内部错误而异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，一个DN进程异常退出后，集群管理器（CM）会尝试在其他节点上重建该DN。但由于磁盘空间不足的根本问题未解决，重建过程同样会因无法写入数据而失败，最终导致该分片（shard）不可用，进而使整个集群进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "数据导入操作触发磁盘满，导致DN异常退出及集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_files_per_process": "1000",
+        "shared_buffers": "32GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出集群状态告警，显示集群状态为“不可用”。通过gs_om工具查看集群状态，确认集群已无法提供读写服务。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群管理器状态，发现一个DN（dn_6002）状态为“Down”。尝试通过cm_ctl手动启动该DN失败。查看该DN的pg_log日志，发现大量“could not write to file”和“No space left on device”错误，随后进程退出。",
+        "commands_run": [
+          "gs_om -t status --detail",
+          "cm_ctl query -Cvid dn_6002",
+          "tail -100 /gaussdb/data/dn_6002/pg_log/postgresql-*.log"
+        ],
+        "findings": "DN进程日志明确显示因磁盘空间不足导致I/O失败并退出。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-03",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03（存储硬件故障）：检查操作系统dmesg日志和磁盘SMART信息，未发现硬件错误。",
+          "A1-RC-04（数据文件损坏）：日志错误集中在“写入失败”，而非“读取校验失败”，且发生在进程启动后不久，指向空间问题而非数据损坏。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "登录到dn_6002所在物理节点，检查磁盘使用情况。发现数据盘使用率已达100%。进一步排查，发现故障前运维人员在该节点执行了一个大规模的gs_restore数据恢复操作，该操作产生了大量数据文件，耗尽了磁盘空间。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "du -sh /gaussdb/data/dn_6002/* | sort -rh | head -10",
+          "ps aux | grep gs_restore"
+        ],
+        "confirmed_rc": "E3-RC-03",
+        "evidence": "1. `df`命令显示`/gaussdb/data`挂载点使用率100%。2. `du`命令显示`base`目录和`pg_wal`目录异常巨大。3. 结合DN日志中的“No space left on device”错误，确认根因为运维操作（gs_restore）导致目标节点磁盘资源耗尽。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理磁盘空间，然后重启集群。",
+        "actions_taken": [
+          "1. 紧急清理该节点上非核心的日志文件或临时备份文件以释放部分空间。",
+          "2. 使用`cm_ctl start -n dn_6002`启动故障DN。",
+          "3. 待集群恢复后，立即扩容该节点磁盘或制定数据清理/归档计划。",
+          "4. 建立运维操作前磁盘空间检查的规范流程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

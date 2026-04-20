@@ -1,0 +1,153 @@
+{
+  "case_id": "B1-RC-10_EP-DSK_L2",
+  "rc_node": {
+    "id": "B1-RC-10",
+    "canonical_name": "连接数过高致资源争抢"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-026",
+        "type": "OB",
+        "canonical_name": "temp_files目录占用过大",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-10",
+        "to": "OB-002",
+        "mechanism": "大量并发连接同时执行复杂查询，每个连接分配的 work_mem 有限，当并发排序或哈希操作所需内存超过 work_mem 时，数据库被迫将中间结果写入磁盘临时文件，导致磁盘排序/Hash溢出。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-026",
+        "mechanism": "大量并发连接持续生成临时文件，这些文件累积在数据库的临时文件目录（如 pg_tblspc 或 base/pgsql_tmp）下，导致该目录占用的磁盘空间急剧增长。"
+      },
+      {
+        "from": "OB-026",
+        "to": "OB-024",
+        "mechanism": "临时文件目录占用空间持续增长，最终耗尽数据库所在文件系统的可用空间，触发磁盘使用率超过阈值的告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发连接导致临时文件激增引发磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "3000",
+        "work_mem": "4MB",
+        "temp_file_limit": "-1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘使用率告警，显示主库（Primary）数据盘使用率超过90%。告警信息显示为 `/data/gaussdb` 目录空间不足。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库，首先检查数据库整体大小和表空间使用情况，未发现单个数据库或表异常膨胀。随后检查WAL日志和归档目录，大小正常。最后检查临时文件目录。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT datname, pg_database_size(datname) FROM pg_database ORDER BY 2 DESC;\"",
+          "df -h /data/gaussdb",
+          "du -sh /data/gaussdb/data/base/pgsql_tmp/* 2>/dev/null | sort -rh | head -20"
+        ],
+        "findings": "`/data/gaussdb/data/base/pgsql_tmp` 目录占用超过200GB空间，远超正常水平。目录下存在大量以 `pgsql_tmp` 开头的临时文件。",
+        "observed_obs": [
+          "OB-026"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表/索引膨胀）：检查 `pg_stat_user_tables` 的 `n_dead_tup` 和 `pg_relation_size`，未发现异常膨胀的表。",
+          "C3-RC-05（日志文件无限增长）：检查 `pg_log` 和 `gs_profile` 目录大小，均在配置的日志轮转策略范围内，大小正常。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "DBA怀疑是大量并发查询导致临时文件生成。检查当前活跃会话和临时文件统计信息。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT pid, query, temp_files, temp_bytes FROM dbe_perf.session_stat WHERE temp_files > 0 ORDER BY temp_bytes DESC LIMIT 20;\"",
+          "gsql -d postgres -c \"SHOW work_mem;\"",
+          "gsql -d postgres -c \"SELECT sum(temp_files) as total_temp_files, pg_size_pretty(sum(temp_bytes)) as total_temp_size FROM dbe_perf.session_stat;\""
+        ],
+        "findings": "1. 当前活跃连接数高达1800+，接近 `max_connections` 上限。2. `session_stat` 视图显示大量会话的 `temp_files` 和 `temp_bytes` 值非常高。3. `work_mem` 配置为4MB，对于当前复杂的报表查询可能偏小。4. 临时文件总量与 `du` 命令查看到的空间占用吻合。",
+        "observed_obs": [
+          "OB-002",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-04",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-04（work_mem不足致磁盘排序）：虽然work_mem配置较小是诱因，但根本原因是过高的并发连接数放大了这一问题。单个连接work_mem不足在低并发下可能不显著，高并发下则导致海量临时文件同时产生。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "结合高并发连接数和普遍存在的磁盘排序现象，确认根因。进一步分析应用日志，发现此时正值业务高峰，大量报表任务并发启动。",
+        "confirmed_rc": "B1-RC-10",
+        "evidence": "1. `pg_stat_activity` 显示活跃连接数异常高（1800+）。2. `dbe_perf.session_stat` 显示高比例会话存在 `temp_files`，且 `temp_bytes` 总量巨大。3. 临时文件目录空间占用与统计信息匹配。4. 业务确认此时有大量并发报表查询。这形成了“高并发连接 -> 每个连接work_mem不足 -> 大量并发磁盘排序 -> 临时文件目录爆满 -> 磁盘使用率告警”的完整证据链。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施清理空间并调整配置，长期优化应用连接管理。",
+        "actions_taken": [
+          "紧急清理：重启数据库实例（在业务低峰期），自动清理临时文件目录，释放磁盘空间。",
+          "参数调整：临时将 `work_mem` 从 4MB 调整为 16MB，以减少单个查询产生临时文件的概率。同时评估并计划降低 `max_connections` 至合理水平。",
+          "应用优化：推动业务侧改造，使用连接池（如PgBouncer）复用数据库连接，避免为每个报表任务创建独立连接。将部分报表查询改为异步任务，错峰执行。",
+          "监控增强：增加对 `dbe_perf.session_stat.temp_bytes` 总和的监控，并设置对 `pg_stat_activity` 中活跃连接数的阈值告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

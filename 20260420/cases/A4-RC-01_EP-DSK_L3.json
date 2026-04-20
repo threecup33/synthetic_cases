@@ -1,0 +1,166 @@
+{
+  "case_id": "A4-RC-01_EP-DSK_L3",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN进程因内存泄漏或并发大查询消耗内存超出节点物理内存上限，触发Linux内核OOM Killer机制，强制终止进程以释放内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer选择并杀死了CN进程（在分布式架构中，CN进程在操作系统层面表现为一个数据库进程），导致CN进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，CN是协调节点，负责接收客户端请求和分发查询。主CN进程崩溃后，集群无法处理新的SQL请求，导致整个集群对外服务不可用。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-042",
+        "mechanism": "集群进入不可用状态后，CM（Cluster Manager）可能将CN标记为故障，或CN进程本身已不存在，导致所有新的客户端连接请求（如通过gsql）都被拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-024",
+        "mechanism": "由于客户端连接被拒绝，应用和监控系统无法连接到数据库执行常规的日志轮转、临时文件清理等维护任务。同时，数据库内部可能因进程异常退出留下未清理的临时文件或core dump文件，这些文件持续占用磁盘空间，最终触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-02",
+      "wrong_rc_name": "CN磁盘满致WAL写入失败",
+      "supporting_obs": [
+        "OB-024",
+        "OB-041",
+        "OB-042"
+      ],
+      "refutation_evidence": "通过 `df -h` 检查CN节点磁盘，发现 `/data` 目录使用率为95%，但 `/data/gaussdb/pg_xlog` (WAL目录) 大小正常。进一步检查 `pg_log` 发现无 'could not write to log file' 或 'disk full' 等WAL写入错误日志。使用 `gsql -d postgres -p 25308 -c 'SELECT * FROM pg_stat_get_wal_senders();'` 在主DN上查询WAL发送状态也正常。磁盘空间主要被 `/data/core` 目录下新生成的大型core dump文件和 `/data/gaussdb/pg_log` 下堆积的日志文件占用，而非WAL文件。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因CN进程OOM崩溃引发服务不可用及磁盘告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "256MB",
+        "thread_pool_workers": "64"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示生产环境GaussDB集群中协调节点（CN）所在服务器的 `/data` 分区磁盘使用率超过90%阈值。同时，业务侧反馈应用无法连接到数据库。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录告警的CN节点服务器，检查磁盘空间详情，并尝试连接数据库查看状态。",
+        "commands_run": [
+          "df -h",
+          "du -sh /data/gaussdb/*",
+          "gsql -d postgres -h 192.168.1.10 -p 25308 -U dbadmin -c 'SELECT 1;'",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "`df -h` 确认 `/data` 使用率95%。`du` 发现 `/data/core` 下有一个约4GB的core文件（时间戳约在告警前30分钟），且 `/data/gaussdb/pg_log` 目录较大。`gsql` 连接失败，报错 'Connection refused'。`cm_ctl` 显示集群状态为 'Unavailable'，CN节点状态为 'Down'。",
+        "observed_obs": [
+          "OB-041",
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-02",
+          "A4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-02：检查WAL目录大小正常，且日志中无WAL写入失败记录，排除了因磁盘满导致WAL写入失败进而使CN崩溃的假设。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除磁盘满导致WAL写入失败的假设后，重点排查CN进程异常退出的原因。检查系统日志和数据库日志。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 检查 `/var/log/messages`，发现关键日志行：`kernel: gaussdb invoked oom-killer: gfp_mask=...` 和 `kernel: Killed process (gaussdb) pid 12345, UID 1000, total-vm:...`，时间点与core文件生成时间吻合。2. 检查 `/data/gaussdb/pg_log/postgresql-2024-*.log`，在OOM时间点前，发现大量复杂查询正在执行，且 `dbe_perf.session_memory` 视图的历史快照显示某些会话的内存使用异常高。3. Core文件分析（使用gdb）指向内存分配失败时的堆栈，与一个处理超大结果集的聚合函数相关。结合 `max_process_memory` 配置和当时并发查询数量，推断并发内存需求超出物理内存，触发OOM。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理磁盘空间，重启CN进程，并优化配置防止OOM再次发生。",
+        "actions_taken": [
+          "1. 清理 `/data/core` 下的历史core dump文件及 `/data/gaussdb/pg_log` 下的旧日志文件以释放磁盘空间。",
+          "2. 使用 `cm_ctl start -n cn1` 命令重启CN节点进程。",
+          "3. 优化应用SQL，为涉及大表聚合的查询增加 `LIMIT` 或优化条件。",
+          "4. 临时调低 `work_mem` 参数，并设置 `max_process_memory` 为更保守的值（如物理内存的70%）。",
+          "5. 部署更细粒度的会话内存监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

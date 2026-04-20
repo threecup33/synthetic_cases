@@ -1,0 +1,148 @@
+{
+  "case_id": "E2-RC-05_EP-BKP_L2",
+  "rc_node": {
+    "id": "E2-RC-05",
+    "canonical_name": "WAL归档失败致备份不完整"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-05",
+        "type": "RC",
+        "canonical_name": "WAL归档失败致备份不完整",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-05",
+        "to": "OB-037",
+        "mechanism": "由于归档命令配置错误（如脚本路径不存在），导致WAL日志文件无法被成功复制到归档存储，归档进程持续报错。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令持续失败，导致pg_xlog（或pg_wal）目录下的WAL日志文件无法被清理，旧日志持续堆积，目录占用空间快速增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-050",
+        "mechanism": "gs_basebackup进行物理备份时，需要读取并复制所有WAL日志文件。由于WAL目录异常巨大，备份进程在复制过程中因磁盘I/O压力或超时而失败，返回非0退出码。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因WAL归档失败导致物理备份进程异常退出",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "/home/opengauss/archive_script.sh %p %f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "夜间例行物理备份任务失败告警。通过备份脚本日志发现，执行 gs_basebackup 命令时进程异常退出，返回码为1。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库节点，首先检查备份命令本身和磁盘空间。",
+        "commands_run": [
+          "df -h /data",
+          "tail -100 /var/log/backup.log"
+        ],
+        "findings": "备份目标路径空间充足，备份日志显示 gs_basebackup 在复制数据文件一段时间后卡住，最终超时退出。初步怀疑是数据库内部问题。",
+        "observed_obs": [],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01（目标路径空间充足），E2-RC-03（备份命令语法和权限检查正常）"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "检查数据库状态和关键目录大小，发现WAL目录异常。",
+        "commands_run": [
+          "du -sh /data/openGauss/data/pg_xlog",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\""
+        ],
+        "findings": "1. pg_xlog 目录大小超过200GB，远超正常范围。2. 查询 pg_stat_archiver 视图显示 last_failed_time 为当前时间，last_failed_wal 有值，表明归档持续失败。",
+        "observed_obs": [
+          "OB-025",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-05"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步检查归档配置和日志，确认根因。",
+        "commands_run": [
+          "cat /data/openGauss/data/postgresql.conf | grep archive",
+          "tail -50 /data/openGauss/data/pg_log/postgresql-*.log"
+        ],
+        "confirmed_rc": "E2-RC-05",
+        "evidence": "1. 配置文件 archive_command 指向的脚本路径 '/home/opengauss/archive_script.sh' 不存在（该脚本曾被误删除）。2. 数据库日志中持续打印 'archive command failed with exit code 127' 错误，与配置错误相符。归档失败导致WAL堆积，进而使依赖完整WAL链的 gs_basebackup 失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复归档命令并清理积压的WAL日志。",
+        "actions_taken": [
+          "1. 恢复正确的归档脚本并修正 archive_command 配置。",
+          "2. 执行 gs_ctl checkpoint 强制创建检查点。",
+          "3. 手动执行归档命令测试成功。",
+          "4. 观察 pg_xlog 目录大小逐渐恢复正常后，重新发起备份任务并成功。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

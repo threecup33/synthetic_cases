@@ -1,0 +1,130 @@
+{
+  "case_id": "A5-RC-05_EP-CLU_L2",
+  "rc_node": {
+    "id": "A5-RC-05",
+    "canonical_name": "备集群资源不足无法启动"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-05",
+        "type": "RC",
+        "canonical_name": "备集群资源不足无法启动",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-05",
+        "to": "OB-055",
+        "mechanism": "容灾倒换时，备集群DN节点因内存资源不足，无法加载完整的shared_buffers和启动必要的后台进程，导致其拒绝提升为主DN。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-040",
+        "mechanism": "备DN拒绝接管后，其进程状态异常或无法响应CM（Cluster Manager）的心跳检测，导致CM连续检测到心跳超时，判定该DN下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，当CM检测到关键DN（如多数派或主DN）下线且无法自动恢复时，集群状态机切换为不可用状态，停止对外服务，以防止数据不一致。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾倒换因备集群内存不足导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "max_process_memory": "64GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群状态告警，显示生产集群状态为“不可用”。业务应用连接全部失败，返回连接被拒绝的错误。通过CM管理界面查看，集群状态显示为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到CM管理节点，使用cm_ctl工具检查集群详细状态。发现其中一个DN（假设为dn_6002）状态为“Down”，且其对应的备DN（位于容灾站点）状态异常，显示为“Unknown”。尝试在容灾站点手动启动该备DN失败。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "cm_ctl check -B",
+          "ssh standby_site 'gs_ctl start -D /gaussdb/data/dn_6002 -Z datanode'"
+        ],
+        "findings": "cm_ctl query显示dn_6002状态为Down，其对应的备DN在容灾站点。在容灾站点执行gs_ctl start启动该备DN时，进程短暂启动后立即退出，日志中报错。",
+        "observed_obs": [
+          "OB-040",
+          "OB-055"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-03",
+          "A5-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-03。检查容灾站点备DN的pg_xlog目录和复制状态，使用`gs_ctl querybuild -D /gaussdb/data/dn_6002`确认其LSN已与主库故障前基本一致，数据已追齐，排除数据未追齐导致无法启动。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析容灾站点备DN的启动日志。发现其报错信息与内存分配失败相关。进一步检查容灾站点备DN所在服务器的资源使用情况。",
+        "confirmed_rc": "A5-RC-05",
+        "evidence": "1. 查看备DN启动日志（`/gaussdb/data/dn_6002/pg_log/postgresql-*.log`），发现错误：`FATAL: could not map anonymous shared memory: Cannot allocate memory`。\n2. 登录容灾站点服务器，执行`free -g`和`cat /proc/meminfo`，发现可用内存远小于主集群DN节点的配置。主DN配置`shared_buffers=32GB`，而容灾站点备服务器可用内存仅剩20GB，无法满足数据库启动时对共享内存的分配需求。\n3. 检查容灾站点服务器上是否有其他进程占用了大量内存，发现一个未纳入监控的测试程序异常运行，占用了超过30GB内存。"
+      },
+      {
+        "phase": "resolution",
+        "description": "释放容灾站点备DN服务器的内存资源，确保其满足数据库启动要求，然后重新触发倒换或启动备DN。",
+        "actions_taken": [
+          "在容灾站点服务器上，定位并终止异常占用内存的测试程序。",
+          "再次检查服务器可用内存，确认满足`shared_buffers`及其他内存参数的分配需求。",
+          "在容灾站点，使用`gs_ctl start -D /gaussdb/data/dn_6002 -Z datanode`成功启动备DN。",
+          "通过CM管理界面，将容灾集群提升为生产角色，恢复业务。",
+          "制定并执行容灾环境资源巡检规范，确保备集群资源规格不低于主集群。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

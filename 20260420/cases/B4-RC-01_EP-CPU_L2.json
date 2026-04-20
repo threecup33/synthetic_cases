@@ -1,0 +1,129 @@
+{
+  "case_id": "B4-RC-01_EP-CPU_L2",
+  "rc_node": {
+    "id": "B4-RC-01",
+    "canonical_name": "线程池大小配置不足"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-01",
+        "type": "RC",
+        "canonical_name": "线程池大小配置不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-01",
+        "to": "OB-015",
+        "mechanism": "线程池最大线程数（thread_pool_attr）配置过低，当并发连接请求超过此限制时，所有可用的工作线程（worker）都被占用，导致活跃线程数达到上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "由于所有工作线程都在处理现有请求，新到达的查询请求无法立即分配到工作线程，只能在监听线程（listener）管理的队列中等待，造成线程池队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-016",
+        "mechanism": "监听线程需要持续轮询队列状态、管理请求分发，同时处理大量积压请求的上下文切换开销巨大。此外，已获得线程的查询在CPU上执行，而队列中的请求等待也消耗监听线程的CPU资源，导致整体CPU使用率持续高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置不足引发CPU持续高负载",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "'16,2,(cpubind:0-3)'",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示某CN节点的CPU使用率持续超过95%，持续时间超过10分钟。通过操作系统命令top观察，占用CPU的主要是GaussDB的进程。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录问题CN节点，首先检查当前活跃会话和查询状态，以排除慢查询或锁等待导致CPU高的可能性。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT count(*), state FROM dbe_perf.session_stat GROUP BY state;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT query, state, duration FROM dbe_perf.session_stat WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT wait_status, count(*) FROM dbe_perf.wait_events WHERE wait_status!='none' GROUP BY wait_status;\""
+        ],
+        "findings": "发现大量会话状态为‘active’，但执行的查询多为简单的点查，单个查询耗时并不长（<100ms）。未发现明显的锁等待事件。这初步排除了由少数几个复杂慢查询（B4-RC-02）或锁竞争（B3-RC-01）导致CPU饱和的假设。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-02",
+          "B3-RC-01",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-02：未发现长期运行的慢查询。",
+          "B3-RC-01：wait_events中未显示显著的锁等待。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "既然不是单个查询慢，则可能是并发调度问题。DBA检查线程池状态，并与当前连接数、CPU核数进行对比分析。",
+        "confirmed_rc": "B4-RC-01",
+        "evidence": "执行命令 `gsql -d postgres -p 25308 -c \"SELECT name, setting FROM pg_settings WHERE name LIKE 'thread_pool%';\"` 发现 `thread_pool_attr` 配置为 ‘16,2,(cpubind:0-3)’，即最大工作线程数为16。同时，通过 `gsql -d postgres -p 25308 -c \"SELECT count(*) FROM dbe_perf.thread_wait_status WHERE thread_name LIKE 'worker%' AND status='accepted';\"` 查询到活跃的工作线程数持续为16（达到上限）。再通过 `gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.threadpool_status;\"` 观察到 `pending_request_count`（队列中等待的请求数）持续高达数百。结合业务反馈此时并发请求约300个，远超过16个工作线程的处理能力。根本原因是线程池最大线程数配置（16）相对于业务实际并发量（~300）严重不足，导致请求队列积压，监听线程和有限的工作线程在高并发调度下陷入繁忙，引发CPU使用率持续超过90%。"
+      },
+      {
+        "phase": "resolution",
+        "description": "根据服务器CPU核数（32核）和业务并发模式，动态调整线程池配置，并观察效果。",
+        "actions_taken": [
+          "使用gsql连接数据库，执行：`ALTER SYSTEM SET thread_pool_attr TO '64,4,(cpubind:0-31)';`",
+          "执行 `SELECT pg_reload_conf();` 使配置生效（在线生效，无需重启）。",
+          "持续监控 `dbe_perf.threadpool_status` 视图和节点CPU使用率，确认 `pending_request_count` 下降至个位数，CPU使用率回落至正常水平（40%-60%）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

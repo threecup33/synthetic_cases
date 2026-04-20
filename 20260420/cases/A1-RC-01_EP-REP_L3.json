@@ -1,0 +1,180 @@
+{
+  "case_id": "A1-RC-01_EP-REP_L3",
+  "rc_node": {
+    "id": "A1-RC-01",
+    "canonical_name": "DN工作负载内存突增超出上限"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-01",
+        "type": "RC",
+        "canonical_name": "DN工作负载内存突增超出上限",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-01",
+        "to": "OB-016",
+        "mechanism": "内存不足导致系统频繁进行内存交换（swap），交换过程消耗大量CPU资源，同时数据库进程因内存争抢而频繁调度，CPU使用率飙升。"
+      },
+      {
+        "from": "A1-RC-01",
+        "to": "OB-019",
+        "mechanism": "工作负载内存需求持续超出物理内存上限，导致操作系统OOM Killer被触发，以终止占用内存最多的进程来释放内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer选择并终止了主DN（Primary）的gaussdb进程，导致数据库实例异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-035",
+        "mechanism": "主DN进程异常退出，导致其上的WAL sender进程也随之终止，与备库（Standby）的WAL流复制连接断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-034",
+        "mechanism": "WAL sender进程断开后，备库无法继续接收主库发送的WAL日志，导致备库的replay_lsn停滞不前，与主库的sent_lsn差距（复制延迟）持续增大。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-02",
+      "wrong_rc_name": "网络分区致多数派DN失联",
+      "supporting_obs": [
+        "OB-035",
+        "OB-034"
+      ],
+      "refutation_evidence": "使用 `cm_ctl query` 检查集群状态，发现主备节点间的网络链路正常，`ping` 和 `traceroute` 测试无丢包和延迟异常。使用 `gsql` 连接CM（Cluster Manager）查询 `pgxc_node` 视图，显示所有节点状态均为正常，未出现节点离线告警（OB-040）。同时，检查主备节点间的防火墙和网络设备日志，未发现阻断或异常事件。因此排除网络分区问题。"
+    }
+  ],
+  "narrative": {
+    "title": "主DN因内存突增被OOM Killer终止导致主备复制延迟告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“主备复制延迟持续升高”告警，延迟曲线从几分钟前开始陡增，目前已超过30分钟。备库的查询返回陈旧数据。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录备库，使用 gsql 检查复制状态。发现 WAL sender 进程消失，确认连接断开。初步怀疑网络或主库进程问题。检查网络连通性正常后，登录主库节点排查。",
+        "commands_run": [
+          "# 在备库检查复制状态",
+          "gsql -d postgres -c \"SELECT pid, state, sender_sent_location, receiver_replay_location, sync_state FROM pg_stat_get_wal_senders();\"",
+          "# 检查备库pg_log，发现连接断开日志",
+          "tail -100 /var/lib/opengauss/data/pg_log/postgresql-$(date +%Y-%m-%d).log | grep -E 'disconnect|terminating'",
+          "# 测试主备网络连通性",
+          "ping -c 5 <primary_ip>",
+          "# 通过CM查看集群状态",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "备库 `pg_stat_get_wal_senders` 视图无记录，确认 WAL sender 进程不存在（OB-035）。备库日志显示“FATAL: could not receive data from WAL stream: server closed the connection unexpectedly”。CM查询显示主DN状态为“Down”（OB-040），集群处于降级状态（OB-043）。网络 ping 测试正常。",
+        "observed_obs": [
+          "OB-035",
+          "OB-040",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-01",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区) - 网络测试和CM节点状态查询未发现网络隔离证据。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "登录主库物理服务器，检查操作系统日志和数据库进程状态。发现OOM Killer日志，并关联到数据库进程异常退出的时间点。进一步分析内存使用历史，定位到触发内存突增的特定业务操作。",
+        "commands_run": [
+          "# 检查系统日志，发现OOM记录",
+          "grep -i 'killed process' /var/log/messages",
+          "# 检查数据库进程是否存在",
+          "ps aux | grep gaussdb | grep -v grep",
+          "# 分析内存使用历史（若部署了监控）",
+          "# 查询故障前活跃的、可能消耗大内存的会话（从备库或历史视图）",
+          "gsql -d postgres -h <standby_ip> -c \"SELECT * FROM dbe_perf.session_history WHERE start_time > now() - interval '1 hour' ORDER BY query_mem DESC LIMIT 10;\"",
+          "# 检查数据库错误日志",
+          "tail -200 /var/lib/opengauss/data/pg_log/postgresql-$(date +%Y-%m-%d).log"
+        ],
+        "confirmed_rc": "A1-RC-01",
+        "evidence": "系统日志 `/var/log/messages` 显示在复制延迟开始的时间点，有一条记录：`\"Out of memory: Killed process 12345 (gaussdb) ...\"`（OB-019）。同时，`ps` 命令确认主库 gaussdb 进程不存在（OB-056）。结合从备库查询到的 `session_history` 信息，发现在故障发生前几分钟，有一个分析型查询开始执行，该查询涉及大表关联和排序，预估内存使用远超单个 `work_mem` 配置，且并发执行，导致总工作负载内存需求瞬间超过 `max_process_memory` 限制，触发系统OOM Killer。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先重启主DN恢复服务，然后优化问题查询并调整资源管控。",
+        "actions_taken": [
+          "使用 `cm_ctl start -n <node_name>` 命令重启故障的主DN节点，恢复主备复制。",
+          "与开发团队沟通，对识别出的消耗内存过大的查询进行优化：增加索引避免全表扫描，将大查询拆分为分批处理。",
+          "评估并调整数据库内存参数，在 `postgresql.conf` 中适当调低每个后端进程的 `work_mem`，并设置会话级 `memory_limit` 以防止单个查询耗尽内存。",
+          "考虑部署更细粒度的资源池（Resource Pool）来隔离分析型负载和事务型负载。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

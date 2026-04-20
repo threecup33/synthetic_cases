@@ -1,0 +1,164 @@
+{
+  "case_id": "E2-RC-01_EP-DSK_L3",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-051",
+        "mechanism": "备份目标路径所在的磁盘分区剩余空间不足以容纳完整的物理备份文件，导致备份进程在写入时检测到空间不足。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-050",
+        "mechanism": "gs_basebackup进程在尝试写入备份数据时，因目标磁盘空间不足而触发I/O错误，进程异常退出并返回非零退出码。"
+      },
+      {
+        "from": "OB-050",
+        "to": "OB-053",
+        "mechanism": "备份进程因空间不足提前终止，导致生成的备份文件不完整，文件大小远小于预期或为空文件。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-024",
+        "mechanism": "备份文件虽然异常，但仍占用了部分磁盘空间。更重要的是，数据库主库数据文件（pg_database_size）在备份期间持续增长，与备份失败无关，但共同导致磁盘使用率最终超过告警阈值。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "业务应用持续写入大量数据，导致数据库主库的数据文件物理大小（pg_database_size）在短时间内显著增加，直接消耗了磁盘空间。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E2-RC-02",
+      "wrong_rc_name": "备份期间长事务阻塞备份进程",
+      "supporting_obs": [
+        "OB-050"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，查询 dbe_perf.session_stat_activity 视图，未发现运行时间超过备份开始时间的长事务。同时，检查 pg_stat_activity 中等待事件，未发现备份进程（gs_basebackup）处于等待 AccessShareLock 的状态。备份日志中也无‘waiting for AccessShareLock’或类似锁等待超时的记录。"
+    }
+  ],
+  "narrative": {
+    "title": "GaussDB物理备份因目标盘空间不足失败并触发磁盘告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，提示数据库主节点（Primary）的 `/backup` 目录所在磁盘分区使用率达到95%，超过90%的告警阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主节点，检查磁盘空间使用详情，并发现 `/backup` 目录下有一个新生成的但大小异常的备份文件。同时，检查备份任务日志发现失败记录。初步怀疑是备份失败导致空间未释放或备份进程被阻塞。",
+        "commands_run": [
+          "df -h /backup",
+          "ls -lh /backup/gaussdb_full_backup_$(date +%Y%m%d).tar",
+          "tail -50 /gaussdb/log/pg_log/postgresql-$(date +%Y-%m-%d)*.log | grep -A5 -B5 basebackup",
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query_start, wait_event_type, wait_event FROM dbe_perf.session_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "du -sh /gaussdb/data/dn1/base"
+        ],
+        "findings": "1. `/backup` 分区使用率95.5%，剩余空间仅10GB。2. 备份文件 `/backup/gaussdb_full_backup_20231027.tar` 大小仅为1.2GB，远小于平时约50GB的规模。3. 数据库日志显示 gs_basebackup 进程于告警前启动，但随后报错‘could not write to file \"/backup/...\": No space left on device’并退出，返回码为1。4. 数据库会话中无长事务。5. 数据库数据目录大小约为200GB，较上周增长约20GB。",
+        "observed_obs": [
+          "OB-053",
+          "OB-050",
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-02",
+          "E2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-02 (通过检查会话和等待事件，排除了长事务阻塞备份进程的可能性)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA综合所有信息，确认根因。备份启动时，目标分区剩余空间已不足以容纳完整的数据库备份（约50GB）。虽然备份进程因空间不足而失败，但失败前已写入部分数据（1.2GB）。与此同时，业务数据持续增长（pg_database_size突增），两者共同作用，最终将磁盘使用率推高至告警阈值。",
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "1. 备份日志明确报错‘No space left on device’。2. `df` 命令显示备份目标分区 `/backup` 在备份开始前剩余空间仅约10GB。3. 计算所需备份大小（数据目录200GB + 必要的WAL）远大于10GB。4. 排除锁阻塞等其他干扰因素。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理 `/backup` 目录下的历史备份文件以释放空间，并扩容备份磁盘或更改备份至更大容量的存储。同时，优化备份策略，增加备份前磁盘空间检查，并设置更早的磁盘使用率预警。",
+        "actions_taken": [
+          "1. 清理 /backup 目录中过期的历史备份文件。",
+          "2. 监控告警恢复后，重新执行 gs_basebackup 命令进行全量备份。",
+          "3. 将备份前磁盘空间检查脚本加入备份任务流程。",
+          "4. 计划对备份存储进行扩容。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

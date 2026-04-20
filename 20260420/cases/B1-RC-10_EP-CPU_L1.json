@@ -1,0 +1,121 @@
+{
+  "case_id": "B1-RC-10_EP-CPU_L1",
+  "rc_node": {
+    "id": "B1-RC-10",
+    "canonical_name": "连接数过高致资源争抢"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用层连接池配置不当，导致大量并发连接涌入数据库。每个连接通常对应一个活跃的客户端会话，这些会话同时执行查询，使得 pg_stat_activity 视图中的 active 状态会话数量激增。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量活跃查询并发执行，每个查询都需要解析、优化、执行，消耗CPU计算资源。当并发活跃查询数量远超CPU核心数时，CPU调度队列变长，上下文切换开销增大，导致CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "应用连接池配置不当导致主库CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "cpu_cores": "16"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，显示数据库主节点（Primary）的CPU使用率持续超过95%，持续时间超过15分钟。通过操作系统命令 `top` 确认，`gaussdb` 进程的CPU占用率极高。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录数据库，检查当前活跃会话和查询负载，以判断是何种操作导致CPU高消耗。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT count(*), state FROM dbe_perf.session_stat GROUP BY state;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT count(*) as active_count FROM dbe_perf.session_stat WHERE state = 'active';\"",
+          "gsql -d postgres -p 26000 -c \"SELECT datname, usename, application_name, client_addr, state, query FROM dbe_perf.session_stat WHERE state = 'active' LIMIT 20;\"",
+          "gsql -d postgres -p 26000 -c \"SHOW max_connections;\""
+        ],
+        "findings": "发现活跃会话数（active state）异常高，达到近800个，远超业务正常水平（约50-100个）。这些活跃会话大部分来自同一个应用服务器网段，执行的查询多为简单的点查和范围查询，单个查询本身并不复杂。数据库配置的 `max_connections` 为5000，当前总连接数约850个。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01 (大量并发全表扫描)：检查了部分活跃查询的执行计划（使用 `EXPLAIN ANALYZE`），发现大部分查询都使用了索引扫描（Index Scan），未观察到大规模全表扫描。",
+          "C1-RC-02 (高并发短查询CPU争抢)：此假设与现象部分吻合，但需要进一步确认根源。排查重点转向为何会突然出现如此高并发的短查询。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA联系应用团队，确认在告警时间点附近，应用进行了重启部署。检查应用配置后发现，其数据库连接池的最大连接数参数被误配置为一个极大值（如1000），且未设置合理的空闲连接回收策略。应用重启后，所有服务实例同时创建了大量到数据库的连接，并保持活跃状态执行请求，导致数据库主节点瞬间承受了远超其CPU处理能力的并发查询压力。",
+        "confirmed_rc": "B1-RC-10",
+        "evidence": "1. `dbe_perf.session_stat` 显示异常高的活跃会话数，且来源IP集中。2. 与应用团队确认的配置变更时间点与CPU告警时间点完全吻合。3. 单个查询执行计划正常，排除SQL本身性能问题。4. 备库（Standby）CPU使用率正常，压力集中在主库，符合连接直接冲击主库的特征。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低主库负载，并修正应用配置。",
+        "actions_taken": [
+          "与应用团队协作，立即回滚或修复应用连接池配置，将最大连接数设置为合理值（如100），并启用连接池的快速空闲回收机制。",
+          "在应用配置生效前，临时在数据库层面通过 `pg_terminate_backend()` 函数终止部分来自问题应用服务器的空闲（idle）会话，以快速释放部分资源。但谨慎操作，避免影响核心业务会话。",
+          "建议应用团队后续对连接池配置进行评审，并设置不同环境（开发、测试、生产）的差异化配置。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

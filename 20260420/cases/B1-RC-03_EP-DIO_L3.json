@@ -1,0 +1,164 @@
+{
+  "case_id": "B1-RC-03_EP-DIO_L3",
+  "rc_node": {
+    "id": "B1-RC-03",
+    "canonical_name": "autovacuum被禁用或配置不当"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum被禁用或配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-03",
+        "to": "OB-006",
+        "mechanism": "autovacuum进程负责自动执行ANALYZE以更新统计信息。当autovacuum被禁用或配置不当（如autovacuum_naptime过长、autovacuum_analyze_threshold过高）时，ANALYZE操作无法及时触发，导致表的统计信息严重滞后于实际数据分布。"
+      },
+      {
+        "from": "B1-RC-03",
+        "to": "OB-007",
+        "mechanism": "autovacuum进程负责清理UPDATE/DELETE操作产生的死元组。当autovacuum被禁用或配置不当（如autovacuum_vacuum_cost_delay过高、autovacuum_max_workers过少）时，清理速度跟不上死元组的产生速度，导致死元组比例持续累积并超过阈值。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-001",
+        "mechanism": "优化器依赖准确的统计信息（如行数、数据分布）来生成高效的执行计划。当统计信息严重滞后时，优化器可能误判索引扫描的成本，错误地选择全表扫描作为执行计划。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-001",
+        "mechanism": "高比例的死元组增加了表的物理大小，使得即使使用索引扫描也需要读取更多的数据页。这进一步推高了索引扫描的预估成本，使得优化器更倾向于选择（错误的）全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要顺序读取表中的所有数据页，当表数据量巨大时，会产生大量的物理I/O操作。相比于高效的索引扫描，全表扫描的执行时间显著增加，导致查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-028",
+        "mechanism": "大量并发执行的、响应时间异常升高的全表扫描查询，持续向磁盘子系统发起高强度的顺序读I/O请求。当I/O请求速率超过磁盘的处理能力时，I/O队列开始堆积，导致每个I/O请求的平均等待时间（await）持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到数据库，使用`\\d+`命令检查了响应慢的核心业务表，发现表上已存在与WHERE条件匹配的B-tree索引。进一步使用`EXPLAIN (ANALYZE, BUFFERS)`分析慢查询，发现执行计划中确实显示了索引的存在，但优化器仍然选择了'Seq Scan'。这表明索引本身是存在的，问题在于优化器没有选择它，从而排除了'缺少必要索引'的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "因autovacuum配置不当导致统计信息滞后与表膨胀，引发全表扫描风暴及磁盘I/O饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "500",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库主节点磁盘I/O等待时间（await）持续超过100ms，且磁盘使用率（util%）接近100%。同时，业务侧反馈多个核心查询接口响应时间从平时的毫秒级飙升到数秒甚至数十秒。",
+        "observed_obs": [
+          "OB-028",
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主节点，使用`iostat -x 1`确认磁盘await指标异常。随后通过gsql连接数据库，查询`dbe_perf.session_stat_activity`视图，发现大量状态为'active'的查询，其执行时间远超正常范围。选取其中一个慢查询进行深入分析。",
+        "commands_run": [
+          "iostat -x 1",
+          "gsql -d postgres -c \"SELECT datname, usename, query, state, to_char(now() - query_start, 'HH24:MI:SS') as duration FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY duration DESC LIMIT 10;\""
+        ],
+        "findings": "发现大量长时间运行的查询，其执行计划（通过后续EXPLAIN分析）均显示为对某几张核心业务表的全表扫描（Seq Scan）。",
+        "observed_obs": [
+          "OB-018",
+          "OB-005",
+          "OB-001"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (缺少必要索引)：检查表结构后发现相关索引已存在，但优化器未使用。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA怀疑是统计信息或表膨胀问题导致优化器误判。首先检查表的统计信息和膨胀情况。然后检查autovacuum相关配置和运行状态。",
+        "confirmed_rc": "B1-RC-03",
+        "evidence": "1. 执行`SELECT schemaname, relname, n_live_tup, n_dead_tup, round(n_dead_tup::numeric/(n_live_tup+n_dead_tup), 4) as dead_ratio, last_autovacuum, last_autoanalyze FROM pg_stat_user_tables WHERE relname IN ('core_table1', 'core_table2');` 发现核心表的死元组比例(dead_ratio)超过40%，且`last_autoanalyze`时间在24小时之前。\n2. 执行`SHOW autovacuum;` 返回`on`。\n3. 执行`SHOW autovacuum_analyze_threshold; SHOW autovacuum_analyze_scale_factor; SHOW autovacuum_vacuum_scale_factor; SHOW autovacuum_vacuum_cost_delay;` 发现`autovacuum_vacuum_cost_delay`被设置为`100ms`（默认应为20ms），且`autovacuum_analyze_threshold`被设置为`10000`（过高）。\n4. 查询`dbe_perf.autovacuum`视图，发现几乎没有正在运行的autovacuum worker。综合证据表明，由于autovacuum成本延迟配置过高且分析阈值设置不当，导致autovacuum进程既不及时清理死元组（造成表膨胀），也不及时更新统计信息，最终引发优化器选择全表扫描。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解与根本解决。",
+        "actions_taken": [
+          "1. 临时措施：在业务低峰期，对核心业务表手动执行`ANALYZE VERBOSE core_table1, core_table2;` 以立即更新统计信息。同时，对死元组比例极高的表执行`VACUUM (VERBOSE, ANALYZE) core_table1;`。\n2. 根本解决：通过gsql动态调整参数（需评估影响）：`ALTER SYSTEM SET autovacuum_vacuum_cost_delay = '20ms'; ALTER SYSTEM SET autovacuum_analyze_threshold = '500';`。然后执行`SELECT pg_reload_conf();` 使配置生效。\n3. 长期规划：建议将`autovacuum_analyze_threshold`和`autovacuum_vacuum_scale_factor`根据表大小进行更精细化的表级别设置，并加强对此类配置的变更审核与监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

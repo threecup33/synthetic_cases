@@ -1,0 +1,122 @@
+{
+  "case_id": "C2-RC-02_EP-DIO_L1",
+  "rc_node": {
+    "id": "C2-RC-02",
+    "canonical_name": "work_mem过大致并发内存消耗"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-02",
+        "type": "RC",
+        "canonical_name": "work_mem过大致并发内存消耗",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-02",
+        "to": "OB-020",
+        "mechanism": "work_mem参数设置过高（如256MB），当大量并发查询同时执行排序、哈希连接等操作时，每个会话都会申请大量内存，导致物理内存迅速耗尽，操作系统被迫将内存页交换（swap）到磁盘，以腾出物理内存空间。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-028",
+        "mechanism": "操作系统频繁进行内存页换入换出（swap in/out），产生了大量额外的磁盘I/O操作。这些I/O与数据库本身的读写I/O叠加，导致磁盘队列深度增加，I/O等待时间（await）持续升高，表现为磁盘I/O饱和。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发查询因work_mem配置过高触发内存交换，导致磁盘I/O饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "256MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘I/O等待率（await）持续超过50ms的告警，告警持续10分钟未恢复。同时，业务侧反馈多个应用查询响应时间变慢。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库节点，首先检查操作系统层面的I/O和内存状态，以区分是数据库内部I/O压力还是系统资源问题。",
+        "commands_run": [
+          "iostat -x 1 5",
+          "free -h",
+          "vmstat 1 5",
+          "top -b -n 1 | head -20"
+        ],
+        "findings": "iostat显示磁盘await指标持续在80-120ms高位，%util接近100%。free命令显示可用内存（available）极低，swap使用量（used）在持续快速增长。vmstat显示si（swap in）和so（swap out）指标持续非零，且数值较高。top显示GaussDB进程占用大量内存，但CPU使用率并不极端。",
+        "observed_obs": [
+          "OB-020",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-02",
+          "C2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01 (随机读负载突增)：检查pg_stat_statements视图，未发现大量新的或突增的随机读密集型查询模式。",
+          "C4-RC-02 (checkpoint期间full_page_writes致I/O突发)：检查pg_stat_bgwriter，checkpoints_timed和checkpoints_req数量正常，未发现checkpoint频率异常。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑是内存不足导致swap，进而引发I/O问题。进一步排查数据库内存配置和当前会话内存使用情况。",
+        "confirmed_rc": "C2-RC-02",
+        "evidence": "1. 使用gsql连接数据库，查询work_mem配置：`SHOW work_mem;`，结果为256MB。\n2. 查询当前活跃会话及其内存使用：`SELECT pid, query, application_name, state, (pg_stat_get_activity_memory_contexts(pid)->'work_mem')::bigint as work_mem_used FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid();`。发现大量（约200个）并发活跃会话，每个会话的work_mem_used都接近或达到256MB。\n3. 估算并发内存消耗：200个会话 * 256MB ≈ 50GB，远超服务器物理内存（32GB）。结合之前观察到的swap持续增长，确认根因为work_mem配置过高，在高并发场景下导致物理内存耗尽，触发大量swap，进而引发磁盘I/O瓶颈。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整work_mem参数，并优化相关查询。",
+        "actions_taken": [
+          "1. 在业务低峰期，通过gsql执行动态调整：`SET work_mem TO '16MB';`（针对当前会话）并观察影响。确认有效后，在postgresql.conf中将work_mem从256MB修改为16MB。",
+          "2. 使用gs_ctl reload重新加载配置：`gs_ctl reload -D /gaussdb/data/db1`。",
+          "3. 建议业务侧对需要大内存的复杂查询（如大表排序、哈希连接）进行优化，例如增加索引、分批处理。",
+          "4. 监控swap使用率和磁盘I/O等待时间，确认指标恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

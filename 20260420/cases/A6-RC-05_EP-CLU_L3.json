@@ -1,0 +1,191 @@
+{
+  "case_id": "A6-RC-05_EP-CLU_L3",
+  "rc_node": {
+    "id": "A6-RC-05",
+    "canonical_name": "线程池耗尽新请求无法处理"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-05",
+        "type": "RC",
+        "canonical_name": "线程池耗尽新请求无法处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-05",
+        "to": "OB-014",
+        "mechanism": "线程池中所有工作线程均被占用，新到达的客户端连接请求无法立即获得处理线程，只能进入等待队列，导致队列长度持续增长。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-015",
+        "mechanism": "线程池队列积压的直接原因是所有工作线程（数量由thread_pool_size配置）都处于活跃状态，正在处理其他请求，导致活跃线程数达到配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-042",
+        "mechanism": "由于没有空闲线程处理新的连接请求，数据库监听端口虽然开放，但新的TCP连接在完成三次握手后，无法被数据库服务进程accept并分配线程，最终导致连接超时或被拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）定期通过配置的IP和端口向DN发送心跳探测。由于DN的线程池已满，CM的心跳连接请求也被拒绝，导致CM连续多次无法与DN建立连接，从而判定该DN节点下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，当CM检测到多数派DN节点下线（或无法连接）时，会触发集群状态切换，将集群标记为不可用状态，以防止数据不一致。此时所有业务操作均会失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A6-RC-02",
+      "wrong_rc_name": "长事务未提交持续占用资源",
+      "supporting_obs": [
+        "OB-005",
+        "OB-010"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到一个尚未完全阻塞的CN节点，查询`dbe_perf.thread_wait_status`和`pg_stat_activity`视图，发现虽然存在一些运行时间较长的查询（OB-005），但并未观察到大量锁等待（OB-010）的典型模式。进一步检查`pg_locks`，未发现被长事务持有的阻塞性锁（如AccessExclusiveLock）。同时，监控显示系统CPU和I/O负载并不高，与长事务持续占用大量计算或I/O资源的特征不符。因此排除长事务阻塞作为根本原因。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因DN线程池耗尽导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "64",
+        "max_connections": "5000",
+        "cmserver_heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警，显示生产GaussDB集群状态为“不可用”。业务应用大量报错，提示数据库连接失败。通过CM管理界面查看，集群状态确认为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先尝试通过gsql连接集群的CN节点，发现连接极其缓慢，大部分连接请求超时。成功连接上一个CN后，立即检查集群状态。同时，登录服务器检查系统资源。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h cn1 -p 5432 -d postgres -c \"SELECT * FROM pgxc_node;\"",
+          "top -n 1",
+          "netstat -anp | grep 5432 | grep ESTABLISHED | wc -l"
+        ],
+        "findings": "`cm_ctl query`显示集群状态为`Unavailable`。`pgxc_node`查询显示，三个DN节点中，有两个状态为`Unknown`。系统load average很高（OB-017），但CPU使用率并未饱和（约70%）。数据库端口存在大量ESTABLISHED连接。初步怀疑是DN节点故障。",
+        "observed_obs": [
+          "OB-017",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A6-RC-02",
+          "A1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (DN内存突增) 被快速排除，因为监控显示DN节点内存使用率平稳，无OOM迹象。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于状态为`Unknown`的DN节点。尝试直接连接该DN的管理端口，发现连接被拒绝。登录到该DN所在主机，检查数据库进程和日志。同时，为了排查长事务假设，深入分析当前活动会话。",
+        "commands_run": [
+          "gsql -h dn1 -p 5433 -d postgres -c \"SELECT 1;\"",
+          "ps aux | grep gaussdb",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "gsql -h cn2 -p 5432 -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_statistics WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -h cn2 -p 5432 -d postgres -c \"SELECT locktype, mode, granted, pid FROM pg_locks WHERE granted = false;\""
+        ],
+        "findings": "直接连接DN端口失败，日志中未记录明显的崩溃或错误。数据库主进程存在且CPU占用为0。在CN上查询发现大量`active`状态的会话（OB-018），但锁等待数量很少。这开始指向资源耗尽的场景，而非单纯的锁阻塞。检查DN的`pg_stat_activity`受限，因为连接不上。",
+        "observed_obs": [
+          "OB-018",
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A6-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A6-RC-02 (长事务) 被排除，证据见red_herrings部分。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "既然DN进程存活但拒绝连接，且非长事务阻塞，重点转向线程池和连接处理机制。通过CN节点查询分布式线程池状态视图（GaussDB特有）。",
+        "commands_run": [
+          "gsql -h cn2 -p 5432 -d postgres -c \"SELECT node_name, thread_pool_busy, thread_pool_max, thread_pool_waiting FROM dbe_perf.thread_pool_status;\""
+        ],
+        "findings": "查询结果显示，故障DN（dn1）的`thread_pool_busy`等于`thread_pool_max`（均为64），且`thread_pool_waiting`数值非常高（数百）。这表明该DN的所有工作线程都在忙碌，且有大量请求在队列中等待（OB-014，OB-015）。结合之前连接被拒的现象（OB-042），根因明确为线程池耗尽。CM因无法建立心跳连接而判定DN下线（OB-040），最终导致集群不可用（OB-041）。",
+        "confirmed_rc": "A6-RC-05",
+        "evidence": "`dbe_perf.thread_pool_status`视图明确显示故障DN的`thread_pool_busy`达到配置上限，且`thread_pool_waiting`队列积压严重，直接证明了线程池资源已耗尽，新请求（包括CM心跳和业务连接）无法被处理。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即终止部分占用线程池的会话以释放线程，恢复CM心跳和基本连接。随后分析导致线程池耗尽的具体SQL，进行优化，并评估调整`thread_pool_size`的合理性。",
+        "actions_taken": [
+          "通过操作系统信号SIGTERM终止部分GaussDB工作线程（需谨慎，在测试环境验证后执行），使线程池出现空闲线程。",
+          "CM成功建立心跳，集群状态自动恢复为`Normal`。",
+          "业务恢复后，立即从`dbe_perf.thread_pool_status`和`pg_stat_activity`中抓取导致高并发占用的SQL语句。",
+          "对识别出的慢查询和低效SQL进行优化，例如增加索引、调整查询写法。",
+          "根据业务峰值并发需求，在低峰期评估并适当调大`thread_pool_size`参数，并设置`thread_pool_attr`中的队列长度限制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

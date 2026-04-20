@@ -1,0 +1,117 @@
+{
+  "case_id": "B1-RC-02_EP-CPU_L1",
+  "rc_node": {
+    "id": "B1-RC-02",
+    "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-02",
+        "type": "RC",
+        "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-02",
+        "to": "OB-001",
+        "mechanism": "由于autoanalyze被禁用，核心业务表在经历大量数据变更后，统计信息严重滞后。优化器基于过时的统计信息（例如，认为表很小）错误地选择了全表扫描的执行计划，而实际上应该使用索引扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-016",
+        "mechanism": "大量并发查询错误地选择了全表扫描计划，导致需要顺序读取海量数据页并进行过滤。这种高强度的顺序I/O和CPU密集型的数据处理操作，使得数据库进程的CPU使用率持续处于高位，系统负载急剧上升。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因autoanalyze禁用导致统计信息滞后，引发全表扫描风暴及CPU饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autoanalyze": "off",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续时间超过15分钟。同时，业务侧反馈多个核心查询响应时间显著变慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录主节点，首先使用gsql连接数据库，检查当前活跃会话和资源消耗情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, query_start, query FROM dbe_perf.session_stat WHERE state='active' AND query NOT LIKE '%dbe_perf%' ORDER BY query_start DESC LIMIT 10;\"",
+          "top -c -u gaussdb -n 1 | head -20"
+        ],
+        "findings": "发现大量活跃会话（约50个）正在执行相同的几个业务查询，状态为‘active’，且无锁等待。top命令显示多个gaussdb进程CPU占用率接近100%。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": "C1-RC-01（大量并发全表扫描）：观察到大量相同查询，但需要确认执行计划。C1-RC-02（高并发短查询）：查询并非短查询，执行时间已变长，且CPU消耗模式更符合长时计算。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步分析问题查询的执行计划，并检查相关表的统计信息状态。",
+        "confirmed_rc": "B1-RC-02",
+        "evidence": "1. 对其中一个高CPU消耗的查询执行EXPLAIN ANALYZE，发现优化器对关键的大表（`orders`，实际大小约50GB）选择了全表扫描（Seq Scan），而该表在`order_date`列上存在索引。\n2. 检查`orders`表的统计信息：`SELECT schemaname, tablename, last_analyze, last_autoanalyze, n_mod_since_analyze FROM pg_stat_all_tables WHERE tablename = 'orders';` 结果显示`last_analyze`和`last_autoanalyze`均为NULL，`n_mod_since_analyze`高达数千万。\n3. 检查数据库参数：`gsql -d postgres -c 'SHOW autoanalyze;'` 返回结果为`off`。\n4. 手动对该表执行`ANALYZE orders;`后，再次解释同一查询，执行计划变为高效的索引扫描（Index Scan）。业务查询响应时间立即恢复正常，系统CPU使用率在几分钟内回落至正常水平（<30%）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "根本原因是`autoanalyze`参数被错误地设置为`off`，导致表在经历大规模数据导入和更新后，统计信息未及时更新，优化器无法生成正确的执行计划。",
+        "actions_taken": [
+          "1. 立即修改数据库参数，启用autoanalyze：`gsql -d postgres -c \"ALTER SYSTEM SET autoanalyze = 'on';\"`，并执行`SELECT pg_reload_conf();`使配置生效。",
+          "2. 对受影响的几个核心大表（包括`orders`, `customers`, `items`）立即执行手动`ANALYZE`操作，以快速纠正当前问题。",
+          "3. 审查并调整`autovacuum_analyze_threshold`和`autovacuum_analyze_scale_factor`参数，为高频更新的大表设置更积极的analyze阈值。",
+          "4. 将`autoanalyze`参数的配置纳入运维基线检查清单，防止类似误配置再次发生。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

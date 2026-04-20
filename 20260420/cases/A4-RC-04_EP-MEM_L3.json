@@ -1,0 +1,169 @@
+{
+  "case_id": "A4-RC-04_EP-MEM_L3",
+  "rc_node": {
+    "id": "A4-RC-04",
+    "canonical_name": "CN配置参数错误"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-04",
+        "type": "RC",
+        "canonical_name": "CN配置参数错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-023",
+        "type": "OB",
+        "canonical_name": "共享内存使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-04",
+        "to": "OB-023",
+        "mechanism": "CN节点上`shared_buffers`参数被误配置为物理内存的80%，导致数据库启动后即占用大量共享内存，接近操作系统内核参数`kernel.shmall`和`kernel.shmmax`的限制，使得可用于其他进程和文件缓存的物理内存锐减。"
+      },
+      {
+        "from": "OB-023",
+        "to": "OB-020",
+        "mechanism": "由于物理内存被`shared_buffers`过度占用，当业务查询需要额外内存（如work_mem）时，操作系统被迫将不活跃的内存页交换（swap）到磁盘，以腾出物理内存，导致swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-017",
+        "mechanism": "频繁的swap in/out操作（页面换入换出）产生了大量的磁盘I/O等待，导致大量进程处于`D`（不可中断睡眠）状态，系统负载平均值（load average）因此飙升，远超CPU核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-018",
+        "mechanism": "高系统负载和I/O等待导致所有正在执行的查询（包括简单的查询）处理速度极慢，大量查询长时间处于`active`状态，无法完成，在`pg_stat_activity`视图中堆积。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-019",
+        "mechanism": "大量`active`查询持续占用内存（如会话内存、排序/哈希内存），而系统已无可用物理内存且swap已用尽。OOM Killer被触发，选择占用内存大的进程（包括GaussDB的CN进程）进行强制终止，以回收内存。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-01",
+      "wrong_rc_name": "CN进程OOM崩溃",
+      "supporting_obs": [
+        "OB-019"
+      ],
+      "refutation_evidence": "检查操作系统日志`/var/log/messages`，发现OOM Killer杀死的进程是`gaussdb`的CN进程，这符合OB-019的现象。但进一步分析，进程崩溃是结果而非原因。通过`gsql`连接幸存的其他CN节点，查询`dbe_perf.session_memory`和`pg_stat_activity`，并未发现单条SQL或会话消耗异常巨大的`work_mem`。同时，在OOM发生前，监控已显示OB-023（共享内存高）和OB-020（swap高）持续存在，表明是系统性内存配置问题导致资源耗尽，而非单一进程突发内存泄漏（A4-RC-01的典型特征）。"
+    }
+  ],
+  "narrative": {
+    "title": "CN节点shared_buffers配置过高触发OOM导致集群降级",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "80GB",
+        "work_mem": "64MB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台连续告警：1）集群状态降级（部分CN不可用）；2）节点10.0.0.11（CN-2）的OOM Killer被触发；3）该节点swap使用率在告警前已持续达到95%。业务反馈部分查询超时失败。",
+        "observed_obs": [
+          "OB-019",
+          "OB-043"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录管理节点，使用cm_ctl检查集群状态。发现CN-2节点状态为Down，集群运行在降级模式。登录CN-2节点，检查操作系统日志和数据库日志。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "tail -100 /var/log/messages | grep -i oom",
+          "tail -100 /gaussdb/data/db1/pg_log/postgresql-*.log"
+        ],
+        "findings": "1. `cm_ctl`显示CN-2状态异常。2. `/var/log/messages`确认OOM Killer杀死了PID为`8842`的`gaussdb`进程。3. 数据库日志在进程终止前无ERROR日志，但有大量检查点完成变慢的提示。通过`gsql`连接幸存的CN-1节点，检查当前活动会话和内存使用。",
+        "observed_obs": [
+          "OB-040",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (理由见red_herrings部分)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除突发OOM后，聚焦于系统性内存压力。检查CN-2节点（已重启恢复）及同规格CN-1节点的内存配置和近期使用趋势。",
+        "commands_run": [
+          "gsql -p 25308 -d postgres -c \"SHOW shared_buffers;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT * FROM dbe_perf.shared_memory_detail;\"",
+          "free -h",
+          "cat /proc/meminfo | grep -E 'Shmem|Swap'",
+          "grep -E '^kernel\\.shm(max|all)' /etc/sysctl.conf"
+        ],
+        "confirmed_rc": "A4-RC-04",
+        "evidence": "1. 在CN-2上执行`SHOW shared_buffers;`显示为`80GB`。该节点物理内存总大小为`96GB`。2. `free -h`和`/proc/meminfo`显示，数据库启动后，`Shared memory`占用接近`80GB`。3. 检查`/etc/sysctl.conf`，`kernel.shmmax`设置为`90GB`，`shared_buffers`配置已接近此上限。4. 对比运维手册，发现该配置是在一次性能调优中被错误地从`24GB`修改为`80GB`，未考虑操作系统和其他进程的内存需求。过高的`shared_buffers`导致系统可用内存枯竭，是引发swap激增、负载飙升、查询堆积直至触发OOM的根源。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整shared_buffers参数并重启CN节点，后续修改集群配置模板。",
+        "actions_taken": [
+          "1. 在幸存的CN-1节点上，使用`gsql`执行`ALTER SYSTEM SET shared_buffers TO '24GB';`并`SELECT pg_reload_conf();`（避免立即重启影响业务）。",
+          "2. 在运维窗口期，依次重启CN-2及其他CN节点，使新的`shared_buffers`配置生效。",
+          "3. 使用`cm_ctl`检查集群状态，确认所有CN节点恢复，集群状态恢复正常。",
+          "4. 更新集群的标准化配置模板，将`shared_buffers`设置为物理内存的25%-40%，并加入配置审核流程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

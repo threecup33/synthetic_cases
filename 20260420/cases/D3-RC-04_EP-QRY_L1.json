@@ -1,0 +1,119 @@
+{
+  "case_id": "D3-RC-04_EP-QRY_L1",
+  "rc_node": {
+    "id": "D3-RC-04",
+    "canonical_name": "约束冲突（唯一键/外键）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-04",
+        "type": "RC",
+        "canonical_name": "约束冲突（唯一键/外键）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-04",
+        "to": "OB-005",
+        "mechanism": "批量INSERT语句中部分数据违反表上的唯一键约束，导致该语句在等待一个永远不会被授予的锁（AccessExclusiveLock on index），从而长时间处于running状态但无实际进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "由于该批量INSERT语句长时间卡住，应用端设置的查询超时被触发，导致应用层感知到该查询的响应时间异常升高并超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "批量导入因唯一键冲突导致语句Hang及查询超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "0",
+        "statement_timeout": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用运维报告，一个定期的批量数据导入任务（INSERT INTO ... SELECT ...）执行时间从平时的5分钟飙升至超过30分钟仍未完成，应用连接池报出大量查询超时错误。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，使用gsql连接数据库，首先检查当前活动会话状态。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT pid, query_start, state, query, wait_event_type, wait_event FROM dbe_perf.session WHERE state = 'active' AND query LIKE '%INSERT%';\"",
+          "gsql -d postgres -p 5432 -c \"SELECT locktype, relation::regclass, mode, granted, pid, pg_blocking_pids(pid) FROM pg_locks WHERE pid = <卡住的PID>;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT pg_current_xlog_location();\"",
+          "gsql -d postgres -p 5432 -c \"\\d+ target_table_name\""
+        ],
+        "findings": "发现一个INSERT会话状态为'active'，但已运行超过30分钟。其等待事件为'Lock'，等待事件类型为'Lock'。进一步查询该会话持有的锁，发现它在等待一个`AccessExclusiveLock`锁，且该锁未被授予。检查目标表结构，确认其上存在一个唯一索引。",
+        "observed_obs": [
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01",
+          "D3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (等待行锁被其他事务阻塞)：检查pg_locks未发现该会话在等待任何行级锁（tuple）。",
+          "B3-RC-01 (长事务未及时提交持锁)：检查所有长事务，未发现持有冲突锁的长时间未提交事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "怀疑是唯一键冲突导致INSERT在尝试插入重复键值时，需要获取索引上的排他锁来检查/插入索引项，但可能与其他后台进程（如autovacuum）或自身产生冲突，导致等待。通过分析源数据和手动测试部分数据确认冲突。",
+        "confirmed_rc": "D3-RC-04",
+        "evidence": "1. 执行`gsql -d postgres -p 5432 -c 'EXPLAIN (VERBOSE) INSERT INTO target_table SELECT * FROM source_table WHERE ...;'` 分析执行计划，确认涉及唯一索引。2. 抽样执行源查询中部分数据的手动INSERT，立即返回错误：`ERROR: duplicate key value violates unique constraint \\\"target_table_uniq_idx\\\"`。确认批量导入的源数据中存在违反目标表唯一键约束的记录。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止卡住的INSERT会话，清理冲突数据后重新执行导入，并建议应用在导入前进行数据去重或使用ON CONFLICT子句。",
+        "actions_taken": [
+          "gsql -d postgres -p 5432 -c \"SELECT pg_terminate_backend(<卡住的PID>);\"",
+          "在源数据端执行去重操作：`INSERT INTO target_table SELECT DISTINCT * FROM source_table WHERE ... ON CONFLICT (unique_column) DO NOTHING;`",
+          "建议开发修改批量导入逻辑，加入冲突处理机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

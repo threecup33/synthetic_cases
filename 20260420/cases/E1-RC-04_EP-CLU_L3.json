@@ -1,0 +1,166 @@
+{
+  "case_id": "E1-RC-04_EP-CLU_L3",
+  "rc_node": {
+    "id": "E1-RC-04",
+    "canonical_name": "归档命令长期失败"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-04",
+        "type": "RC",
+        "canonical_name": "归档命令长期失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-04",
+        "to": "OB-037",
+        "mechanism": "由于归档脚本中使用了错误的远程存储凭据，导致每次执行归档命令（archive_command）时都因认证失败而返回非零退出码，数据库日志中持续记录归档失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令持续失败，导致已切换的WAL段文件（pg_xlog/pg_wal）无法被成功归档并删除。WAL文件在本地目录中不断累积，目录大小持续快速增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录位于数据库数据盘上，其大小异常增长直接占用了大量磁盘空间。由于数据盘本身空间有限，最终导致整个数据盘的使用率超过95%的告警阈值，并持续上升。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-040",
+        "mechanism": "当数据盘使用率达到100%时，主DN进程尝试写入新的WAL文件或数据文件时发生I/O错误，进程因无法写入关键文件而异常退出（crash）。集群管理器（CM）通过心跳检测发现主DN进程消失，将其标记为下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式部署中，主DN下线后，CM尝试触发备DN升主流程。但由于备DN在追赶WAL时也因磁盘满问题出现I/O错误，健康检查不通过，拒绝接管。CM无法选出新的主DN，导致该分片（shard）无可用主节点，整个集群进入不可用状态（部分数据无法访问）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E1-RC-01",
+      "wrong_rc_name": "网络带宽不足致同步延迟",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA在初期观察到备库复制延迟（OB-034）升高，怀疑是网络问题。但通过 `gsql -d postgres -c \"SELECT local_role, peer_role, sync_state, sync_priority FROM pg_stat_get_wal_senders();\"` 检查WAL发送进程状态，发现连接正常，未断开。进一步使用 `iftop` 或 `nethogs` 监控主备间网络流量，发现带宽使用率远未达到上限，且网络延迟（ping）正常。排除了网络带宽不足导致延迟并最终引发故障的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "归档脚本配置错误致磁盘写满引发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "'/home/omm/scripts/archive_wal.sh %p %f'",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群进入不可用状态（Red）。业务应用反馈连接部分数据库分片失败，报错“无法连接到服务器”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录OM管理节点，使用cm_ctl检查集群状态。发现其中一个分片（例如group_1）的主DN状态为Down，备DN状态为Normal但未升主。检查该分片主DN所在物理节点的系统资源。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "ssh db_node1 \"df -h /data/gaussdb\"",
+          "ssh db_node1 \"tail -100 /data/gaussdb/pg_log/postgresql-*.log\""
+        ],
+        "findings": "1. cm_ctl显示 group_1 的 primary DN (dn_6001) 状态为“Down”，standby DN (dn_6002) 状态为“Normal”，但集群状态为“Unavailable”。2. 主DN节点（db_node1）的 /data 分区使用率为100%。3. 主DN日志最后显示大量“PANIC: could not write to file \"pg_xlog/...\": No space left on device”错误，随后进程终止。同时，日志中更早时间开始持续出现“archive command failed with exit code 1”、“archiving write-ahead log file ... failed too many times, will try again later”的警告。",
+        "observed_obs": [
+          "OB-024",
+          "OB-040",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-04",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01 (通过检查网络流量和WAL sender状态排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于归档失败和磁盘满的因果关系。检查归档脚本和配置，并验证归档命令。",
+        "confirmed_rc": "E1-RC-04",
+        "evidence": "1. 手动执行归档脚本测试：`sudo -u omm /home/omm/scripts/archive_wal.sh pg_xlog/0000000100000001000000DE 0000000100000001000000DE`，脚本返回错误“ssh: connect to host backup_storage port 22: Connection timed out”。2. 检查脚本内容，发现其中使用 `scp` 命令将WAL文件拷贝到远程备份服务器 `backup_storage`，但该服务器的主机名解析失败（DNS配置错误或主机已下线）。3. 查询数据库配置确认：`gsql -p 6001 -d postgres -c \"SELECT name, setting FROM pg_settings WHERE name LIKE '%archive%';\"`，确认 `archive_command` 依赖此脚本。由于该命令自一周前配置变更后一直失败，导致WAL无法清理，最终写满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理磁盘空间，修复归档配置，恢复集群。",
+        "actions_taken": [
+          "1. 在db_node1上，临时移动或清理部分非核心日志文件，释放少量磁盘空间（如5%）。",
+          "2. 启动主DN进程：`cm_ctl start -n db_node1 -D /data/gaussdb/dn1`。",
+          "3. 主DN启动后，立即修改归档命令为临时本地目录，确保归档成功：`gsql -p 6001 -d postgres -c \\\"ALTER SYSTEM SET archive_command TO 'cp %p /tmp/archive_wal/%f';\\\"`，并重载配置。",
+          "4. 观察WAL开始归档和清理，磁盘空间逐渐释放。",
+          "5. 修复归档脚本中的远程主机连接问题（更正主机地址或使用IP）。",
+          "6. 将归档命令改回修复后的脚本，并测试成功。",
+          "7. 清理临时归档目录，并设置磁盘空间监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

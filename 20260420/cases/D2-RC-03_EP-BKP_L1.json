@@ -1,0 +1,123 @@
+{
+  "case_id": "D2-RC-03_EP-BKP_L1",
+  "rc_node": {
+    "id": "D2-RC-03",
+    "canonical_name": "XID wraparound未及时处理"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-03",
+        "type": "RC",
+        "canonical_name": "XID wraparound未及时处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-049",
+        "type": "OB",
+        "canonical_name": "XID age接近wraparound危险阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-03",
+        "to": "OB-049",
+        "mechanism": "由于未及时执行VACUUM FREEZE或开启autovacuum_freeze_max_age，数据库中的事务ID（XID）持续增长，导致最老事务的年龄（age）接近或超过20亿（2^31）的wraparound危险阈值。"
+      },
+      {
+        "from": "OB-049",
+        "to": "OB-050",
+        "mechanism": "当XID age接近wraparound阈值时，数据库为防止数据丢失，会强制进入只读模式以阻止新事务。此时，gs_basebackup等备份工具尝试获取备份所需的快照或读取数据时，会因数据库处于只读保护状态而失败，返回非0的退出码。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "GaussDB主库因XID wraparound进入只读保护导致物理备份失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_freeze_max_age": "2000000000",
+        "vacuum_freeze_min_age": "50000000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到备份系统告警，显示当日凌晨的GaussDB物理全量备份任务失败。备份日志显示gs_basebackup命令执行失败，返回退出码1。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录主库节点，首先检查备份目标路径空间和网络连通性，均正常。尝试手动执行备份命令复现问题，并检查数据库状态。",
+        "commands_run": [
+          "df -h /backup",
+          "gs_basebackup -D /tmp/test_backup -h 127.0.0.1 -p 5432 -U backup_user",
+          "gsql -p 5432 -c \"SELECT pg_is_in_recovery();\"",
+          "gsql -p 5432 -c \"SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;\""
+        ],
+        "findings": "手动执行gs_basebackup同样失败，报错信息包含'could not access status of transaction'或类似内容。数据库未处于恢复模式。查询发现，模板数据库template0的datfrozenxid年龄（age）已超过19.5亿，接近20亿的紧急阈值。",
+        "observed_obs": [
+          "OB-049"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-02",
+          "E2-RC-03",
+          "D2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-02 (备份期间长事务阻塞备份进程): 检查pg_stat_activity未发现运行时间超过备份窗口的长事务。",
+          "E2-RC-03 (备份工具配置错误): 使用与之前成功备份相同的参数和账号手动执行也失败，排除配置错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步检查数据库的autovacuum运行情况和XID wraparound相关参数，确认根因。",
+        "confirmed_rc": "D2-RC-03",
+        "evidence": "1. 查询`SELECT name, setting FROM pg_settings WHERE name LIKE '%freeze%';` 显示`autovacuum_freeze_max_age`设置为20亿（默认值）。2. 查询`SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_stat_all_tables WHERE n_dead_tup > 0 ORDER BY n_dead_tup DESC LIMIT 5;` 发现多个系统表（如pg_database, pg_authid）的last_autovacuum时间远早于当前时间，说明针对防止wraparound的autovacuum未及时触发或完成。3. 结合`age(datfrozenxid)`接近阈值和备份失败的现象，确认为XID age达到危险阈值，数据库进入保护性只读状态，导致任何需要创建快照的操作（包括备份）失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急处理XID wraparound问题，恢复数据库可写状态后重新执行备份。",
+        "actions_taken": [
+          "在业务低峰期，以单用户模式（-m immediate）启动数据库，绕过只读保护。",
+          "执行紧急VACUUM FREEZE操作：`VACUUM FREEZE;`（此操作会扫描所有数据库并冻结旧事务ID）。",
+          "操作完成后，正常重启数据库。",
+          "验证XID age：`SELECT datname, age(datfrozenxid) FROM pg_database;`，确认年龄已大幅降低。",
+          "重新执行失败的备份任务并成功。",
+          "长期措施：调整`autovacuum_freeze_max_age`为一个更保守的值（如15亿），并加强监控`max(age(datfrozenxid))`。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

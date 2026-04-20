@@ -1,0 +1,167 @@
+{
+  "case_id": "D3-RC-03_EP-QRY_L3",
+  "rc_node": {
+    "id": "D3-RC-03",
+    "canonical_name": "数据类型不匹配"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-03",
+        "type": "RC",
+        "canonical_name": "数据类型不匹配",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-03",
+        "to": "OB-005",
+        "mechanism": "应用层传入的字符串参数与表字段的整数类型不匹配，导致优化器无法使用索引，生成全表扫描的执行计划。该查询需要扫描数千万行数据，执行时间从毫秒级变为分钟级，在pg_stat_activity中长时间处于‘active’状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-012",
+        "mechanism": "该慢查询长时间运行，持有事务ID和可能的数据页锁。后续其他需要访问相同数据行的DML操作（如UPDATE）因等待该事务释放锁而被阻塞，等待时间超过了数据库配置的lock_timeout（默认5分钟）。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-010",
+        "mechanism": "超过lock_timeout的会话被强制取消，但在其等待期间，pg_stat_activity中会记录这些会话处于‘waiting’状态，锁等待视图（pg_locks）显示大量会话在等待同一个锁。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-018",
+        "mechanism": "锁等待导致大量并发查询（包括被阻塞的DML和后续的查询）无法完成，它们都堆积在pg_stat_activity中，显示为‘active’或‘idle in transaction’状态，活跃会话数远高于正常水平。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-004",
+        "mechanism": "大量活跃查询堆积消耗了数据库连接池和计算资源，导致新的业务查询请求无法及时获取资源执行，整体查询响应时间（P99）从正常的几十毫秒飙升至数秒甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "D3-RC-01",
+      "wrong_herring_name": "权限配置错误",
+      "supporting_obs": [
+        "OB-004",
+        "OB-018"
+      ],
+      "refutation_evidence": "DBA使用gsql连接数据库，执行`\\du`命令检查应用账号权限，确认其拥有对目标表的SELECT权限。同时，在pg_stat_activity中观察到慢查询语句本身是‘active’状态而非‘idle’，且错误日志（pg_log）中没有出现‘permission denied’类的错误。权限问题通常会导致查询立即失败，而非长时间运行后引发连锁阻塞。"
+    }
+  ],
+  "narrative": {
+    "title": "参数类型隐式转换引发全表扫描与锁等待，导致业务查询大面积超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "5min",
+        "statement_timeout": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统触发告警，显示核心交易接口的数据库查询P99响应时间从平均50ms突增至5s以上，大量前端请求超时。用户投诉无法完成交易。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查数据库整体状态和活跃会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE application_name = 'myapp' GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, state, query, query_start FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid, query FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid WHERE NOT granted ORDER BY query_start;\""
+        ],
+        "findings": "1. 发现超过30个活跃会话，其中数个核心查询已运行超过10分钟（正常应<1s）。2. 锁视图显示大量UPDATE语句在等待`AccessShareLock`和行锁，被阻塞的会话等待时间已接近5分钟。3. 初步怀疑是锁竞争导致。",
+        "observed_obs": [
+          "OB-018",
+          "OB-010",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "D3-RC-01",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "D3-RC-01: 检查应用账号权限正常，且慢查询本身在执行，非权限错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦分析运行时间最长的几个源头查询。使用explain分析其执行计划，并与历史计划对比。",
+        "commands_run": [
+          "gsql -d mydb -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = '10086' AND status = 'PAID';\"",
+          "gsql -d mydb -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = 10086 AND status = 'PAID';\"",
+          "gsql -d mydb -c \"\\d+ orders\"",
+          "gsql -d mydb -c \"SELECT schemaname, tablename, attname, typname FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON a.attrelid = c.oid JOIN pg_catalog.pg_type t ON a.atttypid = t.oid WHERE c.relname = 'orders' AND a.attname = 'user_id';\""
+        ],
+        "confirmed_rc": "D3-RC-03",
+        "evidence": "1. `EXPLAIN`显示，当`user_id`条件为字符串`'10086'`时，执行计划为`Seq Scan`（全表扫描），耗时极长。2. 当`user_id`条件为整数`10086`时，执行计划为`Index Scan`（索引扫描），耗时<10ms。3. 表结构确认`orders.user_id`字段类型为`integer`。4. 与应用开发确认，新上线的代码版本错误地将整数参数以字符串形式传入。数据类型不匹配导致优化器无法使用`user_id`上的B-tree索引，引发全表扫描。该慢查询持有了事务锁，进而阻塞了后续大量更新操作。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急修复应用代码并重启服务，同时kill阻塞源头会话以快速恢复。",
+        "actions_taken": [
+          "使用`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%user_id = \\'10086\\'%' AND state = 'active';`终止问题源头会话。",
+          "通知开发团队修复代码，确保传入参数类型与数据库字段类型一致。",
+          "建议开发环境增加SQL审核，对WHERE条件中的类型隐式转换进行告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

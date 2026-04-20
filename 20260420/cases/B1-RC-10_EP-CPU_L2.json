@@ -1,0 +1,133 @@
+{
+  "case_id": "B1-RC-10_EP-CPU_L2",
+  "rc_node": {
+    "id": "B1-RC-10",
+    "canonical_name": "连接数过高致资源争抢"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用层连接池配置不当，导致短时间内创建了大量数据库连接，每个连接都执行查询，使得 pg_stat_activity 视图中活跃会话数激增。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-004",
+        "mechanism": "大量并发活跃查询同时竞争有限的 CPU、内存和 I/O 资源，导致每个查询获取资源的时间片减少，执行时间被拉长，整体查询响应时间显著升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-016",
+        "mechanism": "查询执行时间变长意味着每个查询占用 CPU 的时间增加。在大量并发查询的背景下，CPU 需要不断进行上下文切换并处理查询逻辑，导致 CPU 使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "应用连接池配置不当导致主库CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）的 CPU 使用率持续超过 95%，且 load average 达到 48（机器为 32 核）。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 登录主节点，首先使用 top 命令确认是 gaussdb 进程占用大量 CPU。随后通过 gsql 连接数据库，检查当前活跃会话和系统负载。",
+        "commands_run": [
+          "top -c -u omm",
+          "gsql -p 5432 -d postgres -c \"SELECT count(*), state FROM dbe_perf.session group by state;\"",
+          "gsql -p 5432 -d postgres -c \"SELECT count(*) FROM dbe_perf.session WHERE state = 'active';\"",
+          "gsql -p 5432 -d postgres -c \"SELECT datname, usename, application_name, client_addr, state, query FROM dbe_perf.session WHERE state = 'active' LIMIT 10;\"",
+          "gsql -p 5432 -d postgres -c \"SELECT pg_sleep(1);\" -- 测试简单查询响应"
+        ],
+        "findings": "1. top 显示 gaussdb 进程 CPU 占用率合计约 920%。2. 查询 dbe_perf.session 发现活跃会话数（state='active'）高达 380 个，远超平时水平（约50个）。3. 这些活跃会话大部分来自同一个应用 IP，执行着不同的业务查询。4. 执行简单查询 pg_sleep(1) 响应时间超过 3 秒，明显变慢。",
+        "observed_obs": [
+          "OB-018",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01 (大量并发全表扫描)：检查 pg_stat_statements 或部分活跃查询的执行计划，未发现异常的全表扫描激增。",
+          "C1-RC-02 (高并发短查询CPU争抢)：现象符合，但需要进一步确认源头是查询本身还是承载查询的连接数激增。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA 联系应用团队，确认在告警时间点附近进行了应用发布。检查应用新版本的连接池配置，并与数据库当前连接数进行比对分析。",
+        "confirmed_rc": "B1-RC-10",
+        "evidence": "1. 应用配置显示，新版本将数据库连接池的最大连接数错误地从 100 修改为 1000。2. 数据库端查询 `SELECT count(*) FROM pg_stat_activity WHERE application_name = '问题应用名';` 结果接近 400，且持续高位。3. 在应用回滚连接池配置后，数据库活跃连接数逐渐下降至正常水平，同时 CPU 使用率也随之回落。这证实了过高的并发连接数是导致资源争抢和 CPU 饱和的根源。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复应用连接池配置，并优化数据库连接管理。",
+        "actions_taken": [
+          "紧急回滚应用版本的连接池配置，将最大连接数恢复至合理的 100。",
+          "在数据库层面，建议应用方使用连接池的闲置超时和最大生命周期配置，避免连接无限增长。",
+          "监控数据库 `dbe_perf.session` 视图，对异常连接数增长设置告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,131 @@
+{
+  "case_id": "A1-RC-02_EP-QRY_L2",
+  "rc_node": {
+    "id": "A1-RC-02",
+    "canonical_name": "网络分区致多数派DN失联"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-02",
+        "type": "RC",
+        "canonical_name": "网络分区致多数派DN失联",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-02",
+        "to": "OB-039",
+        "mechanism": "由于交换机故障导致数据中心A与数据中心B之间网络完全中断，形成网络分区。部署在数据中心B的3个DN节点无法与部署在数据中心A的2个DN节点进行心跳通信，导致CM（Cluster Manager）连续检测到心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "CM根据多数派原则判断集群状态。当超过半数的DN（3/5）连续心跳超时后，CM判定集群无法维持多数派共识，无法保证数据一致性，因此将集群状态置为不可用（Unavailable），停止所有数据读写服务。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-004",
+        "mechanism": "集群进入不可用状态后，所有新的客户端连接请求和SQL查询都会被CN（Coordinator Node）拒绝或无限期等待。对于已建立的连接，CN无法将查询分发到任何可用的DN执行，导致查询要么失败，要么因等待集群恢复而长时间挂起，从应用视角看就是响应时间急剧升高直至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络分区导致GaussDB分布式集群不可用及查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 7,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "replication_num": "3",
+        "cluster_dn_num": "5"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个核心业务应用出现数据库连接超时和查询响应时间异常升高（从毫秒级升至数十秒甚至超时）。监控大盘显示，所有涉及该GaussDB集群的业务接口成功率骤降。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接CN节点进行诊断。连接成功，但执行简单查询（如 SELECT 1;）长时间无返回。检查CN节点日志（$GAUSSLOG/pg_log/dn_6001/postgresql-*.log），发现大量错误日志，提示无法连接到后端DN。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT 1;\"",
+          "tail -100 $GAUSSLOG/pg_log/dn_6001/postgresql-*.log | grep -E 'FATAL|ERROR'",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "gsql执行SELECT 1命令长时间挂起。CN日志显示大量 \"FATAL: Failed to connect to Datanode (node_name: 'dn_xxxx', port: xxxx).\" 错误。cm_ctl query命令显示集群状态为 \"Unavailable\"。",
+        "observed_obs": [
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-04",
+          "A1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-04 (DN数据文件损坏)：如果是单个DN数据损坏，集群应能自动剔除坏节点并降级运行，不会导致整个集群不可用。",
+          "A1-RC-05 (DN进程内存泄漏累积)：内存泄漏通常导致单个DN进程OOM崩溃，但cm_ctl显示多个DN同时异常，且OOM会有明确日志，检查各DN日志未发现OOM记录。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录到CM主节点，详细检查CM日志和集群状态。同时，联系基础设施团队检查网络状况。",
+        "confirmed_rc": "A1-RC-02",
+        "evidence": "1. 执行 `cm_ctl query` 详细查看：`cm_ctl query -Cv` 显示，5个DN中，有3个（dn_6003, dn_6004, dn_6005）状态为 \"Unknown\"，最后心跳时间已停滞。另外2个（dn_6001, dn_6002）状态为 \"Normal\"。这符合多数派（3/5）失联的特征。\n2. 检查CM日志（$GAUSSLOG/cm/cm-agent-*.log）：发现持续打印 \"heartbeat to node X timeout\" 告警，且超时的节点正是那3个状态为Unknown的DN。\n3. 基础设施团队反馈：在故障时间点，连接两个数据中心的核心交换机发生故障重启，导致数据中心A与B之间网络中断约2分钟。故障的3个DN恰好全部部署在数据中心B，而正常的2个DN和CM主节点部署在数据中心A。网络分区导致部署在不同数据中心的DN之间无法通信，形成多数派失联。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络分区，并恢复集群服务。",
+        "actions_taken": [
+          "1. 网络团队紧急修复核心交换机，恢复数据中心A与B之间的网络连通性。",
+          "2. 网络恢复后，观察CM日志，确认失联的3个DN节点心跳逐渐恢复。",
+          "3. 等待所有DN节点心跳状态稳定后，通过CM执行集群状态恢复检查：`cm_ctl check -B`。",
+          "4. 确认检查通过后，手动启动集群服务（因集群曾进入不可用状态，需手动干预）：`cm_ctl start -n all`。",
+          "5. 集群启动后，使用 `cm_ctl query -Cv` 确认所有节点状态为 \"Normal\"，集群状态为 \"Available\"。",
+          "6. 通知应用团队进行业务验证，确认查询响应时间恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

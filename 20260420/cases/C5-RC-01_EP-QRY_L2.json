@@ -1,0 +1,150 @@
+{
+  "case_id": "C5-RC-01_EP-QRY_L2",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-032",
+        "mechanism": "运维人员使用 gs_dump 进行全库逻辑备份，并通过网络将备份文件传输到远程存储，该操作持续产生大量网络流量，导致数据库节点间通信（主备同步、CN-DN通信）可用的网络带宽被严重挤占。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-034",
+        "mechanism": "网络带宽饱和导致主库产生的 WAL 日志无法及时通过网络传输到备库，备库的 WAL receiver 进程接收数据变慢，导致备库 replay_lsn 与主库 sent_lsn 之间的差距持续拉大，主备复制延迟升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-004",
+        "mechanism": "由于主备复制延迟高，配置了同步提交（synchronous_commit = on）的事务需要在主库上等待备库的确认回复，这个等待时间被计入事务的提交时间，导致涉及写操作的业务查询整体响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "逻辑备份占用带宽导致主备延迟高及业务查询响应慢",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_commit": "on",
+        "wal_sender_timeout": "60s",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警，显示核心交易系统的数据库查询响应时间（P99）从平时的50ms左右飙升至2秒以上，大量前端请求超时，用户投诉激增。DBA通过监控大盘确认数据库服务未中断，但平均响应时间曲线出现陡增。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，使用 gsql 连接数据库，检查当前活动会话和锁等待情况，试图定位慢查询或阻塞源。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_history WHERE state = 'active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid, query FROM pg_locks l JOIN dbe_perf.session_history s ON l.pid = s.pid WHERE NOT granted;\""
+        ],
+        "findings": "未发现明显的锁等待（OB-010）或大量活跃慢查询（OB-005）。活动会话中大部分是正常的业务SQL，执行时间略长但未达到秒级。",
+        "observed_obs": [],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (缺少必要索引)：检查相关表的索引存在且使用正常，执行计划未突变（OB-003）。",
+          "B2-RC-01 (等待行锁)：未发现未授予的锁（locktype = 'tuple' 或 'relation'）。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA怀疑是集群内部状态问题，开始检查主备复制状态和系统资源。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, sync_state, sent_location, write_location, flush_location, replay_location FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -c \"SELECT local_role, db_state, sync_state FROM pg_stat_get_stream_replications();\"",
+          "ssh db_primary \"sar -n DEV 1 5\"",
+          "ssh db_primary \"cm_ctl query -Cv\""
+        ],
+        "findings": "1. 主备复制状态显示，备库的 replay_location 明显落后于主库的 sent_location，且差距在持续增大（OB-034）。2. 主库网卡 eth0 的带宽使用率持续在95%以上（OB-032）。3. CM显示集群状态正常，无节点下线（排除OB-040）。",
+        "observed_obs": [
+          "OB-034",
+          "OB-032"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-02 (主备同步数据量突增)：检查近期业务并无大促或批量数据导入，WAL生成速率平稳。",
+          "E1-RC-03 (大事务致WAL日志量突增)：检查当前和近期事务，未发现长时间运行、产生大量WAL的事务（OB-013）。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA排查高带宽使用的具体进程，发现非数据库内部进程。结合运维排期，定位到问题根源。",
+        "confirmed_rc": "C5-RC-01",
+        "evidence": "在数据库服务器上执行 `nethogs` 命令，发现一个 `gs_dump` 进程和一个 `scp` 进程持续占用大量网络发送流量。经与运维团队确认，当时正在执行一个定期的全库逻辑备份任务，使用 `gs_dump` 导出后立即通过 `scp` 传送到远程备份服务器。这两个进程合计占用了超过80%的出口带宽，导致主备同步和业务查询的网络包严重排队延迟。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即与业务方协调后，暂停了正在进行的备份任务。网络带宽使用率迅速下降，主备复制延迟在几分钟内恢复正常，业务查询响应时间也随之恢复到正常水平。",
+        "actions_taken": [
+          "使用 `kill` 命令终止了占用高带宽的 `gs_dump` 和 `scp` 进程。",
+          "修改备份策略：将全量逻辑备份安排在业务低峰期进行，并考虑使用 `gs_basebackup` 进行物理备份以减少对网络带宽的持续压力，或配置网络 QoS 策略限制备份流量。",
+          "在监控系统中增加对服务器出口带宽使用率的告警阈值。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

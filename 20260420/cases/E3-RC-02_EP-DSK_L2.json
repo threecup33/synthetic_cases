@@ -1,0 +1,134 @@
+{
+  "case_id": "E3-RC-02_EP-DSK_L2",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-037",
+        "mechanism": "主库配置了远程归档，将WAL日志通过scp命令发送到远程备份服务器。由于网络中断，归档命令（archive_command）执行失败，无法将已切换的WAL段文件传输到远程归档目录。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "GaussDB的WAL日志清理机制依赖归档成功。当archive_command持续失败时，pg_wal目录下已切换的旧WAL文件（如0000000100000001000000F2）无法被删除，导致pg_wal目录大小持续累积增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "pg_wal目录位于数据库数据盘上。由于WAL文件无法被归档和清理，其占用的磁盘空间不断增长，最终导致整个数据盘的磁盘使用率超过告警阈值（例如90%）。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络中断导致归档失败，进而引发主库磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "scp %p backup_user@192.168.100.100:/archive_path/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘使用率告警，显示主库（Primary）节点的数据盘使用率达到95%，超过90%的阈值。告警信息包含节点IP和挂载点路径。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库节点，首先检查磁盘空间占用详情，发现pg_wal目录异常巨大。随后检查数据库日志和WAL归档状态。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "du -sh /gaussdb/data/pg_wal",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\"",
+          "tail -100 /gaussdb/data/pg_log/postgresql-2024-*.log | grep -E '(archive|failed|error)'",
+          "gsql -d postgres -c \"SELECT pg_walfile_name(pg_current_wal_lsn()), pg_walfile_name(pg_stat_get_wal_receiver()\\?:\\?);\""
+        ],
+        "findings": "1. `pg_wal`目录占用超过200GB，远超正常范围（通常几十GB）。2. `pg_stat_archiver`视图显示`last_failed_time`和`last_failed_wal`字段有近期值，`failed_count`持续增加，而`last_archived_wal`已长时间未更新。3. 数据库日志中频繁出现类似“archive command failed with exit code 1”、“could not archive WAL file”的错误。4. 备库回放LSN正常，但落后于主库当前LSN。",
+        "observed_obs": [
+          "OB-025",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表/索引膨胀）：检查`pg_database_size`和主要业务表大小，未发现异常突增。",
+          "C3-RC-06（主备复制延迟致WAL无法回收）：备库状态正常，`pg_stat_replication`显示`replay_lsn`在推进，且`sent_lsn`与`flush_lsn`差距不大，物理复制流正常，不是WAL积压的主因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "怀疑是归档命令本身执行失败。手动测试归档命令，并检查网络连通性。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 在操作系统层面手动执行配置的`archive_command`（替换%p为具体的WAL文件路径），命令长时间挂起后失败，提示“ssh: connect to host 192.168.100.100 port 22: No route to host”。2. 使用`ping`和`traceroute`命令测试到备份服务器192.168.100.100的网络，确认网络完全中断。3. 检查主库节点网络配置和防火墙规则，发现近期网络设备维护导致到备份网段的路由丢失。网络中断直接导致`archive_command`这一运维操作（WAL归档）失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "恢复网络并清理积压的WAL日志。",
+        "actions_taken": [
+          "协调网络团队修复到备份服务器192.168.100.100的网络路由。",
+          "网络恢复后，观察`pg_stat_archiver`视图，确认`last_archived_wal`开始更新，`failed_count`停止增长。",
+          "执行`pg_switch_wal()`强制切换WAL段，触发归档流程。",
+          "确认归档正常后，使用`gs_ctl`检查点并清理过期WAL：`gs_ctl checkpoint -D /gaussdb/data`，系统会自动清理已归档的WAL文件。",
+          "监控磁盘使用率，观察到`pg_wal`目录大小逐渐恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

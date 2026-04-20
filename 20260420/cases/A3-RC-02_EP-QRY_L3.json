@@ -1,0 +1,163 @@
+{
+  "case_id": "A3-RC-02_EP-QRY_L3",
+  "rc_node": {
+    "id": "A3-RC-02",
+    "canonical_name": "备DN同步落后超阈值致接管被拒"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-02",
+        "type": "RC",
+        "canonical_name": "备DN同步落后超阈值致接管被拒",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-02",
+        "to": "OB-034",
+        "mechanism": "备DN因I/O性能瓶颈或网络带宽不足，导致WAL日志回放速度远低于主DN发送速度，复制延迟持续累积并超过健康阈值。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-055",
+        "mechanism": "当主DN发生故障，CM（Cluster Manager）触发故障切换。备DN检测到自身回放LSN落后主DN最后发送的LSN超过配置的max_replication_lag阈值，认为数据不一致，拒绝提升为主DN。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-045",
+        "mechanism": "由于所有备DN均因复制延迟过高而拒绝接管，集群中没有任何DN节点能满足成为新主节点的条件，导致该分片（Shard）进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "分布式集群中，部分DN分片处于无主状态，导致涉及这些分片的分布式事务无法完成，整个集群对外表现为不可用，无法处理写入和部分读取请求。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-004",
+        "mechanism": "集群不可用状态导致应用发起的查询要么被拒绝连接，要么在CN（Coordinator Node）上长时间等待DN的响应，最终表现为查询超时和响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A3-RC-01",
+      "wrong_rc_name": "网络抖动致选主超时",
+      "supporting_obs": [
+        "OB-039",
+        "OB-045"
+      ],
+      "refutation_evidence": "通过 `cm_ctl query` 检查集群状态，发现CM进程本身运行正常，节点间网络心跳（ping）和指定端口（如数据库端口、CM通信端口）的连通性测试均无丢包和延迟异常。同时，查看CM日志 `/var/log/cm/cm_agent-xxx.log`，未发现频繁的`heartbeat timeout`告警，只有明确的`standby reject promotion due to lag`日志，排除了网络抖动导致选主流程超时的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "备DN复制延迟过高导致主DN故障后集群无主不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_replication_lag": "1048576KB",
+        "replication_type": "1",
+        "sync_commit": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用告警，核心业务接口大量超时。通过监控大盘发现，数据库集群平均查询响应时间（P99）从平时的50ms飙升至5s以上，且失败率激增。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录一个CN节点，使用gsql连接数据库，检查当前活动会话和集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.session_stat_activity WHERE state='active' AND duration > 5000000;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pg_stat_replication;\"",
+          "cm_ctl query -Cvid all"
+        ],
+        "findings": "1. `session_stat_activity`中有大量`active`状态的查询，等待事件多为`cluster wait event`。2. `pg_stat_replication`显示部分备DN的`replay_lag`非常大（超过1GB）。3. `cm_ctl query`显示集群状态为`Unavailable`，且`dn_6001`分片的状态为`Unknown`，其备DN状态为`Standby Need repair`。",
+        "observed_obs": [
+          "OB-005",
+          "OB-034",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "初步怀疑是网络问题（A3-RC-01）导致选主失败。但检查了CM日志和节点间网络，未发现异常心跳超时，暂时排除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA聚焦于`dn_6001`分片，进一步分析其备DN拒绝接管的具体原因。检查该备DN的日志和复制状态。",
+        "confirmed_rc": "A3-RC-02",
+        "evidence": "登录到`dn_6001`的备节点，查看其`pg_log`目录下的最新日志，发现关键条目：`FATAL:  could not promote standby because replication lag exceeds the configured limit max_replication_lag (1048576KB)`。同时，使用`gs_ctl query -D /gaussdb/data/dn1`确认该备DN的`Latest replayed LSN`与故障前主DN的`Latest sent LSN`差距巨大（约1.5GB），远超`max_replication_lag`参数（1GB）的限制。结合之前观察到的持续高复制延迟（OB-034），确认根因为备DN同步落后超阈值，在主DN故障时拒绝接管。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于集群已不可用，优先恢复服务。然后解决复制延迟的根本问题。",
+        "actions_taken": [
+          "1. 紧急介入，使用`cm_ctl switchover -n nodeX -D /gaussdb/data/dn1 --force`命令，强制指定一个备DN（即使延迟高）提升为新主，先恢复集群可用性。",
+          "2. 服务恢复后，分析导致复制延迟的根本原因：检查备DN的磁盘I/O性能（iostat），发现其磁盘util持续100%，存在性能瓶颈。",
+          "3. 迁移该备DN的数据目录到更高性能的存储上，并重新构建备库。",
+          "4. 审视并优化`max_replication_lag`阈值，确保与业务RTO匹配，并加强复制延迟的监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

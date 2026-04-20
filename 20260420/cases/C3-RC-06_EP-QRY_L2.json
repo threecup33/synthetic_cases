@@ -1,0 +1,132 @@
+{
+  "case_id": "C3-RC-06_EP-QRY_L2",
+  "rc_node": {
+    "id": "C3-RC-06",
+    "canonical_name": "主备复制延迟致主库保留WAL无法回收"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-06",
+        "type": "RC",
+        "canonical_name": "主备复制延迟致主库保留WAL无法回收",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-06",
+        "to": "OB-034",
+        "mechanism": "由于主备之间的网络带宽不足，备库接收和应用WAL日志的速度远低于主库生成WAL日志的速度，导致主库记录的备库接收位置（sent_lsn）与应用位置（replay_lsn）差距持续拉大，表现为复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-025",
+        "mechanism": "GaussDB主库需要保留所有尚未被所有同步备库应用（replay）的WAL日志文件，以确保数据一致性。当复制延迟持续升高时，备库落后的WAL日志量越来越多，导致主库的pg_xlog（或pg_wal）目录下积压了大量无法被删除的WAL文件，目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-004",
+        "mechanism": "WAL目录所在的文件系统空间被大量积压的WAL日志文件占满。当数据库需要写入新的WAL日志或检查点需要刷新脏页时，由于磁盘空间不足，I/O操作（尤其是写入操作）会因等待可用空间而变得极其缓慢甚至阻塞，导致所有依赖I/O的查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备延迟致WAL积压，磁盘满引发查询性能雪崩",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "0",
+        "max_size_for_xlog_prune": "0",
+        "synchronous_standby_names": "'*'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示多个核心业务查询的响应时间（P99）从正常的几十毫秒飙升至数秒甚至超时。用户投诉页面加载缓慢。通过gsql连接到主库，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "首先检查数据库负载和锁情况。发现pg_stat_activity中有大量查询状态为‘active’，但等待事件并非锁等待，而是‘IO:DataFileWrite’。检查系统资源，发现数据库数据目录所在磁盘的使用率已达到99%。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM pg_stat_activity WHERE state='active' AND pid <> pg_backend_pid();\"",
+          "df -h /gaussdb/data",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE sessid=pg_backend_pid();\""
+        ],
+        "findings": "1. 大量活跃查询在等待‘IO:DataFileWrite’。2. 数据库数据盘使用率99%。3. 初步怀疑是磁盘空间满导致I/O阻塞。",
+        "observed_obs": [
+          "OB-004",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03: 表/索引膨胀通常是一个渐进过程，不会在短时间内导致磁盘爆满。检查最大表空间占用，未发现异常增长。",
+          "C3-RC-05: 检查pg_log目录大小，其占用在合理范围内，且已配置日志轮转。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "定位到磁盘空间主要被pg_xlog目录占用。进一步检查主备复制状态和WAL日志保留原因。",
+        "confirmed_rc": "C3-RC-06",
+        "evidence": "1. 执行 `du -sh /gaussdb/data/pg_xlog` 发现该目录占用超过300GB，远超正常范围。\n2. 执行 `gsql -d postgres -c \"SELECT pid, state, sent_location, write_location, flush_location, replay_location FROM pg_stat_get_wal_senders();\"` 发现备库的replay_location严重落后于主库的sent_location，延迟达数小时。\n3. 执行 `gsql -d postgres -c \"SELECT pg_current_xlog_location(), pg_xlogfile_name(pg_current_xlog_location()), pg_xlogfile_name(sent_location), pg_xlogfile_name(replay_location) FROM pg_stat_get_wal_senders();\"` 并结合 `ls -l /gaussdb/data/pg_xlog` 确认，主库保留了从备库replay_location之后的所有WAL文件，因为备库尚未应用，主库不能删除。\n4. 检查网络：在备库执行 `ping -c 10 <primary_ip>` 发现存在间歇性高延迟和少量丢包。主备同步网络带宽被其他应用占用，导致WAL传输缓慢。综上，根本原因是网络问题导致的主备复制延迟，进而使得主库WAL无法回收，最终撑满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘空间以恢复服务，并修复复制延迟的根本原因。",
+        "actions_taken": [
+          "1. 【紧急恢复】在主库临时将synchronous_standby_names参数设置为空字符串（异步模式），并执行检查点：`gsql -d postgres -c 'ALTER SYSTEM SET synchronous_standby_names TO \\\"\\\"; SELECT pg_reload_conf(); CHECKPOINT;'`。此举允许主库删除已发送但备库未应用的WAL日志，释放磁盘空间。",
+          "2. 监控磁盘使用率，待pg_xlog目录大小下降后，业务查询响应时间逐渐恢复正常。",
+          "3. 【根本解决】协调网络团队，排查并修复主备节点之间的网络链路质量和带宽争用问题。",
+          "4. 网络恢复后，将主库的synchronous_standby_names参数改回原值，恢复同步复制模式。",
+          "5. 考虑长期优化：评估并适当增大wal_keep_segments或设置max_size_for_xlog_prune，为处理临时延迟提供缓冲；加强主备网络监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

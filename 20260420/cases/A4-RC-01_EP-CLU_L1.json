@@ -1,0 +1,121 @@
+{
+  "case_id": "A4-RC-01_EP-CLU_L1",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN节点上运行的协调节点（Coordinator）进程因处理复杂查询（如大表Hash Join）时，work_mem配置过高且并发查询过多，导致进程内存需求急剧增长，最终超出操作系统物理内存和swap限制，触发Linux OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-041",
+        "mechanism": "OOM Killer强制终止CN进程后，集群管理组件（CM）检测到CN节点下线。由于该集群为分布式架构，CN是客户端连接和查询路由的唯一入口，CN的崩溃导致所有客户端连接被中断，新的连接也无法建立，整个集群对外表现为不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式GaussDB集群因CN进程OOM崩溃导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "1GB",
+        "max_connections": "1000",
+        "shared_buffers": "32GB",
+        "enable_thread_pool": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。业务应用大量报错，提示数据库连接失败。通过gsql尝试连接任意CN节点均被拒绝。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到集群管理节点，使用cm_ctl工具检查集群状态。发现CN1节点状态为“Down”。尝试通过SSH登录CN1节点，发现系统响应缓慢。检查操作系统日志（/var/log/messages），发现关键信息。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "ssh cn1 \"tail -100 /var/log/messages\"",
+          "ssh cn1 \"dmesg -T | tail -50\""
+        ],
+        "findings": "cm_ctl查询显示CN1节点状态异常。操作系统日志中发现了OOM Killer的日志条目，显示进程名为`gaussdb`的进程因占用过多内存被强制杀死。dmesg输出中确认了OOM事件发生的时间点与集群告警时间吻合。",
+        "observed_obs": [
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-03",
+          "A1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-03 (CN与DN连接中断)：通过cm_ctl检查DN节点状态，所有DN均在线且主备关系正常，网络连通性测试也正常，排除了网络问题。",
+          "A1-RC-05 (DN进程内存泄漏累积)：问题现象集中在CN节点，DN节点运行平稳，内存监控无异常，排除了DN内存泄漏导致集群问题的可能。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析CN1节点在崩溃前的资源使用情况和数据库活动。检查数据库日志和系统监控历史数据。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 数据库日志（`/gaussdb/data/pg_log/postgresql-*.log`）显示，在崩溃前有多个并发会话正在执行涉及大表Hash Join的复杂报表查询。2. 系统监控历史显示，CN1节点的内存使用率在崩溃前几分钟内从60%急速攀升至99%，随后触发OOM。3. 数据库参数检查发现`work_mem`设置为1GB，当多个并发会话同时执行需要大量内存的操作时，总内存需求极易超出节点物理内存（64GB）上限。结合OOM Killer日志，确认为CN进程因内存耗尽被系统杀死。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先重启CN进程恢复服务，然后调整参数防止复发。",
+        "actions_taken": [
+          "使用`cm_ctl start -n cn1`命令重启CN1节点上的数据库进程，集群状态恢复为“Normal”。",
+          "通过gsql连接数据库，使用`ALTER SYSTEM SET work_mem TO '256MB';`命令全局降低work_mem参数，避免单个查询占用过多内存。",
+          "建议业务方对消耗内存大的报表查询进行优化，如增加索引、分批处理或调整业务时间。",
+          "设置操作系统级别的内存监控告警，早于OOM发生前进行干预。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

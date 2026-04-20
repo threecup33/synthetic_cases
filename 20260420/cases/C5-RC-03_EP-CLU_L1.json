@@ -1,0 +1,123 @@
+{
+  "case_id": "C5-RC-03_EP-CLU_L1",
+  "rc_node": {
+    "id": "C5-RC-03",
+    "canonical_name": "业务查询返回超大结果集"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-03",
+        "type": "RC",
+        "canonical_name": "业务查询返回超大结果集",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-03",
+        "to": "OB-032",
+        "mechanism": "业务应用发起一个未加任何过滤条件的报表查询，该查询扫描全表并返回数百万行结果，导致数据库服务器向应用服务器传输大量数据，瞬间占满CN与客户端之间的网络带宽。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-041",
+        "mechanism": "网络带宽被超大结果集查询完全占用，导致集群管理器（CM）节点间的心跳包、以及DN节点间的数据同步包无法及时传输。CM因连续多个心跳超时，判定多个DN节点失联，触发了集群保护机制，将整个集群状态置为不可用，以阻止数据不一致的风险。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "超大结果集查询耗尽网络带宽触发集群保护致不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "16, 2",
+        "replconninfo1": "localhost=192.168.1.10 localport=5432 remotehost=192.168.1.11 remoteport=5432"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出集群状态告警，显示集群状态从“Normal”变为“Unavailable”。所有业务应用连接数据库均报错“FATAL: the cluster is unavailable”。通过gsql连接任意CN节点也返回相同错误。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群管理器状态，确认故障范围。然后检查网络状况，排除基础网络问题。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "ping -c 5 192.168.1.11",
+          "sar -n DEV 1 5",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE state='active';\""
+        ],
+        "findings": "1. cm_ctl查询显示集群状态为“Unavailable”，原因为“DN majority is not available”。多个DN节点状态显示为“Unknown”。\n2. 节点间基础网络连通性（ping）正常，无丢包。\n3. sar命令显示，在故障发生时间点，CN节点（192.168.1.10）的出口网卡（eth0）带宽使用率瞬间达到99%，持续约30秒后，集群告警触发，随后网络流量骤降。\n4. 尝试通过gsql查询活动会话失败，因为集群已不可用。",
+        "observed_obs": [
+          "OB-039",
+          "OB-040",
+          "OB-032"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "C5-RC-01",
+          "C5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02: 网络分区致多数派DN失联。排除原因：基础网络测试（ping）正常，且故障是瞬间触发而非持续中断。",
+          "C5-RC-01: 大量数据复制/迁移占用带宽。排除原因：排查时间点无已知的备份、迁移或ETL任务在执行。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "由于集群已不可用，无法直接查询历史会话。转而分析应用日志和数据库慢查询日志（pg_log），定位故障时间点的具体操作。",
+        "confirmed_rc": "C5-RC-03",
+        "evidence": "1. 检查应用服务器日志，发现在集群告警前1分钟，有一个报表生成任务启动，执行的SQL为“SELECT * FROM t_large_report;”。该表数据量约800万行。\n2. 检查数据库CN节点的pg_log，在对应时间点发现大量“duration: XXX ms”的日志条目，其SQL正是上述查询，且执行时间长达数十秒。日志显示该查询最终因客户端连接中断而失败。\n3. 结合sar的网络流量峰值时间与应用日志中查询开始时间完全吻合，确认是此查询传输超大结果集，耗尽了CN节点出口带宽。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先恢复集群可用性，然后修复问题查询，并设置防护措施。",
+        "actions_taken": [
+          "1. 紧急联系应用方终止报表任务。",
+          "2. 等待网络流量恢复正常后，使用cm_ctl工具手动设置集群状态为“Normal”：`cm_ctl set --mode=normal --key=cluster_state`。",
+          "3. 集群恢复后，与应用开发团队沟通，为报表查询添加必要的WHERE条件进行分页或聚合，避免一次性拉取全量数据。",
+          "4. 在数据库层面，考虑为该业务用户设置`statement_mem`或`statement_timeout`限制，或使用资源池（resource pool）限制其查询带宽。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

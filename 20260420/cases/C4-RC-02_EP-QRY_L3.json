@@ -1,0 +1,190 @@
+{
+  "case_id": "C4-RC-02_EP-QRY_L3",
+  "rc_node": {
+    "id": "C4-RC-02",
+    "canonical_name": "checkpoint期间full_page_writes致I/O突发"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C4-RC-02",
+        "type": "RC",
+        "canonical_name": "checkpoint期间full_page_writes致I/O突发",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-021",
+        "type": "OB",
+        "canonical_name": "checkpoint频率异常高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-02",
+        "to": "OB-021",
+        "mechanism": "由于业务写入负载激增，WAL日志生成速率加快，导致checkpoint间隔缩短，checkpoint频率异常升高。"
+      },
+      {
+        "from": "OB-021",
+        "to": "OB-028",
+        "mechanism": "checkpoint进程在刷脏页时，由于full_page_writes参数开启，需要将每个脏页的完整映像写入WAL，导致checkpoint期间产生大量顺序写I/O，磁盘I/O等待率（await）持续升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-031",
+        "mechanism": "磁盘I/O队列深度增加，平均服务时间（svctm）和等待时间（await）均大幅上升，表现为存储读写延迟突增。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-005",
+        "mechanism": "高I/O延迟导致正在执行的查询（特别是涉及数据页读取的查询）长时间等待I/O完成，在pg_stat_activity中显示为长时间running且无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量查询因等待I/O而阻塞，整体查询队列处理速度下降，最终表现为应用端感知到的查询响应时间异常升高和超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C4-RC-01",
+      "wrong_rc_name": "随机读负载突增",
+      "supporting_obs": [
+        "OB-028",
+        "OB-031"
+      ],
+      "refutation_evidence": "通过查询dbe_perf.statement_history和pg_stat_statements，发现高峰期TOP SQL多为UPDATE/INSERT操作，且通过iostat命令观察到磁盘写利用率（%util）和写吞吐量（wkB/s）在checkpoint期间同步飙升，而读负载（rkB/s）相对平稳，排除了随机读负载突增的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "业务高峰期checkpoint I/O风暴导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "checkpoint_timeout": "5min",
+        "max_wal_size": "64GB",
+        "full_page_writes": "on",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务高峰期，监控系统告警显示核心交易接口平均响应时间从正常的50ms飙升至2秒以上，大量请求超时。应用日志显示数据库查询超时错误增多。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查当前活动会话和锁等待情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid FROM pg_locks WHERE granted = false;\""
+        ],
+        "findings": "发现大量会话状态为'active'，等待事件类型多为'IO'（如DataFileRead, WALWrite），但未发现严重的行锁或对象锁等待。",
+        "observed_obs": [
+          "OB-005",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01：pg_locks视图未显示大量未授予的锁，排除锁竞争。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑是I/O瓶颈。检查操作系统级I/O指标和数据库后台写入活动。",
+        "commands_run": [
+          "iostat -x 1 5",
+          "gsql -d postgres -c \"SELECT checkpoints_timed, checkpoints_req, buffers_checkpoint, buffers_clean, maxwritten_clean FROM pg_stat_bgwriter;\""
+        ],
+        "findings": "iostat显示磁盘await指标持续在100ms以上，%util接近100%，且写吞吐量（wkB/s）周期性出现尖峰。pg_stat_bgwriter显示最近5分钟内checkpoints_req（请求的检查点）数量异常增加，buffers_checkpoint（检查点刷脏页数）值巨大。",
+        "observed_obs": [
+          "OB-028",
+          "OB-031",
+          "OB-021",
+          "OB-030"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01：通过分析iostat，发现写负载（wkB/s）是主要压力来源，且与checkpoint周期同步，读负载（rkB/s）并未显著突增，初步排除随机读负载问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析checkpoint和WAL写入详情，确认根因。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT name, setting FROM pg_settings WHERE name IN ('checkpoint_timeout', 'max_wal_size', 'full_page_writes');\"",
+          "gsql -d postgres -c \"SELECT pg_current_wal_lsn(), pg_walfile_name(pg_current_wal_lsn());\"",
+          "tail -100 /gaussdb/data/pg_log/postgresql-$(date +%Y-%m-%d).log | grep -i checkpoint"
+        ],
+        "evidence": "1. 配置确认full_page_writes=on。2. 数据库日志显示频繁出现“checkpoint starting: time”和“checkpoint complete: wrote X buffers”记录，间隔远小于checkpoint_timeout（5min），说明因WAL生成过快触发检查点。3. 结合iostat写吞吐尖峰与checkpoint完成时间点完全吻合，且由于full_page_writes开启，每个脏页首次修改的完整页需写入WAL，极大放大了checkpoint期间的I/O写入量，形成周期性I/O风暴，阻塞了正常查询的I/O请求。",
+        "confirmed_rc": "C4-RC-02"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解与长期优化。",
+        "actions_taken": [
+          "1. 临时措施：在业务允许的时间窗口，通过gsql执行`CHECKPOINT;`手动触发检查点，并适当调大`max_wal_size`（如从64GB增至128GB），以延长自动检查点间隔，降低频率。",
+          "2. 长期优化：评估在存储使用RAID或SSD缓存的情况下，将`full_page_writes`设置为`off`的可能性（需确保有完整的备份与恢复策略）。同时，优化业务批量写入逻辑，减少峰值写入压力。",
+          "3. 监控加固：将checkpoint频率（checkpoints_req）和磁盘await指标纳入监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

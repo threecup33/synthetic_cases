@@ -1,0 +1,123 @@
+{
+  "case_id": "E2-RC-01_EP-DSK_L1",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-051",
+        "mechanism": "备份任务启动时，gs_basebackup进程尝试在配置的目标路径（/data/backup）写入数据，但由于该路径所在磁盘分区剩余空间远小于待备份数据库的大小，导致进程无法分配足够的磁盘块来写入备份文件。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-024",
+        "mechanism": "备份进程（gs_basebackup）在尝试写入备份文件时，会持续消耗目标路径的剩余空间。当剩余空间耗尽时，文件系统使用率将达到或接近100%，触发操作系统级别的磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "GaussDB全量备份因目标磁盘空间不足失败并触发磁盘告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /data/archive/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，提示数据库主节点（Primary）的 `/data` 分区磁盘使用率超过95%阈值。告警显示使用率在短时间内从75%急剧上升到99%。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查磁盘空间使用详情，发现 `/data/backup` 目录占用空间巨大。同时，检查数据库日志（`pg_log/`）发现与备份相关的错误信息。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/backup/*",
+          "tail -100 /data/gaussdb/data/pg_log/postgresql-$(date +%Y-%m-%d).log | grep -E \"(gs_basebackup|ERROR|FATAL)\""
+        ],
+        "findings": "`/data` 分区使用率99%，其中 `/data/backup` 目录下存在一个正在生成但大小异常的备份文件（`base.tar`），其大小与磁盘剩余空间接近。数据库日志中存在错误：`\"ERROR: could not write to file \\\"/data/backup/base.tar\\\": No space left on device\"`。同时，通过 `ps aux | grep gs_basebackup` 发现备份进程已退出，退出状态码非0。",
+        "observed_obs": [
+          "OB-024",
+          "OB-051",
+          "OB-050"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-02",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-02 (备份期间长事务阻塞备份进程)：检查 `pg_stat_activity` 视图，未发现运行时间超过备份时长的长事务。备份日志也未显示进程在等待锁。",
+          "C3-RC-01 (归档进程长期阻塞致WAL无法释放)：检查 `archive_status` 目录和日志，WAL归档正常，未积压。`pg_xlog` 目录大小正常。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA进一步分析备份任务配置和磁盘规划。确认备份脚本中指定的目标路径为 `/data/backup`，该路径与数据库数据文件、WAL日志共享同一个 `/data` 分区。在备份启动前，该分区剩余空间已不足容纳完整的数据库物理备份。",
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "1. 数据库错误日志明确记录 `\"No space left on device\"`，且指向备份文件路径。2. 执行 `gs_basebackup --version` 确认备份工具正常。3. 计算数据库大小 `SELECT pg_database_size('postgres');` 结果为约 200GB，而备份前 `/data` 分区剩余空间仅 10GB。4. 备份脚本配置检查确认目标路径无误，但未包含磁盘空间检查逻辑。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理无效的备份文件，为备份任务配置独立的、空间充足的存储路径，并在备份脚本中增加前置磁盘空间检查。",
+        "actions_taken": [
+          "停止所有备份相关进程：`pkill -f gs_basebackup`",
+          "清理失败的备份文件：`rm -f /data/backup/base.tar*`",
+          "为数据库备份挂载并配置一个独立的、容量为 500GB 的磁盘分区（如 `/backup`）。",
+          "修改自动化备份脚本，将目标路径从 `/data/backup` 改为 `/backup`。",
+          "在备份脚本开头增加磁盘空间检查逻辑：`required_space=$(计算值); available_space=$(df /backup | awk 'NR==2 {print $4}'); if [ $available_space -lt $required_space ]; then exit 1; fi`",
+          "重新启动全量备份任务。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

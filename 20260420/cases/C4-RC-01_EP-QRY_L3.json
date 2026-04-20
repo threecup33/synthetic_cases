@@ -1,0 +1,163 @@
+{
+  "case_id": "C4-RC-01_EP-QRY_L3",
+  "rc_node": {
+    "id": "C4-RC-01",
+    "canonical_name": "随机读负载突增"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C4-RC-01",
+        "type": "RC",
+        "canonical_name": "随机读负载突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-01",
+        "to": "OB-028",
+        "mechanism": "大量并发查询产生随机I/O请求，导致磁盘队列深度增加，I/O等待时间（await）显著上升。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-031",
+        "mechanism": "磁盘I/O等待时间（await）高企，直接表现为存储设备响应读写请求的延迟（读写延迟）急剧增加。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-005",
+        "mechanism": "存储读写延迟高导致依赖磁盘I/O的查询（如全表扫描、索引扫描）执行缓慢，在pg_stat_activity中长时间处于‘active’状态，看起来无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-018",
+        "mechanism": "大量查询因等待I/O而长时间运行，导致pg_stat_activity中积压了大量状态为‘active’的会话。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-004",
+        "mechanism": "大量活跃查询积压，系统整体处理能力下降，新提交的查询需要排队等待I/O资源，最终导致所有查询的响应时间（包括新查询和已积压的查询）普遍异常升高，引发用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C4-RC-02",
+      "wrong_rc_name": "checkpoint期间full_page_writes致I/O突发",
+      "supporting_obs": [
+        "OB-028",
+        "OB-031"
+      ],
+      "refutation_evidence": "通过查询`pg_stat_bgwriter`视图，发现`checkpoints_timed`和`checkpoints_req`在问题时段内并未显著增加，且`buffers_checkpoint`写入量平稳。同时，检查`postgresql.conf`确认`checkpoint_timeout`和`max_wal_size`配置正常，未触发频繁checkpoint。结合`iostat`观察，问题时段磁盘写吞吐（wkB/s）并未出现与checkpoint周期匹配的尖峰，因此排除此假设。"
+    }
+  ],
+  "narrative": {
+    "title": "业务高峰时段随机读负载激增导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "max_connections": "1000",
+        "checkpoint_timeout": "15min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午10:05，监控平台连续收到多个业务应用的数据库查询超时告警。DBA也接到用户投诉，称核心交易页面加载缓慢，部分查询超时失败。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先连接到主库，使用gsql检查当前活动会话和系统状态。\n1. 查看活跃会话，发现大量查询处于‘active’状态且运行时间已超过正常值。\n2. 检查操作系统资源，发现磁盘I/O等待指标异常高，但CPU使用率并未饱和。\n3. 初步怀疑是checkpoint或后台进程导致的I/O突发。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat;\"",
+          "iostat -x 1 5"
+        ],
+        "findings": "pg_stat_activity显示超过50个活跃查询，许多已运行超过30秒。iostat显示磁盘设备`/dev/sdb`的`await`指标持续在150ms以上，`%util`接近100%，但`w_await`（写等待）并不高。",
+        "observed_obs": [
+          "OB-018",
+          "OB-005",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-02：检查pg_stat_bgwriter和checkpoint配置后，未发现checkpoint频繁触发的证据。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除checkpoint问题后，DBA深入分析I/O模式。通过检查正在执行的查询类型和数据库内部统计，定位到问题根源。\n1. 分析长时间运行查询的执行计划，发现多个并发查询都在对几个大表进行全表扫描或非聚集索引扫描。\n2. 检查`dbe_perf.statement`历史视图，发现问题开始时间点，针对这些大表的查询并发度突然从平时的个位数激增至30+。\n3. 这些查询缺乏有效的过滤条件或索引，导致需要从磁盘随机读取大量数据页。结合`iostat`显示的`r_await`（读等待）极高而`w_await`正常，确认是随机读负载突增。",
+        "confirmed_rc": "C4-RC-01",
+        "evidence": "1. `iostat`数据显示磁盘`r_await`持续超过200ms，`rkB/s`（每秒读千字节数）处于高位，表明随机读压力巨大。2. `pg_stat_activity`与`dbe_perf.statement`关联分析，确认激增的并发查询均涉及对大表的全表或低效索引扫描，其物理读（`dbe_perf.statement`中的`physical_reads`）指标异常高。3. 查询的业务方确认，在10:00启动了一个新的批量数据核对任务，该任务并发查询了多个历史大表。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和长期优化结合的措施。",
+        "actions_taken": [
+          "1. 紧急联系业务方，暂停引发高并发扫描的批量核对任务。",
+          "2. 对相关大表添加缺失的复合索引，优化查询条件。",
+          "3. 在应用层对类似批量查询任务增加并发度控制和错峰执行策略。",
+          "4. 建议业务改造，将全量核对改为增量核对，减少单次扫描数据量。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

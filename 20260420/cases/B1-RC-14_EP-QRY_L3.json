@@ -1,0 +1,174 @@
+{
+  "case_id": "B1-RC-14_EP-QRY_L3",
+  "rc_node": {
+    "id": "B1-RC-14",
+    "canonical_name": "优化器跨版本行为变更"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-14",
+        "type": "RC",
+        "canonical_name": "优化器跨版本行为变更",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-14",
+        "to": "OB-003",
+        "mechanism": "数据库从5.x版本升级到6.x后，优化器对多表关联（特别是包含复杂子查询和OR条件）的成本估算模型发生变更，导致对特定查询选择了不同的执行计划。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "新的执行计划错误地放弃了原有的高效索引扫描（Index Scan），转而选择了对一张大表进行全表扫描（Seq Scan），因为优化器在新的成本模型下低估了全表扫描的代价。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "对大表进行全表扫描需要从磁盘读取大量数据页，导致磁盘I/O请求急剧增加，超过了存储子系统的处理能力，引发I/O排队和等待时间（await）飙升。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-016",
+        "mechanism": "全表扫描需要对读取的每一行数据进行过滤和条件判断，这是一个CPU密集型操作。当大量并发查询都执行全表扫描时，CPU资源被迅速耗尽，使用率持续超过90%。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "高磁盘I/O等待导致每个查询在读取数据阶段花费的时间大幅增加，直接拉长了查询的整体响应时间。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "CPU使用率饱和导致查询处理线程需要排队等待CPU时间片，查询的运算和过滤阶段被严重拖慢，进一步加剧了响应时间的升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA使用 `\\d+` 命令检查了相关表结构，确认查询涉及的关联字段上已存在复合索引。通过 `EXPLAIN (ANALYZE, BUFFERS)` 分析历史正常执行计划，发现该查询在升级前一直使用该索引进行高效的索引扫描，排除了索引缺失的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "GaussDB 6.0升级后关键报表查询性能骤降",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "32GB",
+        "maintenance_work_mem": "2GB",
+        "enable_autoanalyze": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务部门投诉，每日定时运行的经营分析报表系统在凌晨任务启动后严重超时，页面长时间无响应。监控系统显示数据库主节点响应时间（P95）从平时的200ms飙升至15秒以上。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主库，首先检查当前活跃会话和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session WHERE state='active' AND query LIKE '%report_daily%' ORDER BY query_start;\"",
+          "top -b -n 1 | head -20",
+          "iostat -x 1 5"
+        ],
+        "findings": "发现大量 `report_daily` 相关查询处于 `active` 状态，已运行数分钟未完成。操作系统层面显示数据库进程CPU使用率接近100%，`iostat` 显示数据盘 `await` 指标持续在100ms以上（正常<10ms）。",
+        "observed_obs": [
+          "OB-005",
+          "OB-016",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02",
+          "B1-RC-14"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (通过检查索引存在性排除)",
+          "B1-RC-02 (通过检查 `pg_stat_user_tables` 的 `last_analyze` 时间，确认相关表在近期有analyze记录，统计信息并非陈旧)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA抓取一个正在运行的慢查询，获取其执行计划，并与一周前（升级前）的备份执行计划进行对比。",
+        "commands_run": [
+          "gsql -d biz_db -c \"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) \\<抓取到的慢查询SQL>\"",
+          "gsql -d biz_db -c \"SELECT queryid, query, plans FROM dbe_perf.statement_history WHERE queryid = '上次正常执行的queryid' AND dbname='biz_db';\""
+        ],
+        "confirmed_rc": "B1-RC-14",
+        "evidence": "对比发现，同一SQL语句的执行计划发生了根本性变化。升级前（5.0版本）的计划对 `sales_fact` 表使用 `Index Scan using idx_fact_date_cust on sales_fact`，然后 `Nested Loop` 关联 `dim_customer`。升级后（6.0版本）的计划改为对 `sales_fact` 表进行 `Seq Scan`，然后 `Hash Join`。优化器日志（通过设置 `debug_print_plan` 并查看 `pg_log`）显示，新版本优化器对 `OR` 条件和非等值关联的成本估算公式调整，导致它认为全表扫描+Hash Join的总成本低于索引扫描+Nested Loop，从而选择了性能更差的计划。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时使用计划绑定（Plan Guide）强制指定原有高效执行计划，长期方案则联系研发评估查询改写或等待官方补丁。",
+        "actions_taken": [
+          "使用 `CREATE PLAN GUIDE` 为受影响的查询语句绑定升级前的执行计划，强制使用索引扫描路径。",
+          "在测试环境使用 `ALTER SYSTEM SET` 调整 `enable_hashjoin` 或 `enable_seqscan` 等优化器开关进行验证，但生产环境未采用，以免影响其他查询。",
+          "向华为技术支持提交案例，反馈优化器跨版本行为变更导致的具体查询性能回归问题。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

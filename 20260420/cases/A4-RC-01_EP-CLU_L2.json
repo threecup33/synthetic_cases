@@ -1,0 +1,133 @@
+{
+  "case_id": "A4-RC-01_EP-CLU_L2",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN进程因内存泄漏或突发高内存消耗，导致其占用的内存超过操作系统物理内存上限，触发Linux内核的OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer根据其评分算法，选择并强制终止了内存占用最高的CN进程，导致CN进程异常退出。在分布式架构中，CN被视为一个特殊的DN进程，其异常退出被集群管理器（CM）检测为单DN进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，CN是协调节点，负责接收客户端请求、生成执行计划并分发到DN。当唯一的CN进程异常退出后，集群管理器（CM）无法立即拉起新的CN，导致客户端无法连接到数据库，集群整体对外表现为不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群CN进程OOM导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "256MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出集群状态告警，提示集群进入不可用状态。通过gsql尝试连接数据库，均返回\"connection refused\"错误。集群管理界面显示集群状态为\"Unavailable\"。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到任一节点，使用cm_ctl工具检查集群状态。发现CN节点状态为\"Down\"，而所有DN节点状态均为\"Normal\"。检查CN节点的数据库日志（pg_log/），发现进程在某个时间点突然终止，无正常关闭记录。同时检查操作系统日志（/var/log/messages），发现关键信息。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h <dn_ip> -p <port> -d postgres -c \"select * from pg_stat_activity;\"",
+          "tail -100 /var/log/messages",
+          "tail -100 /gaussdb/data/db1/pg_log/postgresql-*.log"
+        ],
+        "findings": "cm_ctl显示CN节点状态异常。操作系统日志中显示在CN进程终止的时间点，有\"Out of memory: Killed process <pid> (gaussdb)\"的记录。CN节点的数据库日志在终止前无报错，进程突然消失。",
+        "observed_obs": [
+          "OB-056",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-03",
+          "A4-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-03 (CN与DN连接中断)：排除，因为DN节点状态正常，且如果是网络问题，CN进程应仍在运行而非退出。",
+          "A4-RC-04 (CN配置参数错误)：排除，因为集群此前运行正常，且配置错误通常在启动阶段就会导致失败，而非运行中突然崩溃。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合操作系统日志中明确的OOM Killer记录和CN进程异常退出的现象，确认根因。进一步分析CN节点在崩溃前的内存使用趋势，发现其内存使用率在崩溃前几分钟内持续快速攀升至接近100%。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 操作系统日志(/var/log/messages)明确记录CN进程(gaussdb)被OOM Killer终止。2. 监控历史数据显示CN节点内存使用率在故障前呈直线上升趋势，最终触顶。3. CN进程异常退出(OB-056)的时间点与OOM日志时间点完全吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先通过CM手动启动CN进程，恢复集群服务。然后分析导致CN内存激增的原因，发现是某个新上线的分析型查询未设置内存使用限制，且并发执行时，每个查询在CN端为hash join分配了大量work_mem，导致CN进程总内存消耗超出max_process_memory限制，最终被OOM Killer终止。",
+        "actions_taken": [
+          "使用命令 `cm_ctl start -n <cn_node_name>` 启动CN节点。",
+          "优化问题查询，增加`/*+ nestloop*/`提示或改写SQL避免在CN端进行大hash join。",
+          "临时调低`work_mem`参数，并考虑为特定业务用户设置`memory_limit`。",
+          "加强监控，对CN进程内存使用率设置预警阈值。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

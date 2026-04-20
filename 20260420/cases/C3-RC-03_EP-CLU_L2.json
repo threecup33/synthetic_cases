@@ -1,0 +1,141 @@
+{
+  "case_id": "C3-RC-03_EP-CLU_L2",
+  "rc_node": {
+    "id": "C3-RC-03",
+    "canonical_name": "表/索引膨胀致空间持续增长"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-03",
+        "type": "RC",
+        "canonical_name": "表/索引膨胀致空间持续增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-03",
+        "to": "OB-027",
+        "mechanism": "由于核心业务表存在高频的UPDATE/DELETE操作，且autovacuum配置保守，清理速度跟不上，导致死元组堆积，表和索引物理文件持续膨胀，使得数据库整体占用空间快速增长。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库文件（包括膨胀的表和索引）的持续增长，直接占用了数据盘的大量空间，导致磁盘使用率在短时间内超过预设的90%告警阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-041",
+        "mechanism": "当数据盘使用率达到100%时，数据库进程无法写入新的数据页或WAL日志，导致主DN进程因I/O错误而异常退出。集群管理器（CM）检测到主DN下线，但由于备DN同步状态或资源问题未能成功接管，最终整个集群进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "核心业务表膨胀致数据盘写满引发集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "autovacuum_vacuum_cost_delay": "20ms",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示数据库集群状态为“不可用”。通过gs_ctl query查看集群状态失败，应用端报告所有数据库连接均被拒绝。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主机，首先检查集群管理状态。发现主DN进程已不存在，尝试启动失败。检查操作系统日志（/var/log/messages）发现主DN数据目录所在磁盘的I/O错误记录。随后检查磁盘空间。",
+        "commands_run": [
+          "cm_ctl query",
+          "ps -ef | grep gaussdb",
+          "df -h /gaussdb",
+          "tail -100 /var/log/messages"
+        ],
+        "findings": "1. cm_ctl显示集群状态为“Unavailable”。2. 主DN进程已退出。3. 数据盘 `/dev/sdb` 挂载在 `/gaussdb`，使用率为100%。4. 系统日志显示数据库进程因“No space left on device”错误而终止。",
+        "observed_obs": [
+          "OB-024",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-05",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-05 (日志文件无限增长)：检查pg_log目录大小，仅占用了几个GB，并非主要空间占用者。",
+          "C3-RC-01 (归档阻塞致WAL无法释放)：检查pg_xlog目录，WAL文件数量正常，未发现异常积压。archive_command配置正确且历史执行成功。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "清理部分临时文件释放少量空间后，紧急启动主DN。连接数据库，分析空间占用的具体来源。发现单个业务数据库尺寸异常巨大，进一步定位到几张核心交易表。",
+        "commands_run": [
+          "rm /gaussdb/data/dn1/pg_location/*.tmp",
+          "gs_ctl start -D /gaussdb/data/dn1 -M primary",
+          "gsql -d postgres -c \"SELECT datname, pg_database_size(datname) FROM pg_database ORDER BY 2 DESC;\"",
+          "gsql -d mydb -c \"SELECT schemaname, tablename, pg_relation_size('\"' || schemaname || '\".\"' || tablename || '\"') as size, n_dead_tup, n_live_tup FROM pg_stat_user_tables WHERE n_dead_tup > 0 ORDER BY size DESC LIMIT 5;\"",
+          "gsql -d mydb -c \"\\d+ core_transaction_202405\""
+        ],
+        "confirmed_rc": "C3-RC-03",
+        "evidence": "1. 数据库`mydb`尺寸接近1TB，占用了总空间的85%。2. 表`core_transaction_202405`单表大小超过600GB，且`n_dead_tup`（死元组数量）高达数千万，与`n_live_tup`（活元组）比例超过10:1，表明该表存在严重膨胀。3. 该表索引的总大小也超过200GB。结合业务了解，该表每日有数亿次的UPDATE操作，autovacuum清理速度远低于死元组产生速度，导致物理文件不断膨胀，最终写满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急扩容磁盘，并对膨胀最严重的表进行清理和重建，优化autovacuum配置。",
+        "actions_taken": [
+          "联系基础设施团队，对`/gaussdb`数据盘进行在线扩容。",
+          "在业务低峰期，对`core_transaction_202405`表执行`VACUUM FULL`（或使用`CREATE TABLE...AS SELECT`重建）以回收空间。",
+          "对相关索引执行`REINDEX`。",
+          "调整该表的autovacuum参数，降低`autovacuum_vacuum_scale_factor`并提高`autovacuum_vacuum_cost_limit`，加速清理。",
+          "建立定期监控，跟踪关键表的死元组比例和物理大小。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

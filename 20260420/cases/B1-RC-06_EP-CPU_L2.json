@@ -1,0 +1,134 @@
+{
+  "case_id": "B1-RC-06_EP-CPU_L2",
+  "rc_node": {
+    "id": "B1-RC-06",
+    "canonical_name": "autovacuum清理速率追不上写入产生死元组速率"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-06",
+        "type": "RC",
+        "canonical_name": "autovacuum清理速率追不上写入产生死元组速率",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-06",
+        "to": "OB-007",
+        "mechanism": "业务高峰期对核心表进行大批量UPDATE/DELETE操作，产生了大量死元组。由于autovacuum的清理速度（受限于autovacuum_vacuum_cost_limit和autovacuum_max_workers）远低于死元组的产生速度，导致死元组在表中快速累积，比例远超autovacuum触发阈值（默认为20%）。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-001",
+        "mechanism": "表中死元组比例过高，导致优化器基于统计信息计算出的行数估计严重失真。对于需要扫描大部分数据的查询，优化器会认为顺序扫描（Seq Scan）的成本远低于使用索引扫描（因为索引扫描需要回表，而回表会访问大量无效的死元组页面），从而选择了全表扫描的执行计划。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-016",
+        "mechanism": "大量并发查询因死元组问题而被迫采用全表扫描（Seq Scan）的执行计划。全表扫描需要顺序读取表中的所有数据页（包括大量无效的死元组页），并在内存中进行过滤和计算，这是一个CPU密集型的操作。当大量此类查询并发执行时，CPU资源被迅速耗尽，导致系统整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务高峰期因死元组膨胀引发全表扫描，导致数据库CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_cost_limit": "200",
+        "autovacuum_max_workers": "3",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续时间超过15分钟。通过gsql连接数据库，执行`top`命令确认数据库进程`gaussdb`占用CPU资源极高。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先排查当前活跃会话，分析高CPU消耗的源头。然后检查表膨胀情况，确认是否存在死元组堆积。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state='active' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, round(n_dead_tup::numeric/(n_live_tup+n_dead_tup), 4) as dead_ratio FROM pg_stat_user_tables WHERE n_live_tup > 0 ORDER BY dead_ratio DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT query, calls, total_time, mean_time, rows FROM dbe_perf.statement_history WHERE query LIKE '%SELECT%' ORDER BY total_time DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM user_orders WHERE create_time > '2023-10-01';\""
+        ],
+        "findings": "1. `pg_stat_user_tables`显示核心业务表`user_orders`的死元组比例(`dead_ratio`)高达65%，远超20%的autovacuum触发阈值。2. `statement_history`和`EXPLAIN`分析显示，大量针对`user_orders`表的查询执行计划为`Seq Scan`，且扫描行数巨大。3. `session`视图显示大量`active`状态的查询正在执行。",
+        "observed_obs": [
+          "OB-007",
+          "OB-001",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01: 高并发全表扫描是现象，不是根本原因。B1-RC-01: 表上存在必要的索引，但执行计划未使用，原因是死元组过多导致优化器误判。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "深入分析autovacuum工作状态和表更新历史，确认死元组产生与清理的速率失衡。",
+        "confirmed_rc": "B1-RC-06",
+        "evidence": "1. 查询`pg_stat_user_tables`发现`user_orders`表的`n_tup_upd`和`n_tup_del`在最近一小时激增，表明有批量更新/删除作业。2. 查询`pg_stat_activity`发现autovacuum worker进程正在清理该表，但速度缓慢。3. 计算得出：过去1小时产生的死元组约500万，而autovacuum仅清理了约50万。清理速率（受限于`autovacuum_vacuum_cost_limit=200`和`autovacuum_max_workers=3`）远低于业务写入产生死元组的速率，导致堆积。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解CPU压力并加速清理死元组，长期优化autovacuum配置。",
+        "actions_taken": [
+          "1. 业务低峰期，对`user_orders`表执行手动VACUUM FULL以快速回收空间并消除死元组：`gsql -d postgres -c \"VACUUM FULL VERBOSE ANALYZE user_orders;\"`。",
+          "2. 临时调高`autovacuum_vacuum_cost_limit`（例如至1000）并增加`autovacuum_max_workers`（例如至5），以加速清理其他表的死元组：`gsql -d postgres -c \"ALTER SYSTEM SET autovacuum_vacuum_cost_limit TO 1000; ALTER SYSTEM SET autovacuum_max_workers TO 5; SELECT pg_reload_conf();\"`。",
+          "3. 建议业务方将大批量更新/删除操作拆分为小批次，并在操作后适时执行`COMMIT`，减少单事务产生的死元组量。",
+          "4. 长期监控核心表的死元组比例，并基于业务负载特点优化`autovacuum_vacuum_scale_factor`和`autovacuum_vacuum_threshold`参数。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

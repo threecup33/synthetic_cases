@@ -1,0 +1,133 @@
+{
+  "case_id": "A6-RC-02_EP-QRY_L2",
+  "rc_node": {
+    "id": "A6-RC-02",
+    "canonical_name": "长事务未提交持续占用资源"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-02",
+        "type": "RC",
+        "canonical_name": "长事务未提交持续占用资源",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-02",
+        "to": "OB-010",
+        "mechanism": "一个长事务（例如未提交的批量更新）持有了某些表的行锁或表锁，后续需要访问相同数据行的查询或更新操作，在尝试获取锁时被阻塞，进入等待状态。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-005",
+        "mechanism": "由于锁等待，被阻塞的查询语句在pg_stat_activity视图中状态保持为‘active’，但执行时间（query_start）远早于当前时间，且等待事件（wait_event）显示为‘Lock’，表明语句因等待锁资源而无法继续执行。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量并发查询因等待同一个长事务持有的锁而长时间处于‘running’状态，无法返回结果，导致应用端感知到的平均查询响应时间（P99/P95）显著升高，并触发应用超时告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "未提交长事务阻塞并发查询导致应用响应超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "statement_timeout": "5min",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示核心交易接口的数据库查询平均响应时间从正常的50ms飙升至超过5秒，大量请求超时失败。用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先连接到主库，检查当前活动会话和系统负载。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query_start, now()-query_start as duration, wait_event, query FROM dbe_perf.session_statistics WHERE state='active' ORDER BY duration DESC LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid, fastpath FROM pg_locks WHERE NOT granted ORDER BY pid;\"",
+          "gsql -d postgres -c \"SELECT pg_blocking_pids(pid) as blocking_pids, pid, state, query FROM dbe_perf.session_statistics WHERE state='active' AND wait_event_type='Lock';\""
+        ],
+        "findings": "发现大量活跃查询（状态为‘active’）的执行时间（duration）已超过数分钟，等待事件（wait_event）为‘transactionid’或‘relation’。pg_locks视图显示大量未授予（granted=false）的锁。进一步查询发现，这些被阻塞的会话都在等待同一个进程ID（例如pid=7890）持有的锁。",
+        "observed_obs": [
+          "OB-005",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "C1-RC-01",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01（缺少索引）：检查了相关表的索引，存在且正常。被阻塞的查询本身执行计划正常，问题在于等待。",
+          "C1-RC-01（CPU使用率高）：通过top命令查看数据库节点CPU使用率在60%左右，未达到瓶颈。",
+          "B2-RC-01（等待行锁被阻塞）：此假设与现象部分吻合，但需要找到阻塞源。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "定位到阻塞源进程（pid=7890），并分析其活动。",
+        "confirmed_rc": "A6-RC-02",
+        "evidence": "执行命令 `gsql -d postgres -c \"SELECT pid, usename, application_name, xact_start, now()-xact_start as tx_duration, state, query FROM dbe_perf.session_statistics WHERE pid=7890;\"`。结果显示，该进程状态为‘idle in transaction’，事务开始时间（xact_start）为2小时前，事务持续时间（tx_duration）已超过2小时。其最后执行的查询是一个涉及数百万行数据更新的UPDATE语句，但事务一直未提交（COMMIT）或回滚（ROLLBACK）。这个长事务持有了大量行锁，导致所有后续尝试更新或锁定这些行的操作被阻塞，进而引发连锁反应。"
+      },
+      {
+        "phase": "resolution",
+        "description": "与业务方确认后，终止该长事务以释放锁资源。",
+        "actions_taken": [
+          "首先尝试联系该会话的应用所有者，请求其提交或回滚事务，但未得到及时响应。",
+          "为避免业务长时间中断，在评估风险后，使用超级用户权限执行命令：`SELECT pg_terminate_backend(7890);` 终止该阻塞进程。",
+          "进程终止后，立即观察到被阻塞的查询陆续开始执行并完成，系统监控显示查询响应时间迅速恢复正常。",
+          "后续与开发团队沟通，加强应用代码中对事务边界的控制，避免开启长时间不提交的事务，并考虑设置`idle_in_transaction_session_timeout`参数。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

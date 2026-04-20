@@ -1,0 +1,230 @@
+{
+  "case_id": "C3-RC-06_EP-DSK_L4",
+  "rc_node": {
+    "id": "C3-RC-06",
+    "canonical_name": "主备复制延迟致主库保留WAL无法回收"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-06",
+        "type": "RC",
+        "canonical_name": "主备复制延迟致主库保留WAL无法回收",
+        "role": "root_cause"
+      },
+      {
+        "id": "E1-RC-01",
+        "type": "RC",
+        "canonical_name": "网络带宽不足致同步延迟",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-01",
+        "to": "OB-032",
+        "mechanism": "主备节点间网络带宽被其他应用大量占用，导致WAL传输速率受限，网络监控显示带宽使用率持续接近上限。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-034",
+        "mechanism": "网络带宽瓶颈导致备库接收WAL日志的速度远低于主库生成速度，主备间的sent_lsn与replay_lsn差距持续拉大，复制延迟持续升高。"
+      },
+      {
+        "from": "C3-RC-06",
+        "to": "OB-034",
+        "mechanism": "主备复制延迟是导致主库WAL无法回收的直接原因，因为主库需要为延迟的备库保留未应用的WAL日志。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-025",
+        "mechanism": "由于复制延迟，主库的pg_xlog（或pg_wal）目录中为备库保留的WAL日志文件无法被删除或回收，导致该目录占用空间持续异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-004",
+        "mechanism": "WAL目录所在磁盘空间被大量WAL文件占用，导致数据库进行checkpoint、事务提交等需要写入WAL的操作时，I/O等待时间显著增加，进而引起查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "响应时间升高的查询在系统中堆积，表现为大量查询长时间处于‘active’状态，看起来像是‘running无进展’，实际上是等待I/O资源。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-012",
+        "mechanism": "长时间运行的查询可能持有锁（如表锁、行锁），后续需要访问相同对象的查询会被阻塞，等待时间超过配置的lock_timeout参数，产生锁等待超时错误或长时间等待。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-024",
+        "mechanism": "虽然锁等待本身不直接消耗磁盘空间，但它是整个系统因磁盘空间不足导致I/O性能恶化、进而引发一系列连锁反应的最终用户可见表象之一。磁盘空间告警（OB-024）是触发本次排查的源头。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-025",
+        "OB-037"
+      ],
+      "refutation_evidence": "检查归档状态：使用 `gsql -c \"SELECT * FROM pg_stat_archiver;\"` 发现 `last_archived_time` 时间戳持续更新，`failed_count` 为0。同时检查 `archive_command` 配置的脚本执行日志，未发现失败记录。这表明归档进程运行正常，WAL文件能被成功归档，因此归档阻塞不是WAL堆积的原因。"
+    },
+    {
+      "wrong_rc_id": "C3-RC-02",
+      "wrong_rc_name": "大量临时文件未清理",
+      "supporting_obs": [
+        "OB-024",
+        "OB-026"
+      ],
+      "refutation_evidence": "排查临时文件目录：使用 `du -sh $PGDATA/pg_tblspc/*` 和检查系统 `/tmp` 目录，未发现异常巨大的临时文件占用。同时查询 `dbe_perf.session_memory` 和 `pg_stat_database` 中的 `temp_files` 和 `temp_bytes` 统计信息，近期数值处于正常基线水平，未出现突增。排除了临时文件导致磁盘满的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "主备网络带宽瓶颈引发复制延迟，最终导致主库磁盘空间耗尽",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_connections": "1000",
+        "lock_timeout": "1min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）的 `/data` 分区磁盘使用率达到95%，超过90%的告警阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录主节点，首先使用 `df -h` 确认磁盘使用率。然后定位占用空间最大的目录，发现 `$GAUSSDATA/pg_xlog` 目录异常巨大。初步怀疑是WAL日志堆积。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh $GAUSSDATA/* | sort -rh | head -10",
+          "ls -lh $GAUSSDATA/pg_xlog | wc -l"
+        ],
+        "findings": "`/data` 分区使用率96%，其中 `$GAUSSDATA/pg_xlog` 目录占用超过300GB，远超正常范围（通常几十GB）。目录内WAL文件数量超过5000个。",
+        "observed_obs": [
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01 (归档正常)",
+          "C3-RC-02 (临时文件正常)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+30m",
+        "description": "排除归档和临时文件问题后，开始检查复制状态。同时，应用团队反馈部分关键业务查询变慢，且有事务报锁等待超时。",
+        "commands_run": [
+          "gsql -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"",
+          "gsql -c \"SELECT now() - pg_last_xact_replay_timestamp() AS replication_lag;\"",
+          "gsql -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_event = 'WALSync' OR wait_event LIKE '%WAL%';\"",
+          "gs_ctl query -D $GAUSSDATA"
+        ],
+        "findings": "备库（Standby）的 `replay_lsn` 严重落后于主库的 `sent_lsn`，延迟超过2小时。`pg_stat_replication` 显示 `state='streaming'` 但 `replay_lsn` 增长缓慢。同时，`pg_stat_activity` 中观察到多个查询状态为 `active` 且持续时间长，部分等待事件为 `WALSync` 或 `DataFileRead`。",
+        "observed_obs": [
+          "OB-034",
+          "OB-004",
+          "OB-005",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+60m",
+        "description": "深入分析复制延迟的原因。检查主备节点间的网络状况和备库自身负载。",
+        "commands_run": [
+          "ssh standby-node \"sar -n DEV 1 5\"",
+          "ssh standby-node \"iostat -x 1 5\"",
+          "gsql -c \"SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes FROM pg_stat_replication;\"",
+          "检查网络监控历史数据"
+        ],
+        "confirmed_rc": "C3-RC-06, E1-RC-01",
+        "evidence": "1. 网络监控显示，在主备同步的网卡接口上，过去24小时的平均带宽使用率持续在90%以上，峰值接近线速，存在明显的带宽瓶颈（OB-032 -> E1-RC-01）。2. 备库的I/O和CPU使用率正常，排除备库自身性能问题。3. 主库因 `wal_keep_segments` 和复制延迟机制，必须保留所有未在备库应用的WAL文件，导致 `pg_xlog` 目录不断增长（OB-034 -> C3-RC-06）。两个根因（网络带宽不足和由此引发的复制延迟）共同作用，导致主库磁盘空间耗尽。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时和长期措施解决磁盘空间问题并消除根因。",
+        "actions_taken": [
+          "临时措施：在业务低峰期，手动清理部分早期WAL文件（需确保备库不再需要），并扩容 `/data` 分区。",
+          "长期措施：1. 与网络团队协调，为主备同步链路增加带宽或配置 QoS 保证数据库同步流量。2. 优化 `wal_keep_segments` 参数，在保证可恢复性的前提下适当调整。3. 加强网络带宽和复制延迟的监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

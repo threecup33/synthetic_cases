@@ -1,0 +1,131 @@
+{
+  "case_id": "E1-RC-05_EP-DSK_L2",
+  "rc_node": {
+    "id": "E1-RC-05",
+    "canonical_name": "逻辑复制冲突未处理阻塞回放"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-05",
+        "type": "RC",
+        "canonical_name": "逻辑复制冲突未处理阻塞回放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-038",
+        "type": "OB",
+        "canonical_name": "逻辑复制槽积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-05",
+        "to": "OB-038",
+        "mechanism": "逻辑复制槽用于跟踪主库已发送的WAL位置。当备库回放进程因数据冲突（如主备对同一行执行了不兼容的DML）而暂停时，备库无法确认WAL消费进度，导致主库上的逻辑复制槽位置停滞不前，WAL日志持续累积在槽中，形成积压。"
+      },
+      {
+        "from": "OB-038",
+        "to": "OB-025",
+        "mechanism": "逻辑复制槽积压意味着主库无法删除已被该槽占用的旧WAL日志文件（pg_xlog目录）。随着主库持续产生新的WAL日志，未被清理的旧日志文件会持续占用磁盘空间，导致WAL目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录通常位于数据库主数据目录下。其大小的异常增长会直接占用该数据盘的空间，当增长量超过磁盘剩余空间时，最终触发磁盘使用率超过阈值的告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "逻辑复制冲突致WAL积压引发主库磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "logical",
+        "max_size_for_xlog_prune": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发主库（Primary）节点数据盘使用率超过90%的告警。告警显示磁盘空间在过去2小时内从70%快速上升至92%。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库节点，首先检查各目录空间占用情况，发现pg_xlog目录异常巨大。随后检查复制状态和WAL日志清理情况。",
+        "commands_run": [
+          "df -h /data/gaussdb/data",
+          "du -sh /data/gaussdb/data/pg_xlog/* | sort -rh | head -20",
+          "gsql -d postgres -c \"SELECT slot_name, active, pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) AS lag_bytes FROM pg_replication_slots;\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_replication;\""
+        ],
+        "findings": "1. /data/gaussdb/data/pg_xlog目录占用超过200GB，远超正常范围。2. 存在一个名为`logical_slot_sub1`的逻辑复制槽，其`lag_bytes`（积压字节数）高达180GB，且状态为`active`。3. `pg_stat_replication`视图中对应此逻辑槽的`state`为`streaming`，但`write_lsn`、`flush_lsn`、`replay_lsn`长时间未变化。",
+        "observed_obs": [
+          "OB-025",
+          "OB-038"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-03",
+          "E1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-03: 大事务致WAL日志量突增。检查`pg_stat_activity`未发现长时间运行的大事务，且WAL生成速率监控显示正常。",
+          "E1-RC-04: 归档命令长期失败。检查归档目录和日志，归档进程运行正常，旧WAL日志已成功归档。问题在于有逻辑复制槽占用的WAL即使已归档也无法被删除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "登录备库（Standby）检查逻辑复制回放状态，发现回放进程因冲突而暂停。",
+        "confirmed_rc": "E1-RC-05",
+        "evidence": "在备库上执行 `gsql -d postgres -c \\\"SELECT pid, application_name, state, sync_state, sync_priority, replay_lag FROM pg_stat_get_wal_receiver();\\\"` 显示接收状态正常。进一步查询逻辑复制工作进程状态：`gsql -d postgres -c \\\"SELECT * FROM pg_stat_activity WHERE application_name LIKE '%logical%' AND state = 'idle in transaction';\\\"` 发现一个逻辑复制应用进程长时间处于 `idle in transaction` 状态。检查备库日志（`pg_log/`）发现大量错误：`ERROR: duplicate key value violates unique constraint \\\"pk_orders\\\"` 和 `CONTEXT: logical replication apply worker for subscription \\\"sub1\\\"`。这表明备库在应用来自主库的WAL时，遇到了唯一键冲突，导致回放进程挂起，进而使得主库的逻辑复制槽无法推进，WAL无法被清理。"
+      },
+      {
+        "phase": "resolution",
+        "description": "解决逻辑复制冲突并清理积压的WAL。",
+        "actions_taken": [
+          "1. 在备库上，根据业务规则确定冲突数据的处理方式（例如，使用`pg_replication_origin_advance`跳过冲突的事务，或在备库手动修复冲突数据）。本例中，经业务确认后，在备库执行`SELECT pg_replication_origin_advance('pg_xxx', '目标LSN')`跳过冲突事务。",
+          "2. 冲突解决后，备库逻辑复制应用进程恢复运行，主库逻辑复制槽位置开始推进。",
+          "3. 在主库执行检查点：`gsql -d postgres -c \\\"CHECKPOINT;\\\"`，并观察`pg_xlog`目录，确认旧的WAL文件被自动清理。",
+          "4. 为防止未来类似问题，优化应用逻辑，避免在主备库同时对有唯一约束的同一行数据进行冲突操作，并设置逻辑复制冲突处理策略。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

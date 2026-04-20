@@ -1,0 +1,126 @@
+{
+  "case_id": "C3-RC-03_EP-CLU_L1",
+  "rc_node": {
+    "id": "C3-RC-03",
+    "canonical_name": "表/索引膨胀致空间持续增长"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-03",
+        "type": "RC",
+        "canonical_name": "表/索引膨胀致空间持续增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-03",
+        "to": "OB-024",
+        "mechanism": "核心业务表因频繁的UPDATE/DELETE操作产生大量死元组，且autovacuum清理不及时，导致表和索引物理文件持续膨胀，占用了大量磁盘空间。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-041",
+        "mechanism": "数据目录所在磁盘使用率达到100%，数据库进程无法写入新的WAL日志或数据文件，导致主DN进程因I/O错误而异常退出。集群管理器（CM）检测到主DN下线后，尝试启动备DN接管失败，最终整个集群进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "核心业务表膨胀致磁盘写满引发集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "autovacuum_analyze_scale_factor": "0.1",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库集群状态为不可用。应用侧反馈所有数据库连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录管理节点，使用cm_ctl检查集群状态，确认主DN进程已消失，备DN处于Standby状态但未接管。尝试手动启动主DN失败。检查操作系统日志（/var/log/messages）发现数据库数据目录所在磁盘的I/O错误记录。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "df -h /gaussdb",
+          "tail -100 /var/log/messages | grep -i 'gaussdb\\|I/O error'"
+        ],
+        "findings": "集群状态为不可用（Unavailable）。数据目录挂载点 `/gaussdb` 使用率为100%。系统日志显示数据库进程因‘No space left on device’错误而终止。",
+        "observed_obs": [
+          "OB-024",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-05",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-05 (日志文件无限增长)：检查pg_log目录大小正常，未发现异常增长的日志文件。",
+          "C3-RC-01 (归档阻塞)：检查WAL归档状态和archive_command，命令执行正常，未发现阻塞。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "清理部分临时文件释放少量空间后，紧急启动主DN。登录数据库，检查数据库和表空间大小，发现核心业务表`orders`的物理大小异常巨大。进一步分析该表的膨胀情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pg_database_size('业务库名');\"",
+          "gsql -d 业务库名 -c \"SELECT schemaname, tablename, pg_relation_size(schemaname||'.'||tablename) as size, n_dead_tup, last_autovacuum FROM pg_stat_user_tables WHERE tablename = 'orders';\"",
+          "gsql -d 业务库名 -c \"SELECT schemaname, tablename, pg_relation_size(schemaname||'.'||tablename) as total_size, pg_relation_size(schemaname||'.'||tablename, 'main') as table_size, pg_relation_size(schemaname||'.'||tablename, 'fsm') as fsm_size, pg_relation_size(schemaname||'.'||tablename, 'vm') as vm_size FROM pg_relation_size('public.orders');\""
+        ],
+        "confirmed_rc": "C3-RC-03",
+        "evidence": "表`orders`的物理大小（pg_relation_size）高达800GB，但根据业务数据量估算其有效数据仅约200GB。pg_stat_user_tables显示该表的`n_dead_tup`（死元组数）超过1亿，且`last_autovacuum`时间远在一天以前，表明autovacuum未能及时清理死元组，导致表和索引文件严重膨胀，是占用磁盘空间的主要因素。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急扩容磁盘空间。在业务低峰期，对膨胀严重的`orders`表执行VACUUM FULL操作以回收空间。优化autovacuum相关参数（降低autovacuum_vacuum_scale_factor，增加autovacuum_max_workers），并建立定期监控表膨胀的机制。",
+        "actions_taken": [
+          "1. 联系基础设施团队紧急对`/gaussdb`目录进行磁盘扩容。",
+          "2. 在维护窗口执行：`gsql -d 业务库名 -c \"VACUUM FULL VERBOSE ANALYZE public.orders;\"`。",
+          "3. 调整postgresql.conf: `autovacuum_vacuum_scale_factor = 0.05`, `autovacuum_max_workers = 4`，并重启生效。",
+          "4. 部署定时任务，每周查询`pg_stat_user_tables`中`n_dead_tup`高且长时间未vacuum的表。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

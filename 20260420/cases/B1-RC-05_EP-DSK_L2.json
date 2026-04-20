@@ -1,0 +1,127 @@
+{
+  "case_id": "B1-RC-05_EP-DSK_L2",
+  "rc_node": {
+    "id": "B1-RC-05",
+    "canonical_name": "索引长期未REINDEX维护"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-05",
+        "type": "RC",
+        "canonical_name": "索引长期未REINDEX维护",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-008",
+        "type": "OB",
+        "canonical_name": "索引bloat ratio过高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-05",
+        "to": "OB-008",
+        "mechanism": "由于索引长期未进行REINDEX维护，频繁的UPDATE/DELETE操作导致索引页内产生大量死元组，索引文件物理膨胀，索引bloat ratio持续升高。"
+      },
+      {
+        "from": "OB-008",
+        "to": "OB-027",
+        "mechanism": "索引bloat ratio过高意味着索引文件物理尺寸远大于其有效数据所需空间，导致数据库整体物理存储空间（pg_database_size）异常增长。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库物理存储空间的持续异常增长，最终导致数据目录所在磁盘分区的使用率超过预设的告警阈值（如90%）。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "索引膨胀导致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘使用率告警，显示主库数据目录所在磁盘使用率已达到92%，超过90%的告警阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录主库，首先检查数据库总体大小和表空间使用情况，发现数据库物理尺寸在过去一个月内增长了近一倍，远超业务数据增量预期。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT datname, pg_database_size(oid) FROM pg_database ORDER BY 2 DESC;\"",
+          "df -h /gaussdb/data"
+        ],
+        "findings": "数据库总大小异常增长，但业务表的数据量增长符合预期。磁盘使用率确认为92%。",
+        "observed_obs": [
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-05（日志文件无限增长）：检查pg_log目录大小正常，且日志轮转配置有效。",
+          "C3-RC-03（表膨胀致空间持续增长）：检查核心业务表的死元组比例（n_dead_tup/n_live_tup）均在健康范围内，表膨胀不是主因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "怀疑索引膨胀。进一步检查核心交易表上的索引大小和膨胀率。",
+        "confirmed_rc": "B1-RC-05",
+        "evidence": "使用SQL查询核心交易表上索引的膨胀率，发现多个关键B-tree索引的膨胀率（(pg_relation_size(indexrelid) - expected_index_size) / pg_relation_size(indexrelid)）超过70%。其中交易流水表上的create_time索引物理大小是估算有效大小的3.5倍。结合运维记录，该实例自上线以来从未执行过全局性的索引重建（REINDEX）维护操作。"
+      },
+      {
+        "phase": "resolution",
+        "description": "制定并执行索引重建计划以回收空间，并建立定期索引健康检查机制。",
+        "actions_taken": [
+          "在业务低峰期，对膨胀最严重的几个索引使用 `REINDEX INDEX CONCURRENTLY idx_trade_create_time;` 进行在线重建。",
+          "重建后，索引物理尺寸缩小约65%，数据库总大小下降，磁盘使用率回落至78%。",
+          "将索引膨胀率检查加入每周巡检项，设定阈值（如>30%）触发告警并安排维护。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

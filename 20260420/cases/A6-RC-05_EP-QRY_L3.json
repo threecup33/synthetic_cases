@@ -1,0 +1,161 @@
+{
+  "case_id": "A6-RC-05_EP-QRY_L3",
+  "rc_node": {
+    "id": "A6-RC-05",
+    "canonical_name": "线程池耗尽新请求无法处理"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-05",
+        "type": "RC",
+        "canonical_name": "线程池耗尽新请求无法处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-05",
+        "to": "OB-014",
+        "mechanism": "线程池（thread_pool）中所有工作线程（worker）均被占用，新到达的客户端连接请求无法立即获得处理线程，只能在队列中等待，导致队列长度持续增长。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-015",
+        "mechanism": "由于线程池队列积压，意味着所有配置的线程池工作线程（thread_pool_workers）都处于忙碌状态，已达到配置的并发处理上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-018",
+        "mechanism": "活跃线程数达到上限，意味着每个工作线程都在处理一个客户端会话，这些会话对应的查询在系统视图 pg_stat_activity 中均显示为 active 状态。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-005",
+        "mechanism": "大量查询处于 active 状态，但系统处理能力已达上限，新查询和部分已分配的查询因CPU时间片争抢和调度延迟，执行进度极其缓慢，表现为长时间 running 但无实际进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量查询执行停滞，无法在预期时间内返回结果，导致应用端感知到的平均查询响应时间（P99/P95）异常升高，最终触发应用超时告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A6-RC-02",
+      "wrong_rc_name": "长事务未提交持续占用资源",
+      "supporting_obs": [
+        "OB-005",
+        "OB-018"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，执行 `SELECT pid, state, xact_start, query_start, query FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY xact_start;` 检查。发现虽然有很多 active 查询，但事务开始时间（xact_start）并不古老，且大部分是短查询。同时，检查 `pg_locks` 视图，未发现大量行锁或表锁被少数几个长事务长期持有。排除了长事务阻塞大量其他查询的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式 GaussDB 集群因线程池耗尽导致查询大面积超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_workers": "64",
+        "max_connections": "1000",
+        "session_timeout": "10min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA 收到应用监控告警，显示业务关键接口 P99 响应时间从平时的 200ms 飙升至 30 秒以上，大量请求超时。登录到应用服务器，查看日志确认超时错误码与数据库连接或查询执行超时相关。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先通过 cm_ctl 检查集群状态，确认所有 CN 和 DN 节点在线，无节点故障告警。然后使用 gsql 连接到其中一个 CN，检查当前活动会话。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM dbe_perf.session_stat_activity GROUP BY state;\""
+        ],
+        "findings": "集群状态正常（排除 OB-040, OB-041）。但发现 active 状态的会话数量高达 60 多个，且持续不降。同时，观察到大量查询在 pg_stat_activity 中显示为 ‘active’ 但执行时间（duration）已远超平时。",
+        "observed_obs": [
+          "OB-018",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "A6-RC-02",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A6-RC-02 (证据见 red_herrings)",
+          "B3-RC-01 (通过检查 pg_locks 未发现严重的锁等待链)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "排除锁和长事务后，怀疑是资源调度问题。检查线程池状态和操作系统负载。",
+        "confirmed_rc": "A6-RC-05",
+        "evidence": "1. 执行 `gsql -c \\\"SELECT sum(waiting) waiting_count, sum(working) working_count FROM dbe_perf.threadpool_status;\\\"`，发现 working_count 恒定为 64（等于 thread_pool_workers 配置），waiting_count 持续在 20 以上，表明线程池已满且有队列积压（OB-014, OB-015）。\n2. 执行 `gsql -c \\\"SELECT * FROM dbe_perf.threadpool_status;\\\"`，确认所有线程组（group）的 worker 都在忙碌。\n3. 结合之前观察到的 active 会话数（~60）与线程池 worker 数（64）基本吻合，确认新会话无法获取工作线程，只能在队列等待，导致查询响应时间飙升。根本原因是业务高峰期的并发请求量超过了线程池的并发处理能力。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时扩容线程池并优化业务查询，长期规划调整线程池配置。",
+        "actions_taken": [
+          "1. 业务低峰期，动态调整线程池参数：`gs_guc reload -Z coordinator -N all -I all -c \\\"thread_pool_workers=96\\\"`。",
+          "2. 联合开发团队，对监控中发现的几个执行时间最长的 SQL 进行优化，减少单个查询的资源占用时间。",
+          "3. 制定容量规划，根据业务并发模型，将 thread_pool_workers 的默认值从 64 调整为 96，并监控线程池队列长度指标。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

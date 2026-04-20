@@ -1,0 +1,203 @@
+{
+  "case_id": "A4-RC-04_EP-CLU_L3",
+  "rc_node": {
+    "id": "A4-RC-04",
+    "canonical_name": "CN配置参数错误"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-04",
+        "type": "RC",
+        "canonical_name": "CN配置参数错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-04",
+        "to": "OB-004",
+        "mechanism": "CN节点上错误的 `max_connections` 和 `shared_buffers` 配置导致其内存严重不足，处理查询时频繁触发swap，使得所有查询的响应时间都异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-039",
+        "mechanism": "CN节点因自身性能严重下降，无法在规定的心跳超时时间（`heartbeat_timeout`）内完成与多个DN的心跳检测和数据交互，导致多个DN的心跳连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）连续检测到多个DN的心跳超时，根据集群仲裁规则，判定这些DN已下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "由于多个DN被CM判定下线，集群可用数据副本数低于高可用要求，集群自动进入降级运行状态，仅提供有限服务。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-041",
+        "mechanism": "在降级状态下，剩余的在线DN无法满足业务对数据一致性和完整性的要求，CM最终判定集群整体不可用，拒绝所有新的读写请求，集群进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-01",
+      "wrong_rc_name": "CN进程OOM崩溃",
+      "supporting_obs": [
+        "OB-004",
+        "OB-019",
+        "OB-020"
+      ],
+      "refutation_evidence": "通过 `top` 命令和 `gs_ctl query -D $GAUSSDATA` 检查，CN进程（gaussdb）的PID仍然存在，且内存使用率（RSS）虽高但稳定，并未被OOM Killer杀死。`/var/log/messages` 中也未找到OOM Killer相关的日志。系统swap使用率虽高，但进程状态为 `S`（睡眠）而非终止，排除了OOM崩溃的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "CN节点错误内存配置引发集群级联故障",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警。DBA通过CM管理界面查看，发现集群状态显示为“不可用（Unavailable）”，所有业务连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录CM主节点，使用 `cm_ctl query -Cv` 查看集群详细状态。发现集群处于“Degraded”降级状态，且进一步检查显示状态已演变为“Unavailable”。查询显示有2个DN被标记为“Down”。同时，尝试通过gsql连接CN节点，连接极其缓慢，简单查询超时。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "gsql -h cn1 -p 5432 -d postgres -c 'select 1;'"
+        ],
+        "findings": "集群状态为Degraded/Unavailable。DN_6002和DN_6003状态为Down。CN节点响应极慢。",
+        "observed_obs": [
+          "OB-043",
+          "OB-040",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-02 (通过SSH登录两个Down的DN节点，发现磁盘空间和I/O正常，gaussdb进程在运行，初步排除本地磁盘故障)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于CN节点为何响应慢。登录问题CN节点，检查系统资源。发现CPU idle很高，但load average超过CPU核数，swap使用率持续在80%以上。怀疑CN进程OOM。检查进程和日志。",
+        "commands_run": [
+          "top -b -n 1",
+          "free -h",
+          "grep -i 'killed process' /var/log/messages",
+          "gs_ctl query -D /gaussdb/data/dn1"
+        ],
+        "findings": "CN节点load average为12（8核CPU）。Swap使用率85%。GaussDB进程PID存在，状态为S。系统日志无OOM记录。进程RSS内存约28GB。",
+        "observed_obs": [
+          "OB-017",
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (进程未崩溃，无OOM日志，排除OOM Killer触发)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "既然CN进程存活但性能极差，且swap高，怀疑是内存配置问题。检查CN节点的GaussDB配置参数。同时，查看CM日志，分析DN被判定Down的直接原因。",
+        "commands_run": [
+          "gsql -p 5432 -d postgres -c 'show max_connections; show shared_buffers; show work_mem;'",
+          "cat /gaussdb/app/log/cm/cm_agent/run.log | grep -A 5 -B 5 'DN_6002' | tail -50"
+        ],
+        "findings": "CN节点 `max_connections=5000`, `shared_buffers=32GB`。该CN物理内存总容量为64GB。CM日志显示，DN_6002和DN_6003连续10次心跳超时（`heartbeat_timeout=15s`），由CN节点发起的心跳检测失败。",
+        "observed_obs": [
+          "OB-039"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-04",
+          "C2-RC-01"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "将线索串联。CN节点配置了过高的 `shared_buffers` (32GB) 和 `max_connections` (5000)，在64GB总内存的机器上，仅 `shared_buffers` 就占用了过半物理内存，严重挤占了操作系统缓存和进程工作内存。当并发连接增多时，可用内存迅速耗尽，触发大量swap。这导致CN节点自身处理任何操作（包括心跳检测）都极其缓慢，无法在15秒内完成与DN的心跳交互，从而被CM判定为多个DN失联。DN下线触发了集群降级，并最终因副本不足导致集群不可用。",
+        "confirmed_rc": "A4-RC-04",
+        "evidence": "1. CN节点配置参数 `shared_buffers=32GB` 与 `max_connections=5000` 在64GB内存的机器上极不合理。2. 系统监控显示高swap使用率与高load average，符合内存不足特征。3. CM日志明确显示心跳超时源于CN侧响应缓慢，而非DN侧故障。4. 排除DN本地故障和CN进程OOM。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急操作：通过CM手动将集群状态强制设为“可用”，并重启CN节点（使用 `cm_ctl restart -n cn1`）。在CN节点单用户模式（`gsql -p 5432 -d postgres --single`）下，将 `shared_buffers` 调整为8GB，`max_connections` 调整为1000。2. 重启后，CN节点swap使用率降至正常，load average下降。CM自动重新恢复之前下线的DN，集群状态恢复正常。3. 后续优化：制定配置规范，`shared_buffers` 通常不超过物理内存的1/4，并综合考虑 `work_mem` 和连接数对总内存的消耗。",
+        "actions_taken": [
+          "cm_ctl set --param --agent --node=cn1 --key=cluster_status --value=available",
+          "cm_ctl restart -n cn1",
+          "在单用户模式下修改 postgresql.conf: shared_buffers='8GB', max_connections=1000",
+          "重启CN节点使配置生效"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

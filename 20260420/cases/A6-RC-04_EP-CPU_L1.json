@@ -1,0 +1,125 @@
+{
+  "case_id": "A6-RC-04_EP-CPU_L1",
+  "rc_node": {
+    "id": "A6-RC-04",
+    "canonical_name": "进程等待I/O响应无超时机制"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-04",
+        "type": "RC",
+        "canonical_name": "进程等待I/O响应无超时机制",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-047",
+        "type": "OB",
+        "canonical_name": "strace显示进程卡在系统调用",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-04",
+        "to": "OB-047",
+        "mechanism": "数据库主进程（gaussdb）在执行关键I/O操作（如fsync、write）时，由于底层存储响应异常缓慢或无响应，且操作系统内核未设置I/O超时，导致进程在`write()`或`fsync()`系统调用上无限期等待，进程状态显示为`D`（不可中断睡眠）。"
+      },
+      {
+        "from": "OB-047",
+        "to": "OB-016",
+        "mechanism": "由于主进程（gaussdb）卡在I/O系统调用，无法处理新的客户端请求。监控系统（如Prometheus node_exporter）在采集CPU使用率时，将处于`D`状态的进程也计入CPU等待时间（iowait）。当大量I/O请求因主进程阻塞而排队，导致系统整体iowait急剧升高，叠加其他系统进程的CPU使用，使得整体CPU使用率（user+sys+iowait）持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主DN进程因存储I/O无响应卡死导致节点CPU使用率告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示某数据节点（DN1）的CPU使用率持续超过95%，持续时间超过10分钟。告警来源为节点操作系统的CPU监控。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录故障节点，使用top命令确认CPU使用率。发现`%wa`（iowait）指标异常高，达到80%以上。通过`gsql`连接本地CN查询集群状态，发现DN1状态为`Unknown`，CM（Cluster Manager）显示DN1心跳超时。",
+        "commands_run": [
+          "top -c -n 1",
+          "gsql -p 25308 -c \"select node_name, node_type, state from pgxc_node;\"",
+          "cm_ctl query -Cvd"
+        ],
+        "findings": "1. 操作系统层面iowait极高。2. 集群管理视图显示DN1状态异常。3. 尝试通过`gsql`直连DN1的端口失败，连接超时。",
+        "observed_obs": [
+          "OB-016",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C4-RC-01",
+          "A6-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：排除大量并发全表扫描。因为`dbe_perf.session_stat`视图无法查询（连接不上DN），且如果是查询导致CPU高，应体现为`%us`或`%sy`高，而非`%wa`高。",
+          "C4-RC-01：排除常规磁盘I/O时延高。使用`iostat -x 1`观察，发现磁盘`util`利用率并不高，但`await`（平均I/O等待时间）极高，且`svctm`（服务时间）正常，这暗示是少数I/O请求被挂起，而非磁盘整体繁忙。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑是数据库主进程本身出现问题。检查gaussdb进程状态，发现其处于`D`状态。使用`strace`附加到该进程进行跟踪，发现进程反复卡在同一个系统调用上。",
+        "commands_run": [
+          "ps aux | grep gaussdb | grep -v grep",
+          "strace -p <gaussdb_pid> -T -f -e trace=file,desc"
+        ],
+        "confirmed_rc": "A6-RC-04",
+        "evidence": "`strace`输出显示，gaussdb进程的多个线程持续卡在`write()`系统调用上，尝试向某个数据文件写入数据，但该系统调用没有返回（无超时）。结合`iostat`显示的异常`await`，确认是进程在等待一个无响应的I/O操作。进一步检查存储层日志（如/var/log/messages），发现该时段有关于该LUN（逻辑单元）的SCSI命令超时或设备重置的记录，但操作系统驱动未向进程返回错误，导致进程无限期等待。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于进程已无法通过正常信号终止（`D`状态），且存储问题需解决，采取强制重启节点并修复存储链路的措施。",
+        "actions_taken": [
+          "1. 协调存储管理员，检查并修复后端存储阵列对应LUN的路径状态。",
+          "2. 在确认存储链路恢复后，使用`cm_ctl stop -n dn1`强制停止DN1节点（可能需加`-i immediate`）。",
+          "3. 使用`cm_ctl start -n dn1`重启DN1节点，观察启动日志和数据回放情况。",
+          "4. 节点恢复后，建议存储和系统团队评估并设置合理的SCSI超时时间，并考虑启用多路径软件的快速失败（fast-fail）机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

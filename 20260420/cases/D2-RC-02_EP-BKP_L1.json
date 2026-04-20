@@ -1,0 +1,119 @@
+{
+  "case_id": "D2-RC-02_EP-BKP_L1",
+  "rc_node": {
+    "id": "D2-RC-02",
+    "canonical_name": "脑裂致主备数据分叉"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-02",
+        "type": "RC",
+        "canonical_name": "脑裂致主备数据分叉",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-02",
+        "to": "OB-048",
+        "mechanism": "网络分区导致主备脑裂，旧主节点在未完全停止的情况下继续接受写入，而新主节点也接受写入，导致同一数据块在两个节点上被不同事务修改，产生分叉。当备份进程读取这些数据页时，其内部存储的checksum值与根据页面内容计算出的值不匹配，触发校验失败。"
+      },
+      {
+        "from": "OB-048",
+        "to": "OB-050",
+        "mechanism": "gs_basebackup备份进程在读取数据文件时，检测到数据页checksum校验失败，认为数据文件已损坏，无法安全地继续备份操作，因此主动退出并返回非0的错误码。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备脑裂后数据分叉导致物理备份失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "data_checksums": "on",
+        "synchronous_standby_names": "*"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "夜间例行物理备份任务失败告警。备份脚本日志显示，使用gs_basebackup命令对主库进行备份时，进程异常退出，返回码为1。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录主库节点，检查备份日志。尝试手动执行备份命令以获取更详细的错误信息。",
+        "commands_run": [
+          "gs_basebackup -D /tmp/test_backup -h 127.0.0.1 -p 5432 -U backup_user -W"
+        ],
+        "findings": "命令执行失败，错误信息为：\"PANIC: invalid page in block 12345 of relation base/16384/54321\"。这表明备份进程在读取特定数据页时遇到了问题。检查主库的pg_log，发现同一时间段有类似的数据页校验失败警告，但数据库服务进程并未因此崩溃。",
+        "observed_obs": [
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-02",
+          "D2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-01：检查存储硬件SMART信息，未发现异常；使用gs_check工具进行磁盘坏块检查，也未发现问题。",
+          "D2-RC-04：数据页checksum校验失败是明确的错误，并非静默错误，且与备份失败直接关联。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "进一步排查集群历史状态。检查集群管理日志和数据库日志，发现在备份失败前约2小时，曾发生过一次短暂但严重的网络抖动。",
+        "confirmed_rc": "D2-RC-02",
+        "evidence": "1. 查询cm_ctl历史日志（`cm_ctl query -Cvid` 结合日志时间戳分析），显示在T-2h时刻，CM曾检测到备库心跳超时（OB-039），并触发了一次主备切换。\n2. 检查旧主库（当前备库）的pg_log，发现在切换期间，其WAL发送进程断开（OB-035），但随后很快网络恢复，旧主库并未停止服务，且日志显示在切换时间窗口内仍有少量写事务提交。\n3. 对比当前主库和备库中报错数据页所在表的某些关键行数据（通过主键查询），发现数据不一致。这证实了在脑裂期间，两个节点都接受了写入，导致数据分叉。当备份工具从当前主库读取这些在脑裂期间被修改过的数据页时，触发了checksum校验失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于数据已出现分叉，需以数据一致性优先。选择数据更完整或业务更重要的节点作为基准，重建集群。",
+        "actions_taken": [
+          "1. 立即停止业务对数据库的写入。",
+          "2. 评估主备节点数据分叉的范围和业务影响，决定以当前主库数据为准。",
+          "3. 停止备库，清理其数据目录。",
+          "4. 使用当前主库，通过gs_basebackup重新搭建备库。",
+          "5. 验证主备数据同步正常后，恢复业务。",
+          "6. 复盘网络架构，增加冗余链路，调整CM心跳超时参数，避免类似脑裂再次发生。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

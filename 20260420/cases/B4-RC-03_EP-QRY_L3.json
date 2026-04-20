@@ -1,0 +1,163 @@
+{
+  "case_id": "B4-RC-03_EP-QRY_L3",
+  "rc_node": {
+    "id": "B4-RC-03",
+    "canonical_name": "长事务持有线程不释放"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-03",
+        "type": "RC",
+        "canonical_name": "长事务持有线程不释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-013",
+        "type": "OB",
+        "canonical_name": "事务平均持续时间异常长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-03",
+        "to": "OB-013",
+        "mechanism": "应用层存在未提交的长事务（例如未提交的批量数据处理），导致事务在数据库中长时间保持活跃状态，拉高了事务平均持续时间。"
+      },
+      {
+        "from": "OB-013",
+        "to": "OB-015",
+        "mechanism": "活跃的长事务会持续占用数据库工作线程（backend process）。当多个长事务并发存在时，会迅速消耗掉线程池中配置的线程数，导致活跃线程数达到上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当活跃线程数达到配置上限后，新的客户端连接请求无法立即分配到工作线程，只能在队列中等待，形成线程池队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-005",
+        "mechanism": "队列中的查询请求需要等待前面的长事务释放线程资源后才能被处理，因此在 pg_stat_activity 视图中，这些查询长时间处于 ‘active’ 状态但无实际进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量查询在队列中长时间等待，导致从应用视角看，查询的整体响应时间（包括排队时间）显著升高，触发应用超时告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-015",
+        "OB-014"
+      ],
+      "refutation_evidence": "DBA 检查了数据库参数 `max_connections` (设置为 1000) 和 `thread_pool_size` (设置为 64)。通过计算 `thread_pool_size` * `thread_pool_attr` 确认线程池容量为 64，与日常并发峰值（通常<30）相比是充足的。进一步查看历史监控，发现线程池满的现象是在特定批量作业启动后才出现的，而非持续存在，因此排除了静态配置不足的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "批量作业长事务未提交导致线程池耗尽与查询响应飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_size": "64",
+        "thread_pool_attr": "1",
+        "lock_timeout": "1min",
+        "statement_timeout": "10min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA 收到应用团队告警，多个业务模块的查询响应时间从平均 100ms 飙升至超过 10 秒，大量请求超时，用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先登录主库，检查当前活动会话和系统负载。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query_start, now()-query_start as duration, query FROM dbe_perf.session WHERE state='active' ORDER BY duration DESC LIMIT 10;\""
+        ],
+        "findings": "发现大量会话状态为 ‘active’，且其中数个会话的持续时间已超过 30 分钟，执行的是相同的批量 UPDATE 语句。同时，`top` 命令显示数据库 CPU 使用率正常（~40%），但 load average 略高。",
+        "observed_obs": [
+          "OB-005",
+          "OB-013"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA 深入分析线程池状态和长事务的关联。",
+        "confirmed_rc": "B4-RC-03",
+        "evidence": "执行命令 `gsql -d postgres -c \"SELECT count(*) FROM dbe_perf.thread_wait_status WHERE tid != 0;\"` 返回 64，表明所有工作线程均被占用。结合之前发现的长时间运行的批量 UPDATE 事务（共5个，每个已运行超过30分钟未提交），确认是这些长事务持有了工作线程且未释放。进一步查询 `dbe_perf.transaction` 视图，确认这些长事务的 XID 一直未变化，处于空闲事务状态。应用日志证实，批量作业程序在发起更新后因逻辑问题挂起，未发送 COMMIT 指令。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急终止长事务以释放线程池资源，并优化应用逻辑。",
+        "actions_taken": [
+          "1. 使用 `SELECT pg_terminate_backend(pid)` 逐个终止已确认的、长时间未提交的批量作业会话。",
+          "2. 监控线程池状态，确认 `OB-015` 和 `OB-014` 现象消失，查询响应时间 `OB-004` 逐渐恢复正常。",
+          "3. 与开发团队复盘，要求在批量作业中设置合理的分批次提交策略和事务超时（`statement_timeout`）。",
+          "4. 考虑在数据库层面配置 `idle_in_transaction_session_timeout` 参数，自动清理空闲过长的交易。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

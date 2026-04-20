@@ -1,0 +1,132 @@
+{
+  "case_id": "C2-RC-02_EP-QRY_L2",
+  "rc_node": {
+    "id": "C2-RC-02",
+    "canonical_name": "work_mem过大致并发内存消耗"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-02",
+        "type": "RC",
+        "canonical_name": "work_mem过大致并发内存消耗",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-02",
+        "to": "OB-019",
+        "mechanism": "work_mem参数设置过高（如256MB），当大量并发查询（如复杂排序、Hash连接）同时执行时，每个查询都会尝试申请其配置的work_mem内存。并发数乘以work_mem值可能远超物理内存总量，导致操作系统内存耗尽，触发OOM Killer强制终止进程以回收内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-020",
+        "mechanism": "OOM Killer触发后，虽然终止了部分进程释放了部分内存，但系统内存压力依然巨大。操作系统为了维持运行，会将大量不活跃的内存页交换（swap）到磁盘，以腾出物理内存给活跃进程，导致swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-004",
+        "mechanism": "高swap使用率意味着大量数据访问需要从慢速的磁盘交换区读取，而非物理内存。这导致I/O等待急剧增加，即使是原本简单的查询，其执行时间也会因为内存页频繁换入换出而显著升高，表现为查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发查询因work_mem配置过高触发OOM与Swap导致性能骤降",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "256MB",
+        "max_connections": "500",
+        "shared_buffers": "16GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午业务高峰时段，DBA收到应用监控告警，显示多个核心业务查询响应时间（P95）从平时的毫秒级飙升至数十秒，大量用户操作超时。通过gsql连接到主库，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查数据库活动会话和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_stat ORDER BY query_start DESC LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_memory_detail ORDER BY used_memory DESC LIMIT 10;\"",
+          "top -b -n 1 | head -20",
+          "free -h",
+          "vmstat 2 5"
+        ],
+        "findings": "1. `dbe_perf.session_stat`显示大量会话处于‘active’状态，执行包含`ORDER BY`和`GROUP BY`的复杂查询。2. `dbe_perf.session_memory_detail`显示多个会话的`used_memory`接近或超过200MB。3. `top`命令显示系统内存使用率接近100%，`free`命令确认可用内存几乎为0。4. `vmstat`显示`si`（swap in）和`so`（swap out）列数值持续很高。",
+        "observed_obs": [
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01（随机读负载突增）：检查`iostat -x 2`，发现磁盘`await`确实高，但`%util`并未饱和，且高`await`与高`si/so`同时出现，表明I/O瓶颈源于内存交换，而非纯业务随机读。",
+          "C1-RC-01（大量并发全表扫描）：检查`pg_stat_statements`（如果启用）或`dbe_perf.statement`视图，发现耗时查询多为带排序和聚合的分析型查询，并非简单的全表扫描，CPU使用率`top`显示并非持续90%以上。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入检查操作系统日志和数据库内存配置，定位根本原因。",
+        "confirmed_rc": "C2-RC-02",
+        "evidence": "1. 检查`/var/log/messages`，发现多条`Out of memory: Killed process`记录，被杀进程名为`gaussdb`，确认OB-019发生。2. 使用gsql查询数据库参数：`SHOW work_mem;`，返回值为`256MB`。3. 结合`dbe_perf.session_stat`估算，高峰时约50个并发复杂查询，每个若使用满配work_mem，理论峰值内存需求为50 * 256MB = 12.8GB，这还不包括shared_buffers(16GB)和操作系统及其他进程开销，远超服务器物理内存(32GB)。4. 查询`pg_stat_statements`或慢日志，确认响应时间恶化的查询均是需要大量内存进行排序或哈希操作的语句。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低work_mem参数，并优化应用查询模式。",
+        "actions_taken": [
+          "使用gsql执行：`ALTER SYSTEM SET work_mem TO '16MB';`",
+          "执行：`SELECT pg_reload_conf();` 使参数生效（或在主备环境下滚动重启）。",
+          "建议应用开发对大数据量排序/分组查询进行分批处理或增加索引优化。",
+          "制定计划，在业务低峰期对数据库进行压力测试，以确定更合理的work_mem值（如8MB-32MB范围）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

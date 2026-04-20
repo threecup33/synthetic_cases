@@ -1,0 +1,244 @@
+{
+  "case_id": "C3-RC-04_EP-QRY_L4",
+  "rc_node": {
+    "id": "C3-RC-04",
+    "canonical_name": "备份文件未定期清理"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-04",
+        "type": "RC",
+        "canonical_name": "备份文件未定期清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-04",
+        "to": "OB-051",
+        "mechanism": "备份脚本未配置定期清理旧备份文件，导致备份目录空间被占满，新备份无法写入，备份进程检测到剩余空间不足。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-024",
+        "mechanism": "备份目录位于数据库主数据盘分区，备份文件持续累积占用了大量磁盘空间，导致该分区的磁盘使用率超过95%的告警阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-018",
+        "mechanism": "磁盘空间不足导致数据库后台进程（如autovacuum）在尝试写入临时文件或扩展数据文件时被阻塞，这些进程长时间处于active状态，占用了数据库连接资源。"
+      },
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用端连接池配置过大，在业务高峰时段创建了大量并发连接，pg_stat_activity中显示大量并发执行的查询。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-010",
+        "mechanism": "大量并发活跃查询争抢有限的表锁和行锁资源，导致部分查询需要等待其他事务释放锁，从而出现锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-012",
+        "mechanism": "锁等待链条中的某个事务持有锁时间过长（例如被磁盘IO阻塞的事务），导致等待该锁的其他事务等待时间超过了数据库配置的lock_timeout（例如3分钟）。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-005",
+        "mechanism": "事务因等待锁超时而被强制取消前，在应用视角会一直显示为running状态，但实际上没有任何进展，表现为语句hang住。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量查询因锁等待而hang住，阻塞了后续业务请求的处理队列，从应用层面观察到的整体查询响应时间（P99）异常升高，触发用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-024",
+        "OB-025"
+      ],
+      "refutation_evidence": "检查pg_log/下的数据库日志，未发现归档命令（archive_command）执行失败的记录。使用gsql连接数据库查询`SELECT * FROM pg_stat_archiver;`，结果显示last_failed_wal和last_failed_time均为空，且archived_count持续增长，表明归档进程运行正常。同时，检查WAL目录(pg_xlog)大小，其增长在正常范围内，与总数据盘空间占用相比比例很小。"
+    },
+    {
+      "wrong_rc_id": "C3-RC-02",
+      "wrong_rc_name": "大量临时文件未清理",
+      "supporting_obs": [
+        "OB-024",
+        "OB-026"
+      ],
+      "refutation_evidence": "使用操作系统命令检查数据库临时文件目录（由参数temp_tablespaces或默认pg_default表空间决定），发现其占用空间不大。进一步查询`SELECT datname, temp_files, temp_bytes FROM pg_stat_database;`，结果显示temp_files和temp_bytes在近期没有异常激增。磁盘空间的主要占用者并非临时文件目录。"
+    }
+  ],
+  "narrative": {
+    "title": "备份文件堆积与高并发共同导致磁盘满及查询性能雪崩",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000",
+        "lock_timeout": "3min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，核心交易系统的多个查询接口响应时间（P99）从平时的200ms飙升至20秒以上，大量请求超时，用户投诉激增。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库节点，使用gsql检查当前活动会话和数据库状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT datname, wait_event_type, wait_event, state, query FROM pg_stat_activity WHERE state = 'active' ORDER BY xact_start LIMIT 10;\""
+        ],
+        "findings": "发现大量会话（超过300个）处于‘active’状态，其中很多会话的wait_event_type为‘Lock’，表明存在严重的锁等待。同时，部分会话的xact_start时间很早，但查询并未执行完毕。",
+        "observed_obs": [
+          "OB-018",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "初步怀疑是长事务或行锁阻塞，但检查未发现明显的单点长事务持有大量锁，锁等待分布较广。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA检查系统资源状态，发现数据库所在磁盘分区使用率异常高。同时，尝试分析锁等待链条。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "gsql -d postgres -c \"SELECT pg_blocking_pids(pid), * FROM pg_stat_activity WHERE wait_event_type = 'Lock';\""
+        ],
+        "findings": "数据库数据盘（/gaussdb/data）使用率达到98%。锁等待链条复杂，阻塞源头之一是几个autovacuum worker进程。这些worker进程状态为active，但似乎没有进展。",
+        "observed_obs": [
+          "OB-024",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-02",
+          "C3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01，C3-RC-02"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦磁盘满的根本原因。检查各目录空间占用，并回顾近期运维操作。",
+        "commands_run": [
+          "du -sh /gaussdb/data/* | sort -rh | head -20",
+          "ls -lh /gaussdb/data/backup_full/",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\""
+        ],
+        "findings": "发现`/gaussdb/data/backup_full/`目录占用了超过70%的磁盘空间，该目录存放了历史全量备份文件，最早的文件是3个月前的。目录下文件数量极多，且没有明显的清理策略。归档状态正常。",
+        "observed_obs": [
+          "OB-051"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-04"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "综合所有线索，确认根因。磁盘空间不足导致系统进程（如autovacuum）阻塞，与业务高峰的高并发连接叠加，引发了连锁反应。",
+        "confirmed_rc": "C3-RC-04, B1-RC-10",
+        "evidence": "1. 磁盘使用率98%的直接原因是备份目录`/gaussdb/data/backup_full/`堆积了数百GB的历史备份文件，且无自动清理机制（C3-RC-04）。2. `pg_stat_activity`显示活跃连接数接近`max_connections`上限，大量短查询并发，加剧了资源争抢（B1-RC-10）。3. 磁盘满导致autovacuum等后台进程I/O受阻，这些进程持有了表锁，进而阻塞了后续的DML操作，形成锁等待雪崩。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘空间并优化连接配置。",
+        "actions_taken": [
+          "1. 立即清理`/gaussdb/data/backup_full/`目录中超过保留策略（如保留最近7天）的旧备份文件，释放磁盘空间。",
+          "2. 磁盘空间释放后，被阻塞的autovacuum等进程自动恢复，锁链解除，业务查询逐渐恢复正常。",
+          "3. 与运维团队修订备份脚本，增加自动清理旧备份的逻辑。",
+          "4. 与应用团队协调，优化连接池配置，降低最大连接数，避免不必要的并发争抢。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

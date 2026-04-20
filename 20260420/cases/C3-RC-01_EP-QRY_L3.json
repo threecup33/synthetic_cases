@@ -1,0 +1,164 @@
+{
+  "case_id": "C3-RC-01_EP-QRY_L3",
+  "rc_node": {
+    "id": "C3-RC-01",
+    "canonical_name": "归档进程长期阻塞致WAL无法释放"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-01",
+        "type": "RC",
+        "canonical_name": "归档进程长期阻塞致WAL无法释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-01",
+        "to": "OB-037",
+        "mechanism": "归档脚本因网络超时或权限问题执行失败，导致归档进程（archiver）持续处于等待状态，无法将已写满的WAL文件移动到归档目录，从而阻塞了后续的WAL回收流程。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "由于归档进程被阻塞，pg_xlog（或pg_wal）目录下的WAL文件无法被及时清理，新的WAL日志持续写入，导致该目录占用的磁盘空间快速增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录的异常增长直接消耗了数据盘的大量空间，导致整个数据盘的使用率迅速超过预设的告警阈值（如85%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-002",
+        "mechanism": "磁盘空间不足，导致数据库在执行需要临时文件的复杂查询（如大表排序、Hash Join）时，无法在默认的临时表空间（pg_default）创建足够的临时文件，或者临时文件I/O性能因磁盘满而急剧下降，表现为大量temp files生成且I/O等待高。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-004",
+        "mechanism": "大量查询因需要将中间结果写入缓慢的临时文件而性能严重退化，执行时间从毫秒级延长至分钟级，整体查询响应时间异常升高，引发应用超时和用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-02",
+      "wrong_rc_name": "大量临时文件未清理",
+      "supporting_obs": [
+        "OB-002",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA通过 `gsql -d postgres -c \"SELECT datname, temp_files, temp_bytes FROM dbe_perf.statement WHERE temp_files > 0 order by temp_bytes desc limit 10;\"` 检查，发现当前会话的临时文件使用量并未达到异常水平。同时，检查 `$GAUSSLOG/pg_log/` 下的数据库日志，未发现大量遗留的临时文件清理失败记录。进一步使用 `du -sh /tmp` 和 `find /tmp -name \"pgsql_tmp*\" -type f -mtime +1` 命令检查操作系统临时目录，也未发现大量陈旧的数据库临时文件。因此，临时文件是当前查询性能差的结果，而非导致磁盘满的初始原因。"
+    }
+  ],
+  "narrative": {
+    "title": "归档失败引发磁盘满，进而导致查询性能严重退化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f",
+        "wal_keep_segments": "64"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控告警，显示核心业务数据库的查询平均响应时间（P99）从正常的50ms飙升至15秒以上，应用日志中出现大量SQL超时错误。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，使用gsql检查当前活动会话和慢查询。发现大量处于‘active’状态的查询，其等待事件多为‘DataFileIO’或‘TempFile’。初步怀疑是I/O问题或资源争抢。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, wait_event_type, wait_event, query FROM dbe_perf.session WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.statement ORDER BY total_time DESC LIMIT 10;\""
+        ],
+        "findings": "发现多个复杂报表查询执行时间异常长，等待事件与临时文件I/O相关。同时，`dbe_perf.statement` 视图显示 `temp_files` 和 `temp_bytes` 指标显著高于历史基线。",
+        "observed_obs": [
+          "OB-002",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "C4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-02 (通过检查临时文件历史和系统临时目录排除了大量历史临时文件未清理的可能性)",
+          "C4-RC-01 (通过 `iostat -x 1` 观察磁盘util和await，发现util并未持续100%，但磁盘剩余空间极低，怀疑是空间问题而非纯粹的性能问题)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "在排除临时文件堆积后，DBA检查磁盘空间使用情况。发现数据盘使用率已达98%。进一步分析空间占用大头，发现是WAL目录异常膨胀。检查WAL归档状态和进程，最终定位到根因。",
+        "confirmed_rc": "C3-RC-01",
+        "evidence": "1. 执行 `df -h` 确认数据盘使用率98%。2. 执行 `du -sh $PGDATA/pg_xlog` 发现该目录大小超过200GB，远超正常范围。3. 执行 `gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\"` 发现 `last_failed_wal` 和 `last_failed_time` 有近期记录，且 `failed_count` 持续增长，`last_archived_time` 停留在数小时前。4. 检查 `$GAUSSLOG/pg_log/postgresql-*.log`，发现持续报错 `‘archive command failed with exit code 1’`，原因为归档目标目录 `/archive` 的NFS挂载点因网络问题不可写。5. 使用 `ps aux | grep archiver` 确认归档进程存在但处于睡眠状态，等待失败的归档命令重试。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复归档问题并清理磁盘空间，恢复数据库正常状态。",
+        "actions_taken": [
+          "1. 紧急联系存储/网络团队，恢复归档目录 `/archive` 的NFS挂载点的可写性。",
+          "2. 手动执行归档命令测试：`cp $PGDATA/pg_xlog/<一个旧WAL文件> /archive/` 确认成功。",
+          "3. 重启归档进程（或通过 `gs_ctl` 发送信号）以触发积压WAL的归档：`gs_ctl kill -SIGUSR1 <gaussdb主进程PID>`。",
+          "4. 监控 `pg_stat_archiver` 视图，确认 `last_archived_time` 开始更新，`failed_count` 停止增长。",
+          "5. 观察 `pg_xlog` 目录大小开始下降，磁盘空间逐步释放。",
+          "6. 为防止未来类似问题，优化监控，增加对 `pg_stat_archiver.failed_count` 和 WAL目录大小的告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

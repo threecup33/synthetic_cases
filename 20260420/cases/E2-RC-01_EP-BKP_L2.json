@@ -1,0 +1,131 @@
+{
+  "case_id": "E2-RC-01_EP-BKP_L2",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-051",
+        "mechanism": "备份目标路径所在的磁盘分区物理空间不足，导致备份进程在写入备份文件时无法分配足够的磁盘块。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-053",
+        "mechanism": "由于磁盘空间不足，备份进程（如gs_dump或gs_basebackup）在写入备份文件时遭遇写入失败（如ENOSPC错误），导致生成的备份文件不完整或大小为0。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程检测到文件写入失败或生成的备份文件不符合预期（如过小），进程主动以非0退出码（例如返回码1）退出，表示备份任务执行失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "GaussDB物理备份因目标磁盘空间不足而失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控告警，显示凌晨定时执行的数据库物理备份任务失败。备份脚本日志显示gs_basebackup命令执行后返回了非0的退出码。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到执行备份任务的主节点，首先检查备份进程的详细日志。发现日志末尾有关于写入文件失败的报错信息。接着检查备份脚本，确认备份目标路径为`/backup/gaussdb/`。然后检查该路径的磁盘空间。",
+        "commands_run": [
+          "tail -100 /var/log/gaussdb/backup_$(date +%Y%m%d).log",
+          "df -h /backup",
+          "ls -lh /backup/gaussdb/ | head -5"
+        ],
+        "findings": "1. 备份日志最后一行显示：`gs_basebackup: could not write to file \"/backup/gaussdb/base.tar.gz\": No space left on device`。2. `df -h`命令显示`/backup`挂载点使用率为100%。3. `ls`命令显示`/backup/gaussdb/`目录下存在一个名为`base.tar.gz`的文件，但大小异常，仅有几KB。",
+        "observed_obs": [
+          "OB-051",
+          "OB-053"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03",
+          "E2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-03（备份工具配置错误）：检查备份脚本和命令参数，与历史成功运行的配置一致，且错误信息明确指向磁盘空间，而非路径或权限问题。",
+          "E2-RC-02（备份期间长事务阻塞）：查询`pg_stat_activity`视图，未发现运行时间超过备份窗口的长事务。且错误是磁盘写入失败，而非锁等待超时。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "综合排查信息，确认根因是备份目标磁盘空间耗尽。进一步分析发现，由于未设置备份文件保留策略，历史备份文件累积占满了磁盘。",
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "1. `df`命令确认`/backup`分区使用率100%。2. 备份日志明确报错`No space left on device`。3. 生成的备份文件`base.tar.gz`大小异常（仅几KB），符合空间不足导致写入中断的特征。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理过期备份文件以释放磁盘空间，并制定备份保留策略。",
+        "actions_taken": [
+          "根据备份保留策略（例如保留最近7天），使用`rm`命令删除`/backup/gaussdb/`目录下过期的备份文件。",
+          "再次执行`df -h`确认`/backup`分区已释放足够空间。",
+          "重新手动执行备份命令`gs_basebackup -D /backup/gaussdb/new_backup -h 127.0.0.1 -p 5432`，确认备份成功完成。",
+          "在备份脚本中增加磁盘空间检查逻辑，并在crontab中配置备份文件自动清理任务。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

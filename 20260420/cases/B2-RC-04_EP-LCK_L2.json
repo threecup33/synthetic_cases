@@ -1,0 +1,130 @@
+{
+  "case_id": "B2-RC-04_EP-LCK_L2",
+  "rc_node": {
+    "id": "B2-RC-04",
+    "canonical_name": "函数/存储过程内部死循环"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-04",
+        "type": "RC",
+        "canonical_name": "函数/存储过程内部死循环",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-04",
+        "to": "OB-005",
+        "mechanism": "应用调用了一个包含死循环逻辑的存储过程。该存储过程在循环中不断执行UPDATE操作，由于循环条件永远为真，导致该会话的SQL语句持续运行，无法完成。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-012",
+        "mechanism": "该死循环存储过程持有了某些数据行的行锁（例如，在循环中更新了特定行）。其他并发事务尝试更新或删除这些被锁定的行时，会进入等待状态。由于持有锁的事务（死循环）永不提交，等待时间最终超过了数据库配置的lock_timeout参数，触发了锁等待超时。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-011",
+        "mechanism": "当多个并发事务因等待死循环持有的锁而超时（lock_timeout）后，数据库的死锁检测机制（deadlock_timeout）会被触发。在检测过程中，数据库发现这些等待超时的事务之间可能存在循环等待资源（尽管根本原因是同一个死循环会话），从而在日志中记录死锁检测信息，尽管根本原因是一个会话持锁不释放。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "存储过程死循环引发锁等待超时及死锁日志告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "2s",
+        "deadlock_timeout": "1s",
+        "max_connections": "500"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示数据库主节点pg_log目录下出现死锁日志条目。应用日志也反馈部分交易出现‘deadlock detected’错误，导致业务操作失败。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查当前的锁等待情况和活跃会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query, query_start, now()-query_start as duration FROM pg_stat_activity WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT w.pid as waiting_pid, w.query as waiting_query, b.pid as blocking_pid, b.query as blocking_query, b.query_start as blocking_start, now()-b.query_start as blocking_duration FROM dbe_perf.waiting w JOIN dbe_perf.threads b ON w.pid != b.pid AND w.node_name = b.node_name AND w.sessionid = b.sessionid WHERE w.wait_status='acquire lock' AND b.wait_status='acquire lock' AND w.locktag = b.locktag AND w.granted='f' AND b.granted='t';\""
+        ],
+        "findings": "发现一个会话（pid=7890）的查询状态为‘active’，持续时间已超过30分钟，其执行的SQL是一个存储过程调用 `CALL proc_batch_adjust()；`。同时，有多个其他会话在等待与pid=7890相关的锁，且等待时间已超过2秒。",
+        "observed_obs": [
+          "OB-005",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01：虽然存在锁等待，但阻塞源（pid=7890）并非普通的行锁竞争，而是一个长时间运行的存储过程，不符合典型的短事务持锁场景。",
+          "B3-RC-01：长事务持锁是现象，但需要解释为何这个‘事务’如此之长且不结束。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "为了探究pid=7890长时间运行的原因，DBA检查了该存储过程的定义，并尝试分析其执行逻辑。",
+        "confirmed_rc": "B2-RC-04",
+        "evidence": "使用gsql查看存储过程定义：`\\sf proc_batch_adjust`。发现过程中存在一个基于游标的循环更新逻辑，但循环退出条件 `EXIT WHEN v_cursor%NOTFOUND;` 被错误地放置在了循环内数据操作之后，且循环内没有修改游标提取条件。结合应用日志发现，本次调用传入的参数导致游标结果集为空，但循环条件 `v_cursor%FOUND` 在第一次提取后仍为NULL（未定义），在某些逻辑判断下可能被误认为TRUE，导致进入无限循环，不断执行循环体内的UPDATE语句。通过 `SELECT pg_terminate_backend(7890);` 终止该会话后，所有锁等待立即消失，系统恢复正常，验证了该会话是唯一阻塞源。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复存储过程的逻辑错误，并处理异常会话。",
+        "actions_taken": [
+          "1. 在业务低峰期，使用 `SELECT pg_terminate_backend(7890);` 强制终止陷入死循环的数据库会话，立即解除阻塞。",
+          "2. 联系开发人员，修复 `proc_batch_adjust` 存储过程的逻辑：确保循环退出条件判断正确，并在游标打开后立即进行 `%FOUND` 或 `%NOTFOUND` 的判断，避免空游标导致的逻辑歧义。增加异常处理模块。",
+          "3. 将修复后的存储过程在测试环境充分验证后，于变更窗口重新部署至生产库。",
+          "4. 建议应用侧对调用此类批处理存储过程的操作增加执行超时控制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

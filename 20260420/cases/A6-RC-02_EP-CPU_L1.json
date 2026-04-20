@@ -1,0 +1,122 @@
+{
+  "case_id": "A6-RC-02_EP-CPU_L1",
+  "rc_node": {
+    "id": "A6-RC-02",
+    "canonical_name": "长事务未提交持续占用资源"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-02",
+        "type": "RC",
+        "canonical_name": "长事务未提交持续占用资源",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-02",
+        "to": "OB-018",
+        "mechanism": "一个未提交的长事务（例如批量数据处理）持续持有数据库连接和会话资源，并在pg_stat_activity视图中显示为长时间active状态，阻塞了后续的autovacuum等维护操作。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "由于长事务未提交，其产生的死元组无法被autovacuum清理，导致后续查询访问该表时，需要扫描大量无效数据（死元组），查询计划被迫选择低效的全表扫描或产生大量临时文件，CPU消耗急剧上升。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "长事务阻塞autovacuum致CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_cost_delay": "20ms",
+        "autovacuum_vacuum_cost_limit": "-1",
+        "statement_timeout": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续15分钟。系统load average（1分钟）达到32，远超CPU核心数（16核）。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主节点，使用gsql连接数据库，首先检查当前活跃会话和查询状态。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT pid, usename, application_name, client_addr, state, query_start, query, xact_start FROM pg_stat_activity WHERE state != 'idle' ORDER BY xact_start;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_stat_all_tables WHERE n_dead_tup > 1000 ORDER BY n_dead_tup DESC LIMIT 5;\"",
+          "top -c -u omm"
+        ],
+        "findings": "1. pg_stat_activity显示一个来自应用服务器（client_addr: 10.0.1.100）的会话，其事务开始时间（xact_start）为2小时前，状态为‘active’，正在执行一个复杂的UPDATE ... FROM ... WHERE ... 语句。该语句已运行2小时。2. pg_stat_all_tables显示业务核心表‘order_items’的死元组数量（n_dead_tup）高达1.2亿，且last_autovacuum时间为3小时前（即长事务开始前）。3. top命令显示多个gsql后端进程CPU占用率很高。",
+        "observed_obs": [
+          "OB-018",
+          "OB-007"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01（大量并发全表扫描）",
+          "C1-RC-05（大量复杂排序/聚合）】。排查时未发现大量并发全表扫描或复杂聚合的查询，高CPU进程主要与访问‘order_items’表的查询相关。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步分析长事务与表膨胀、CPU高消耗的关联。检查长事务是否持有锁阻塞了autovacuum。",
+        "confirmed_rc": "A6-RC-02",
+        "evidence": "执行命令 `gsql -d postgres -p 5432 -c \"SELECT pid, mode, granted, pg_blocking_pids(pid) FROM pg_locks WHERE relation = 'order_items'::regclass;\"` 发现，长事务的pid持有着‘order_items’表上的AccessShareLock。同时，查询 `gsql -d postgres -p 5432 -c \"SELECT pid, query FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' AND query LIKE '%order_items%';\"` 显示autovacuum worker进程处于‘active’但无进展。结合之前发现的死元组堆积，确认长事务持有的锁阻止了autovacuum对该表进行清理。后续业务查询访问该膨胀表时，产生大量I/O和CPU计算，导致CPU持续高位。"
+      },
+      {
+        "phase": "resolution",
+        "description": "与业务方沟通后，决定终止该长事务，并手动触发对该表的vacuum操作。",
+        "actions_taken": [
+          "1. 使用 `SELECT pg_terminate_backend(pid);` 终止长事务进程（pid从pg_stat_activity获取）。",
+          "2. 在业务低峰期，使用 `VACUUM (VERBOSE, ANALYZE) order_items;` 手动清理该表的死元组并更新统计信息。",
+          "3. 建议业务方将大批量更新操作拆分为小批次并及时提交，或设置合理的statement_timeout。",
+          "4. 复查并优化autovacuum相关参数（autovacuum_vacuum_scale_factor等），确保能及时处理类似的数据变更。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

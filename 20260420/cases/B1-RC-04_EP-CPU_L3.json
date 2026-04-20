@@ -1,0 +1,163 @@
+{
+  "case_id": "B1-RC-04_EP-CPU_L3",
+  "rc_node": {
+    "id": "B1-RC-04",
+    "canonical_name": "work_mem不足致磁盘排序"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-04",
+        "type": "RC",
+        "canonical_name": "work_mem不足致磁盘排序",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-04",
+        "to": "OB-002",
+        "mechanism": "work_mem参数配置过低（如默认4MB），当复杂查询（如多表JOIN、GROUP BY、ORDER BY）需要的内存超过此限制时，排序和哈希操作无法在内存中完成，被迫使用磁盘临时文件（temp files）。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-028",
+        "mechanism": "大量磁盘排序操作产生频繁的临时文件读写I/O，导致存储设备的I/O队列深度增加，平均等待时间（await）显著升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "高I/O等待时间导致依赖这些临时文件的查询执行时间大幅延长，表现为查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-018",
+        "mechanism": "查询响应时间变慢导致单个查询占用连接的时间变长，在并发量不变的情况下，同时处于active状态的查询会话数（pg_stat_activity.state='active'）会显著增加。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量活跃查询并发执行，虽然部分时间在等待I/O，但CPU需要频繁进行上下文切换、执行计划运算、处理返回结果等，导致CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-004",
+        "OB-018"
+      ],
+      "refutation_evidence": "通过检查慢查询的执行计划（使用 EXPLAIN ANALYZE），发现主要耗时并非在表扫描（Seq Scan）上，而是在排序（Sort Method: external merge Disk）和哈希（HashAggregate）步骤。同时，查询 dbe_perf.statement_history 或 pg_stat_statements 发现相关表上已存在合适的索引，且执行计划中使用了索引扫描（Index Scan）。"
+    }
+  ],
+  "narrative": {
+    "title": "work_mem配置过低引发磁盘排序风暴，导致CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "4MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，load average达到16（8核CPU）。业务侧反馈多个报表查询和数据分析接口响应极慢。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主节点，首先检查当前活跃会话和慢查询。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query, now()-query_start as duration FROM pg_stat_activity WHERE state='active' AND query NOT LIKE '%pg_stat_activity%' ORDER BY duration DESC LIMIT 10;\"",
+          "top -c -u omm",
+          "iostat -x 1 5"
+        ],
+        "findings": "1. pg_stat_activity显示大量（超过50个）长时间运行的active查询，查询内容多为涉及多表JOIN和GROUP BY的报表SQL。2. top命令显示多个gaussdb进程CPU占用较高。3. iostat显示磁盘await高达100ms以上，util接近100%。",
+        "observed_obs": [
+          "OB-018",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01：通过分析几个典型慢查询的执行计划，确认相关表已建有索引且被使用，主要瓶颈不在数据读取阶段。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "深入分析执行计划和数据库临时文件使用情况，定位到work_mem配置问题。",
+        "confirmed_rc": "B1-RC-04",
+        "evidence": "1. 对典型慢查询执行 EXPLAIN ANALYZE，输出显示 'Sort Method: external merge Disk: xxxkB' 和 'HashAggregate (actual time=... loops=...)' 且内存使用超出限制。2. 查询系统视图确认临时文件使用量激增：gsql -c \"SELECT sum(temp_bytes) FROM dbe_perf.session_stat;\" 返回数值巨大。3. 检查数据库参数：gsql -c \"SHOW work_mem;\" 显示仅为 4MB。4. 结合业务高峰时段并发执行大量需要排序/聚合的查询，每个查询都因work_mem不足而频繁读写磁盘临时文件，引发I/O瓶颈和CPU高负载。"
+      },
+      {
+        "phase": "resolution",
+        "description": "调整work_mem参数，并优化相关查询。",
+        "actions_taken": [
+          "在业务低峰期，通过gsql连接数据库，执行 SET work_mem='32MB'; 对当前会话进行测试，确认典型查询性能显著提升（排序转为内存排序）。",
+          "评估系统总内存，制定参数修改方案。修改 postgresql.conf 文件中的 work_mem 参数为 '32MB'。",
+          "执行 gs_ctl reload 使配置生效（动态参数）。",
+          "建议应用层对部分超大规模聚合查询进行分批处理或优化SQL写法。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

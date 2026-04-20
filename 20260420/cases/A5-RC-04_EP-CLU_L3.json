@@ -1,0 +1,166 @@
+{
+  "case_id": "A5-RC-04_EP-CLU_L3",
+  "rc_node": {
+    "id": "A5-RC-04",
+    "canonical_name": "倒换时主集群未完全停止"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-04",
+        "type": "RC",
+        "canonical_name": "倒换时主集群未完全停止",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-04",
+        "to": "OB-039",
+        "mechanism": "容灾倒换脚本执行时，未等待主集群所有DN进程完全停止就尝试拉起备集群。主集群残留的DN进程仍会响应CM的心跳探测，导致CM同时收到来自新旧两个集群的DN心跳，网络层面出现冲突和混乱，表现为心跳探测超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM（Cluster Manager）在连续多个心跳周期内无法与部分DN建立稳定通信，根据集群仲裁规则，CM判定这些DN已下线，并更新集群状态信息。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "CM检测到主集群DN下线，触发了备集群的选主流程。但由于主集群残留进程的存在，备集群DN在尝试提升为主时，可能会与残留进程发生冲突（如端口占用、数据目录锁定），导致选主流程无法顺利完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程因冲突而中断，集群内没有任何一个DN成功晋升为新的主节点，整个集群失去了协调事务和数据写入的中心，进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "在无主状态下，客户端发起的读写请求无法被任何节点有效处理，所有业务访问均失败，集群对外表现为完全不可用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-039"
+      ],
+      "refutation_evidence": "DBA检查了容灾网络链路。使用 `ping` 和 `traceroute` 命令验证主备集群间网络连通性正常。进一步查询备集群的复制状态：`gsql -d postgres -c \"SELECT local_role, db_state, sync_state FROM pg_stat_get_stream_replications();\"`，结果显示在倒换前，备集群的同步状态（sync_state）为 'Sync'，且 `sent_lsn` 与 `replay_lsn` 差距极小，证明数据同步正常，网络并非瓶颈。因此排除了网络中断导致数据未同步的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换失败致集群不可用：主集群进程残留引发脑裂",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警。DBA通过运维平台尝试连接数据库失败，业务反馈所有数据库操作超时。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过CM工具检查集群整体状态，发现集群状态异常。随后登录各节点，检查数据库进程和网络连通性，并回顾近期运维操作记录。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "cm_ctl query -cms",
+          "ps -ef | grep gaussdb",
+          "netstat -anp | grep 5432",
+          "cat /opt/huawei/wisequery/log/cm/run.log | grep -A 5 -B 5 'failover'"
+        ],
+        "findings": "1. `cm_ctl query -Cvid` 显示集群状态为 `Unavailable`，且无主DN。2. 在计划执行容灾倒换的备集群节点上，发现存在gaussdb进程，但 `cm_ctl query -cms` 显示CM认为这些DN状态为 `Down`。3. 在原本的主集群节点上，也发现了残留的gaussdb进程在监听端口。4. CM日志显示，在倒换触发后，出现了大量DN心跳超时（`heartbeat timeout`）的报错，随后启动了选主流程，但流程日志在 `promoting standby` 步骤后中断。",
+        "observed_obs": [
+          "OB-039",
+          "OB-040",
+          "OB-044",
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (证据见red_herrings部分)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "结合进程检查和运维记录，DBA将焦点锁定在容灾倒换脚本的执行过程上。通过分析脚本逻辑和系统进程树，确认了根因。",
+        "confirmed_rc": "A5-RC-04",
+        "evidence": "检查自动化运维平台的任务日志，发现执行的容灾倒换脚本中，停止主集群的命令为 `cm_ctl stop -D /data/dn1`，但该命令执行后立即返回（未等待进程完全终止），脚本便紧接着执行了启动备集群的命令。通过 `pstree` 命令发现，主集群节点上残留的gaussdb进程是其子进程（如WAL sender、bgwriter）未完全退出导致的。这些残留进程仍然持有TCP端口和数据文件锁，导致备集群DN在启动和选主时发生资源冲突，CM无法形成有效多数派，最终使集群陷入无主不可用状态。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先强制清理残留进程，然后重新初始化集群状态，最后修复倒换脚本。",
+        "actions_taken": [
+          "1. 在主集群所有节点，使用 `kill -9` 强制终止所有残留的gaussdb及相关进程。",
+          "2. 使用 `cm_ctl start -D /data/dn1` 在备集群节点（现计划作为新主）启动DN。",
+          "3. 通过 `cm_ctl switchover -D /data/dn1` 或指定节点方式，完成集群主备角色切换。",
+          "4. 验证业务连接和基本读写功能。",
+          "5. 修改容灾倒换脚本：在停止主集群命令后，增加循环检查，确保所有gaussdb进程端口释放、进程消失后，再执行后续启动操作。例如：`while netstat -tlnp | grep :5432; do sleep 1; done`"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

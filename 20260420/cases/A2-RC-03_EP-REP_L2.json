@@ -1,0 +1,135 @@
+{
+  "case_id": "A2-RC-03_EP-REP_L2",
+  "rc_node": {
+    "id": "A2-RC-03",
+    "canonical_name": "少数派DN网络中断"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A2-RC-03",
+        "type": "RC",
+        "canonical_name": "少数派DN网络中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A2-RC-03",
+        "to": "OB-039",
+        "mechanism": "少数派DN（备DN）与主DN及CM之间的网络链路中断，导致TCP连接超时，CM无法收到这些DN的心跳包。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM（Cluster Manager）在连续多个心跳周期内未收到特定DN的心跳响应，根据集群仲裁规则，判定该DN节点故障，将其状态标记为下线（Down）。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-034",
+        "mechanism": "CM将故障备DN标记为下线后，主DN的WAL Sender进程会检测到与备DN的连接断开，停止向该备DN发送WAL日志，导致该备DN的复制延迟（sent_lsn - replay_lsn）持续增长且无法恢复。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群中因少数派DN网络中断导致的复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "replconninfo1": "'localhost=192.168.1.11 localport=5433 localheartbeatport=5434 remotehost=192.168.1.12 remoteport=5433 remoteheartbeatport=5434'",
+        "wal_sender_timeout": "60s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示集群中DN2实例的复制延迟持续升高，且无恢复迹象。告警规则基于 `dbe_perf.gs_stat_replication` 视图中的 `write_lsn` 与 `flush_lsn` 差值超过阈值。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主CN节点，首先检查集群状态和复制链路。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT node_name, node_type, status FROM pgxc_node;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT application_name, client_addr, state, write_lsn, flush_lsn, sync_state FROM dbe_perf.gs_stat_replication WHERE usename = 'repl';\"",
+          "cm_ctl query -Cvd"
+        ],
+        "findings": "1. `pgxc_node` 显示所有DN节点状态均为 'Normal'。2. `gs_stat_replication` 显示连接到备DN2的WAL sender进程状态为 'startup'，`write_lsn` 远大于 `flush_lsn`，且长时间无变化。3. `cm_ctl query` 显示DN2的状态为 'Down'，与pgxc_node视图不一致。",
+        "observed_obs": [
+          "OB-034",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-02",
+          "A2-RC-03",
+          "E1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-02: 登录备DN2所在主机，检查磁盘空间和I/O状态正常，未发现磁盘错误日志。",
+          "E1-RC-02: 备DN2的CPU和内存使用率正常，`dbe_perf.gs_wal_receiver` 显示接收进程未启动，非I/O能力不足导致apply lag。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步检查CM日志和网络连通性，确认根因。",
+        "commands_run": [
+          "ssh 192.168.1.12 \"tail -100 /gaussdb/log/cm/cm_agent.log\"",
+          "ping -c 5 192.168.1.12",
+          "ssh 192.168.1.12 \"netstat -an | grep 5433\""
+        ],
+        "confirmed_rc": "A2-RC-03",
+        "evidence": "1. CM Agent日志显示连续出现 `\"heartbeat to DN(2) timeout\"` 错误。2. 从主DN所在主机（192.168.1.11）ping备DN2的IP（192.168.1.12）完全不通。3. 备DN2主机上未监听5433端口。综合判断为备DN2所在服务器网络接口或交换机端口故障，导致其与集群其他节点网络中断，CM判定其下线，主DN复制中断。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络故障，并恢复备DN节点。",
+        "actions_taken": [
+          "协调网络团队修复192.168.1.12服务器的网络连接。",
+          "网络恢复后，在CM主节点执行 `cm_ctl start -n 2` 启动DN2实例。",
+          "验证 `cm_ctl query` 和 `dbe_perf.gs_stat_replication`，确认DN2状态恢复为 'Normal'，复制延迟逐渐消除。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

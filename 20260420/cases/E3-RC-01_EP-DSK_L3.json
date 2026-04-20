@@ -1,0 +1,181 @@
+{
+  "case_id": "E3-RC-01_EP-DSK_L3",
+  "rc_node": {
+    "id": "E3-RC-01",
+    "canonical_name": "前置环境条件检查未通过"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-01",
+        "type": "RC",
+        "canonical_name": "前置环境条件检查未通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-01",
+        "to": "OB-055",
+        "mechanism": "运维人员执行主备切换（failover）命令，但脚本中的前置检查包含对备库磁盘剩余空间的验证。由于备库数据目录所在磁盘空间已满，检查失败，导致备库拒绝执行接管流程。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-044",
+        "mechanism": "备DN拒绝接管后，集群管理组件（CM）尝试重新发起选主流程，但由于原主已故障下线，备库又无法接管，导致选主流程因没有符合条件的候选节点而无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-041",
+        "mechanism": "选主流程长时间无法完成，导致集群在超过配置的超时时间后，无法选举出新的主节点，整个集群进入不可用状态，无法提供读写服务。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-042",
+        "mechanism": "集群进入不可用状态后，所有CN节点或主DN的监听端口会停止接受新的连接，或者gsql等客户端在尝试连接时，会收到数据库不可用的错误信息，表现为所有客户端连接被拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-024",
+        "mechanism": "由于集群不可用，所有常规的数据库运维和监控查询（如查询表大小、清理临时文件）都无法执行，导致磁盘空间无法被释放或有效管理，磁盘使用率持续处于告警阈值之上，成为最直观的表象。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E3-RC-02",
+      "wrong_rc_name": "网络中断致运维操作中断",
+      "supporting_obs": [
+        "OB-039",
+        "OB-040"
+      ],
+      "refutation_evidence": "DBA使用 `cm_ctl query` 检查集群状态，发现CM与所有DN节点的心跳通信正常，网络延迟在毫秒级。同时，通过 `ping` 和 `traceroute` 命令验证了运维终端到数据库集群管理网段的网络连通性良好，无丢包和中断。排除了网络问题导致切换失败的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "主备切换因备库磁盘满前置检查失败导致集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_auto_switch": "on",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统连续告警，显示生产数据库主节点（Primary DN）所在服务器的磁盘使用率达到95%，超过90%的告警阈值。同时，业务应用开始报告数据库连接失败。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA尝试通过gsql连接主库进行紧急空间清理，但连接超时。随即通过SSH登录主库服务器，发现数据库进程存在但响应极慢。执行 `df -h` 确认数据目录 `/gaussdb/data` 分区使用率100%。同时，收到CM告警，提示主DN状态异常。",
+        "commands_run": [
+          "gsql -d postgres -h 192.168.1.10 -p 26000 -U omm",
+          "df -h /gaussdb/data",
+          "cm_ctl query -Cvd"
+        ],
+        "findings": "1. 无法连接至主库。2. 主库数据磁盘已满。3. CM显示主DN状态为“Down”。",
+        "observed_obs": [
+          "OB-041",
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-03",
+          "E3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03：虽然磁盘满，但初步检查未发现存储硬件SMART告警或坏块，暂不定位为硬件故障。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "决定执行手动主备切换（failover）到备库。使用 `cm_ctl switchover` 命令触发切换。命令执行后返回错误，提示切换失败。检查备库日志 `/gaussdb/data/pg_log/postgresql-*.log`，发现有关磁盘空间的报错。同时，CM状态显示集群处于“无主”状态。",
+        "commands_run": [
+          "cm_ctl switchover -D /gaussdb/data/dn1",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "cm_ctl query"
+        ],
+        "findings": "1. 切换命令失败。2. 备库日志显示“No space left on device”错误，且有一条日志明确记录“Pre-check for failover failed: insufficient disk space on standby”。3. CM显示集群状态为“Unavailable”，选主流程未完成。",
+        "observed_obs": [
+          "OB-055",
+          "OB-044"
+        ],
+        "hypotheses_considered": [
+          "E3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E3-RC-02：通过 `cm_ctl query` 查看详细节点状态，各节点间网络心跳正常；从运维终端到备库的网络测试也正常，排除网络中断。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "登录备库服务器，检查其磁盘空间。发现备库的数据目录磁盘使用率也达到了98%。回顾故障时间线：主库磁盘满导致服务异常，触发自动切换或手动切换。但切换脚本（或CM内置逻辑）包含了对备库资源（如磁盘空间）的前置检查。由于备库磁盘空间不足，该检查未通过，导致备库拒绝接管，进而使整个集群陷入无主不可用状态。",
+        "confirmed_rc": "E3-RC-01",
+        "evidence": "1. 备库日志中明确的“Pre-check for failover failed: insufficient disk space on standby”错误信息。2. `df -h` 命令证实备库数据目录所在分区剩余空间不足1%。3. CM的切换失败记录与备库日志时间点吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理备库磁盘空间：删除过期的日志文件（pg_log）、临时备份文件，并清理了某个测试用的历史大表。2. 空间释放后，重新执行 `cm_ctl switchover` 命令，切换成功，备库升主，集群恢复服务。3. 事后对主备库均设置更严格的磁盘空间监控，并优化归档和日志清理策略。",
+        "actions_taken": [
+          "rm -f /gaussdb/data/dn1/pg_log/postgresql-2024-01-01_*.log",
+          "gsql -d postgres -h 192.168.1.11 -p 26000 -c \"DROP TABLE IF EXISTS test_archive;\"",
+          "cm_ctl switchover -D /gaussdb/data/dn1"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

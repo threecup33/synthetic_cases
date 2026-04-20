@@ -1,0 +1,121 @@
+{
+  "case_id": "A4-RC-03_EP-MEM_L1",
+  "rc_node": {
+    "id": "A4-RC-03",
+    "canonical_name": "CN与DN连接中断"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-03",
+        "type": "RC",
+        "canonical_name": "CN与DN连接中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-03",
+        "to": "OB-018",
+        "mechanism": "CN节点与后端DN的连接中断，导致所有发往该DN的查询无法完成，查询状态长期保持为‘active’，在pg_stat_activity视图中堆积。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-019",
+        "mechanism": "大量未完成的查询进程持续占用内存（如work_mem、连接上下文内存），导致CN节点物理内存耗尽，触发Linux OOM Killer强制终止进程以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点因网络中断连接DN失败，导致查询堆积触发OOM",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "work_mem": "16MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出告警，显示集群中一个CN节点的内存使用率在5分钟内从60%飙升至99%，随后触发OOM Killer，导致部分数据库连接异常断开。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录问题CN节点，首先检查系统日志确认OOM事件，然后检查数据库活动会话和资源使用情况。",
+        "commands_run": [
+          "grep -i 'killed process' /var/log/messages",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM dbe_perf.session_statistics GROUP BY state;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT datname, usename, application_name, state, query FROM dbe_perf.session_statistics WHERE state = 'active' ORDER BY query_start LIMIT 10;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT nodename, node_type, node_port, node_host, nodeis_active FROM pgxc_node;\"",
+          "ping -c 5 <DN_IP>",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "1. 系统日志确认postgres进程被OOM Killer终止。2. pg_stat_activity显示有超过300个会话状态为‘active’，查询语句多为业务SQL。3. 这些‘active’查询的持续时间都已超过10分钟，远超正常执行时间。4. 通过pgxc_node视图发现一个DN节点状态为‘unknown’。5. 从CN节点ping该DN节点IP，发现网络不通。6. cm_ctl查询显示该DN节点状态异常，心跳超时。",
+        "observed_obs": [
+          "OB-018",
+          "OB-039",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01：CN进程OOM崩溃。虽然表象是OOM，但根因并非CN自身内存泄漏或配置错误，而是外部因素导致的内存耗尽。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合网络排查和集群状态，确认根因是网络设备故障导致CN与其中一个DN节点的网络连接中断。",
+        "confirmed_rc": "A4-RC-03",
+        "evidence": "1. 网络团队确认CN与问题DN之间的交换机端口故障。2. 故障时间点与CN节点上查询开始堆积的时间点完全吻合。3. 所有堆积的‘active’查询均涉及故障DN上的分片数据，导致这些查询在CN端等待DN响应，无法完成也无法释放资源。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络连接，并重启CN节点以清理残留的僵尸连接。",
+        "actions_taken": [
+          "协调网络团队修复交换机故障，恢复CN与DN的网络连通性。",
+          "在业务低峰期，使用cm_ctl restart -n <CN_Node_Name>重启问题CN节点，释放所有异常连接和内存。",
+          "重启后，监控CN节点内存使用率和活动会话数，确认恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

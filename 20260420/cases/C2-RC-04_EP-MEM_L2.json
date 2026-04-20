@@ -1,0 +1,130 @@
+{
+  "case_id": "C2-RC-04_EP-MEM_L2",
+  "rc_node": {
+    "id": "C2-RC-04",
+    "canonical_name": "进程动态内存持续增长未释放"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-04",
+        "type": "RC",
+        "canonical_name": "进程动态内存持续增长未释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-022",
+        "type": "OB",
+        "canonical_name": "进程other内存使用率高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-04",
+        "to": "OB-022",
+        "mechanism": "GaussDB主DN进程（gaussdb）内部存在内存泄漏，导致其动态分配的内存（如执行器上下文、元组缓存等）在操作完成后未能正确释放，进程的RSS（Resident Set Size）持续增长，表现为进程的‘other’内存使用率不断攀升。"
+      },
+      {
+        "from": "OB-022",
+        "to": "OB-020",
+        "mechanism": "随着主DN进程内存持续泄漏，其占用的物理内存（RSS）逐渐耗尽系统可用内存。操作系统为了维持运行，开始将部分不活跃的内存页交换（swap）到磁盘上，以腾出物理内存空间，导致系统swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-019",
+        "mechanism": "当系统物理内存和swap空间均被大量占用，且进程内存泄漏仍在继续时，系统可用内存达到极低水平。此时若有新的内存分配请求，内核的OOM（Out-Of-Memory）Killer会被触发，根据其评分机制选择并终止占用内存最多的进程（通常是泄漏内存的gaussdb进程），以回收内存防止系统崩溃。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主DN进程内存泄漏导致OOM Killer触发",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "max_process_memory": "64GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出告警，显示数据库主节点（Primary）的gaussdb进程被操作系统OOM Killer终止，数据库连接中断。同时收到swap使用率超过90%的告警。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主机，首先检查系统日志（/var/log/messages）确认OOM事件。发现gaussdb进程因内存耗尽被kill。随后检查系统内存状态。",
+        "commands_run": [
+          "grep -i 'killed process' /var/log/messages",
+          "free -h",
+          "vmstat 2 5"
+        ],
+        "findings": "系统日志显示gaussdb进程被oom-killer终止。`free`命令显示swap空间几乎用满。`vmstat`显示si/so（swap in/out）持续有数值，表明系统正在频繁换页。",
+        "observed_obs": [
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-01",
+          "C2-RC-02",
+          "C2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01 (shared_buffers配置过高)：检查postgresql.conf，shared_buffers=32GB，而服务器总内存128GB，配置合理，且该参数为静态配置，不会导致内存持续增长。",
+          "C2-RC-02 (work_mem过大致并发内存消耗)：查询dbe_perf.session_memory，未发现大量高work_mem消耗的会话。且work_mem在查询结束后会释放，不会导致进程RSS持续单向增长。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除配置问题后，怀疑是进程本身内存泄漏。通过分析进程内存历史数据和内部状态进行确认。",
+        "confirmed_rc": "C2-RC-04",
+        "evidence": "1. 使用`ps aux --sort=-rss`观察重启后的gaussdb进程，其RSS在数小时内呈现稳定、单调的增长趋势，与业务负载波动周期不符，符合内存泄漏特征。2. 查询GaussDB内部内存上下文视图`SELECT * FROM dbe_perf.memory_context_detail WHERE type != 'CacheMemoryContext' AND totalsize > 104857600 ORDER BY totalsize DESC;`，发现存在名为‘ExecutorState’或‘BatchRowStore’的MemoryContext占用巨大且持续增长，其parent为‘TopMemoryContext’，说明是进程级内存未释放。3. 结合告警前历史监控图表，进程‘other’内存（RSS - shared_buffers估算值）曲线与总内存耗尽曲线高度一致，且增长无回落。"
+      },
+      {
+        "phase": "resolution",
+        "description": "确定为数据库软件内部内存泄漏bug，采取临时规避和长期修复措施。",
+        "actions_taken": [
+          "1. 临时措施：配置操作系统crontab任务，在业务低峰期定时重启主DN进程（使用`gs_ctl restart -D /gaussdb/data -M primary`），强制释放泄漏的内存。",
+          "2. 长期措施：收集内存上下文详细信息、堆栈信息及数据库版本，向openGauss社区或华为技术支持提交缺陷报告。关注后续版本更新，待修复版本发布后安排升级。",
+          "3. 监控增强：增加对gaussdb进程RSS的监控告警，设定阈值（如达到物理内存80%），早于OOM发生前介入。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

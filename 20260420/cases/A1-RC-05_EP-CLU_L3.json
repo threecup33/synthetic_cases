@@ -1,0 +1,161 @@
+{
+  "case_id": "A1-RC-05_EP-CLU_L3",
+  "rc_node": {
+    "id": "A1-RC-05",
+    "canonical_name": "DN进程内存泄漏累积"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-05",
+        "type": "RC",
+        "canonical_name": "DN进程内存泄漏累积",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-05",
+        "to": "OB-019",
+        "mechanism": "DN进程因内存泄漏导致其RSS（Resident Set Size）持续增长，最终超过操作系统物理内存限制，触发Linux OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer强制终止了内存泄漏的DN进程，导致该DN实例异常退出，进程消失。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳检测发现该DN进程已不存在，无法响应心跳，因此将其标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-039",
+        "mechanism": "由于集群是分布式部署（例如3副本），一个DN下线后，其备DN尝试接管。但在接管过程中或接管后，其他DN可能因网络或资源问题，与CM或新主DN的心跳出现连续超时，导致CM检测到多个DN心跳异常。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "多个DN心跳连续超时，导致集群中可用DN数量低于维持多数派（quorum）所需的最小数量，集群管理器（CM）判定集群无法提供一致性服务，从而将集群状态置为不可用（Unavailable）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-019"
+      ],
+      "refutation_evidence": "通过查询历史监控和 `dbe_perf.session_memory` / `dbe_perf.session_memory_detail` 视图，发现故障前并无突发的、高内存消耗的并发大查询。`pg_stat_activity` 中也未发现大量高 `work_mem` 使用的活跃会话。同时，检查 `postgresql.conf`，`max_process_memory` 和 `shared_buffers` 配置未超过物理内存上限，且近期未变更。内存增长曲线是缓慢、持续上升的，而非突发性尖峰，符合内存泄漏特征，而非负载突增。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因DN内存泄漏触发OOM导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示生产GaussDB集群状态为“不可用”。业务应用反馈所有数据库连接均失败。通过CM管理界面确认，集群状态为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录任意CN节点，使用 `cm_ctl query -Cv` 查看集群详细状态。发现两个DN（dn_6001, dn_6002）状态为“Down”，另一个DN（dn_6003）状态为“Unknown”。集群仲裁失败。检查操作系统日志 `/var/log/messages`，发现约在告警前10分钟，有内核日志 `‘Out of memory: Killed process XXXX (gaussdb)’`。初步怀疑是OOM导致DN进程被杀。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "tail -100 /var/log/messages | grep -i 'killed'"
+        ],
+        "findings": "CM检测到多个DN异常。系统日志确认OOM Killer杀死了gaussdb进程。",
+        "observed_obs": [
+          "OB-040",
+          "OB-039",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (通过内存使用历史分析和会话内存查询，排除了突发负载导致内存超限的可能)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步分析。首先尝试重启故障DN（dn_6001）。重启后，通过 `top` 和 `ps aux` 观察其内存使用。发现该DN进程的RSS在无业务负载的情况下，仍以缓慢但稳定的速度增长（约每小时几十MB）。对比其他正常DN，其RSS基本稳定。收集故障DN在OOM前的内存监控图表，显示其内存使用曲线为持续数日的斜坡式上升，而非瞬时尖峰。结合系统日志中OOM记录的时间点，与内存增长曲线突破物理内存限制的时间点吻合。最终判定为DN进程存在内存泄漏，长期运行后累积消耗掉所有可用内存，触发OOM。",
+        "confirmed_rc": "A1-RC-05",
+        "evidence": "1. 故障DN重启后，在无负载下RSS仍持续缓慢增长。2. 历史监控图表显示故障DN内存使用呈持续数日的线性增长趋势，符合内存泄漏模式。3. 系统日志中OOM事件时间点与内存监控曲线突破物理内存上限的时间点一致。4. 排除突发业务负载（A1-RC-01）的可能性。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急处理：通过CM主备倒换，将疑似内存泄漏的DN角色切换，观察备DN是否也存在同样问题。同时，安排滚动重启所有DN节点，暂时恢复集群可用性。2. 根本解决：收集故障DN的核心转储文件（coredump）及内存泄漏时间段的 `gs_profile` 目录下的详细性能数据，提交给研发团队分析内存泄漏的具体代码模块。根据研发提供的补丁或建议，升级数据库版本或应用热补丁。3. 预防措施：加强内存使用率的监控告警，设置低于OOM阈值的预警线；考虑为DN进程配置cgroup内存限制，并设置 `oom_score_adj` 以降低被优先杀死的概率，为故障处理争取时间。",
+        "actions_taken": [
+          "执行CM主备倒换和滚动重启恢复服务",
+          "收集coredump及gs_profile数据提交分析",
+          "加强内存监控告警阈值",
+          "评估并应用研发提供的修复补丁"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

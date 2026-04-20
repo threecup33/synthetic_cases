@@ -1,0 +1,163 @@
+{
+  "case_id": "E3-RC-04_EP-CLU_L3",
+  "rc_node": {
+    "id": "E3-RC-04",
+    "canonical_name": "版本兼容性问题"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-04",
+        "type": "RC",
+        "canonical_name": "版本兼容性问题",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-04",
+        "to": "OB-056",
+        "mechanism": "运维人员使用新版本（6.0）的 gs_ctl 工具对旧版本（5.0）的 DN 进程执行重启操作，工具与数据库进程间存在版本兼容性问题，导致进程收到错误信号或无法解析的控制指令，进程异常崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "DN 进程异常退出后，CM（Cluster Manager）通过心跳检测机制发现该 DN 节点无响应，连续多次心跳超时后，CM 判定该 DN 节点下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "CM 检测到主 DN 下线后，触发选主流程，尝试从剩余的备 DN 中选举新的主节点。但由于备 DN 的版本与 CM 的选主逻辑存在兼容性问题，备 DN 无法正确响应或处理 CM 发起的选主请求，导致选主流程卡住，无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程长时间无法完成，导致集群在超过配置的超时时间后，仍然没有选举出有效的主 DN，集群进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "集群处于无主状态，所有读写请求因没有可用的主 DN 而无法被处理，客户端连接全部失败，集群整体服务能力丧失，进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E3-RC-01",
+      "wrong_rc_name": "前置环境条件检查未通过",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "DBA 检查了运维操作日志，确认执行 `gs_ctl restart -D /gaussdb/data/dn1` 命令前，工具本身并未报错（如权限不足、路径不存在等）。同时，检查了目标 DN 节点的磁盘空间（`df -h`）、内存使用（`free -m`）和进程数限制（`ulimit -a`），均在正常范围内，排除了因资源不足导致进程启动失败的可能。因此，并非前置条件检查未通过。"
+    }
+  ],
+  "narrative": {
+    "title": "使用高版本 gs_ctl 重启低版本 DN 致集群无主不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 5.0.0",
+      "key_config": {
+        "enable_thread_pool": "on",
+        "cmserver_ha_connect_timeout": "10s",
+        "cmserver_ha_heartbeat_timeout": "20s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。所有业务应用连接数据库失败，报错“FATAL: no available connection to Datanode”。通过 CM 管理界面查看，集群状态显示为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先登录到任意 CN 节点，尝试使用 gsql 连接，确认连接被拒绝。随后使用 cm_ctl 查询集群状态。发现 DN1 状态为“Down”，且集群无主。检查 DN1 节点的数据库日志（pg_log）。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "gsql -h 127.0.0.1 -p 25308 -d postgres -c \"select 1;\"",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log"
+        ],
+        "findings": "1. `cm_ctl query` 显示：`cluster_state : Unavailable`, `node 1(dn_6001) : Down`, `node 2(dn_6002) : Normal (Standby)`, `node 3(dn_6003) : Normal (Standby)`, `HA_state : Pending`。2. gsql 连接失败。3. DN1 日志最后几行显示进程收到信号后异常终止，但无 OOM 或磁盘错误。",
+        "observed_obs": [
+          "OB-040",
+          "OB-044",
+          "OB-045",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "E3-RC-01",
+          "A1-RC-03",
+          "E3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "E3-RC-01: 检查了磁盘空间、内存、进程限制，均正常。操作命令本身未报前置错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步排查发现，执行重启操作的运维人员其环境变量 PATH 指向了新安装的 GaussDB 6.0 工具目录，而目标集群是 5.0 版本。对比 gs_ctl 工具的版本和数据库进程版本。",
+        "confirmed_rc": "E3-RC-04",
+        "evidence": "1. 在运维跳板机上执行 `which gs_ctl` 显示路径为 `/opt/gaussdb/app_6.0/bin/gs_ctl`。2. 执行 `gs_ctl --version` 显示版本为 `6.0.0`。3. 登录到尚存的备 DN2 节点，执行 `gsql -d postgres -c 'select version();'` 显示版本为 `5.0.0`。4. 在 DN1 的日志中找到了与 6.0 版本 gs_ctl 发送的特定格式控制指令相关的解析错误信息（需结合具体版本日志特征）。确认是版本不兼容导致进程异常退出。"
+      },
+      {
+        "phase": "resolution",
+        "description": "使用与集群版本一致的 gs_ctl 工具启动 DN1 进程，恢复集群。",
+        "actions_taken": [
+          "1. 在 DN1 节点上，使用集群自带的 5.0 版本工具：`/gaussdb/app/bin/gs_ctl start -D /gaussdb/data/dn1 -M standby` (先以备库启动)。",
+          "2. 等待 DN1 数据同步完成后，通过 cm_ctl 进行主备切换，恢复集群完整服务能力。",
+          "3. 规范运维流程，要求运维操作必须使用与目标集群版本匹配的工具包，或通过集群管理节点（CM）执行标准化操作。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

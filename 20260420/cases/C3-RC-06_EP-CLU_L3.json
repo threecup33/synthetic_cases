@@ -1,0 +1,162 @@
+{
+  "case_id": "C3-RC-06_EP-CLU_L3",
+  "rc_node": {
+    "id": "C3-RC-06",
+    "canonical_name": "主备复制延迟致主库保留WAL无法回收"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-06",
+        "type": "RC",
+        "canonical_name": "主备复制延迟致主库保留WAL无法回收",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-06",
+        "to": "OB-034",
+        "mechanism": "由于备库网络带宽不足或I/O性能瓶颈，导致WAL日志在备库回放缓慢，主备之间的LSN差距持续增大，表现为复制延迟升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-025",
+        "mechanism": "GaussDB主库需要保留所有未在备库完成回放的WAL日志，以备重传。复制延迟持续升高意味着大量WAL日志无法被回收，导致pg_xlog（或pg_wal）目录占用空间持续快速增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录的异常增长迅速消耗了数据盘（通常与数据目录同盘）的可用空间，导致磁盘使用率超过告警阈值（如90%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-042",
+        "mechanism": "当数据盘空间耗尽时，数据库进程无法写入新的WAL日志或数据文件。此时，新的客户端连接请求（如gsql连接）在尝试建立会话或进行认证时，会因底层I/O错误而失败，表现为所有新连接被拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "由于所有新的客户端连接都无法建立，业务应用完全无法访问数据库，从外部视角看，集群丧失了服务能力，进入不可用状态。集群管理工具（如cm_ctl）查询集群状态也可能因内部连接失败而报告异常。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-025",
+        "OB-024"
+      ],
+      "refutation_evidence": "DBA检查了归档配置和日志：1) 使用 `gsql -c \"SELECT name, setting FROM pg_settings WHERE name LIKE '%archive%';\"` 确认 `archive_mode` 为 `on`。2) 检查 `pg_log` 目录下的数据库日志，未发现 `archive command failed` 或 `archiver process` 相关的错误信息。3) 查询 `pg_stat_archiver` 视图：`SELECT * FROM pg_stat_archiver;`，发现 `last_archived_time` 是最新的，`failed_count` 为0，表明归档进程运行正常且成功。因此排除了归档阻塞导致WAL堆积的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "备库延迟引发主库磁盘满，导致GaussDB主备集群服务中断",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_size_for_xlog_prune": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警。DBA通过cm_ctl工具检查集群状态，发现主节点状态异常，业务应用大量报错，提示数据库连接失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接主库，发现连接被拒绝。转而通过操作系统登录主库服务器进行排查。",
+        "commands_run": [
+          "gsql -h 127.0.0.1 -p 26000 -d postgres -U omm",
+          "df -h /data/gaussdb/data",
+          "du -sh /data/gaussdb/data/pg_xlog/"
+        ],
+        "findings": "1) gsql连接失败，提示‘connection refused’。2) `df -h` 显示数据盘 `/data` 使用率已达100%。3) `du -sh` 显示 `pg_xlog` 目录占用超过200GB，远超正常范围。",
+        "observed_obs": [
+          "OB-042",
+          "OB-024",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01 (证据见red_herrings部分)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "排除归档问题后，DBA将注意力转向主备复制状态。检查主备同步情况和备库状态，以确认WAL堆积是否由复制延迟引起。",
+        "confirmed_rc": "C3-RC-06",
+        "evidence": "1) 在主库（通过本地socket连接）执行：`SELECT pid, state, sent_location, write_location, flush_location, replay_location FROM pg_stat_get_wal_senders();` 发现 `sent_location` 与 `flush_location`/`replay_location` 差距巨大，`state` 为 `streaming`。2) 在备库执行：`gsql -c \"SELECT now() - pg_last_xact_replay_timestamp() AS replication_lag;\"` 显示延迟高达数小时。3) 进一步检查备库服务器网络和I/O，发现备库所在主机的网络带宽在故障时间段内被其他应用大量占用，导致WAL传输和回放缓慢。主库因 `wal_keep_segments` 和复制状态限制，无法清理落后的WAL文件，最终撑满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施恢复服务，并解决根本问题。",
+        "actions_taken": [
+          "1. 临时清理主库服务器上非数据库文件，释放少量空间。",
+          "2. 在备库服务器上，限制或停止占用带宽的非数据库应用。",
+          "3. 待备库网络恢复后，复制延迟开始下降。主库WAL逐渐被回收，磁盘空间释放。",
+          "4. 服务恢复后，优化备库网络QoS策略，并设置磁盘空间使用率预警，将WAL目录大小纳入监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,172 @@
+{
+  "case_id": "A5-RC-03_EP-REP_L3",
+  "rc_node": {
+    "id": "A5-RC-03",
+    "canonical_name": "备集群数据未追齐主集群"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-03",
+        "type": "RC",
+        "canonical_name": "备集群数据未追齐主集群",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-03",
+        "to": "OB-037",
+        "mechanism": "备集群数据未追齐主集群，意味着备集群的WAL回放点（replay_lsn）落后于主集群的发送点（sent_lsn），主集群的WAL日志无法被归档进程及时清理，因为归档进程需要等待备集群确认已接收并应用。当备集群落后过多，主集群的WAL日志持续堆积，可能导致归档命令因等待超时或资源不足而执行失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令执行失败，导致主集群产生的WAL日志文件无法被成功归档并删除。WAL日志文件在pg_xlog目录下持续累积，无法被回收，导致WAL目录占用空间持续异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（pg_xlog）位于数据盘上，其大小异常增长会直接占用数据盘空间。当WAL日志文件累积到一定程度，会使得整个数据分区的磁盘使用率迅速上升并超过预设的告警阈值（如85%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-055",
+        "mechanism": "当主集群数据盘使用率过高（例如超过95%），触发紧急只读模式或影响WAL写入稳定性。在计划内的容灾倒换演练中，CM（Cluster Manager）尝试将备集群提升为主时，备集群会进行健康检查。如果检测到主集群（即将变为备集群）的磁盘空间严重不足，备集群可能出于数据安全考虑，拒绝接管主角色，以防止将自身置于一个不稳定的存储环境中。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-034",
+        "mechanism": "备DN拒绝接管，导致主备角色无法正常切换。主集群继续承担写压力，而备集群由于数据未追齐，其回放进程（walreceiver/walwriter）需要处理与主集群之间巨大的WAL差距，回放速度跟不上主库的WAL生成速度，导致sent_lsn与replay_lsn之间的差值（复制延迟）持续升高，无法收敛。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA通过gsql连接主备集群，分别查询`pg_stat_get_wal_senders()`和`pg_stat_get_wal_receiver()`视图，发现WAL sender和receiver进程状态均为`streaming`，`sent_lsn`和`replay_lsn`仍在持续变化，只是差值在拉大。同时，使用`ping`和`traceroute`命令测试主备集群节点间的网络连通性和延迟，结果均正常。`gs_ctl query -D <data_dir>`也显示复制连接建立成功。这些证据表明网络链路是通的，数据仍在同步，只是速度跟不上，因此排除了网络中断的根因。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换演练失败：备集群数据滞后致磁盘满与接管拒绝",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/archive/%f",
+        "wal_keep_segments": "1024",
+        "max_size_for_xlog_prune": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示生产集群（主集群）与容灾集群（备集群）之间的复制延迟持续升高，已超过30分钟，延迟量从几分钟增长到数小时。告警级别从Warning升级为Critical。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA首先登录主集群的CN节点，检查复制状态和集群健康度。初步怀疑是网络问题导致同步变慢。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.gs_stat_replication;\"",
+          "ping -c 10 <standby_dn_ip>",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "WAL发送进程状态正常，`sent_lsn`持续增长，但`replay_lsn`增长极其缓慢。网络ping测试无丢包，延迟正常。CM查询显示所有DN节点状态为Normal，但主备DN间的同步状态为`Potential`。同时，注意到另一个告警：主集群某DN数据盘使用率已达92%。",
+        "observed_obs": [
+          "OB-034",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过上述网络和进程状态检查排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "深入调查磁盘空间告警和复制延迟的关联。检查WAL归档和目录情况，并尝试模拟容灾倒换命令，观察备集群反应。",
+        "commands_run": [
+          "ssh <primary_dn_host> \"df -h /gaussdb/data; du -sh /gaussdb/data/pg_xlog\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver WHERE last_failed_time > now() - interval '1 hour';\"",
+          "tail -100 /gaussdb/data/pg_log/postgresql-*.log | grep -E '(archive|ERROR|FATAL)'",
+          "cm_ctl switchover -n <standby_node_name> -D <primary_data_dir> --time-out=300"
+        ],
+        "findings": "主DN数据盘使用率95%，其中pg_xlog目录占用超过300GB。`pg_stat_archiver`显示最近1小时有大量`FAILED`的归档尝试，原因为`archive command failed with exit code 1`。日志显示归档命令因备份目录空间不足而失败。执行`cm_ctl switchover`命令后，命令超时失败，备集群日志显示`\"reject to be primary because the potential primary disk usage is too high(95% > threshold 90%)\"`。最终确认，根本原因是备集群回放能力不足，长期落后于主集群，导致主集群WAL堆积、归档失败、磁盘写满，进而触发备集群在倒换时因健康检查不通过而拒绝接管，使得复制延迟问题持续且恶化。",
+        "confirmed_rc": "A5-RC-03",
+        "evidence": "1. 备集群`replay_lsn`长期大幅落后于主集群`sent_lsn`，差距达数百GB。2. 主集群因WAL无法归档导致pg_xlog目录膨胀，数据盘使用率超95%。3. 执行倒换命令时，备集群明确日志显示因主集群（原主）磁盘使用率过高而拒绝接管。4. 排除网络问题后，问题指向备集群数据同步能力本身。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施释放主集群空间并加速备集群追平数据，然后重新执行倒换。",
+        "actions_taken": [
+          "紧急清理主集群备份目录过期文件，释放归档空间。",
+          "手动执行成功归档：`gs_ctl archive -D /gaussdb/data`。",
+          "在备集群上，临时调整`recovery_min_apply_delay`为0，并检查是否有长时间运行的查询阻塞回放，必要时kill。",
+          "监控备集群`replay_lsn`追赶进度，待延迟缩小至可接受范围且主集群磁盘使用率下降后。",
+          "重新执行`cm_ctl switchover`命令，倒换成功。",
+          "事后优化：评估备集群硬件配置（特别是I/O），优化归档策略与监控，设置更严格的磁盘空间预警线。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

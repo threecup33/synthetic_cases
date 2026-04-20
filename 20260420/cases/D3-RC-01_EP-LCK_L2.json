@@ -1,0 +1,131 @@
+{
+  "case_id": "D3-RC-01_EP-LCK_L2",
+  "rc_node": {
+    "id": "D3-RC-01",
+    "canonical_name": "权限配置错误"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-01",
+        "type": "RC",
+        "canonical_name": "权限配置错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-01",
+        "to": "OB-010",
+        "mechanism": "应用账号`app_user`缺少对关键业务表`orders`的`UPDATE`权限。当应用尝试执行`UPDATE orders SET status='processed' WHERE ...`时，由于权限不足，语句无法获取目标元组的行锁，转而尝试获取该表的`AccessShareLock`以等待权限检查通过，这阻塞了其他并发事务对同一表的正常DML操作，导致锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-012",
+        "mechanism": "由于权限检查失败导致的锁等待没有超时机制（不同于行锁等待），等待会话会一直持有`AccessShareLock`并阻塞后续DML。被阻塞的DML事务因`lock_timeout`（默认0，即无限等待）设置，其锁等待时间持续累积，最终超过应用或数据库层面感知的合理阈值，表现为语句卡住。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-011",
+        "mechanism": "场景中存在事务T1（无权限UPDATE，持有表级`AccessShareLock`等待）、T2（正常SELECT，持有`AccessShareLock`）、T3（正常UPDATE，需要`RowExclusiveLock`）。T3等待T1释放`AccessShareLock`，T1等待权限（隐式），T2完成后，若T1因超时或应用重试被取消，其锁释放顺序可能与T3的锁获取产生循环依赖，在特定并发时序下，GaussDB的死锁检测器会发现此循环并报告死锁，杀死其中一个事务。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因应用账号UPDATE权限缺失引发的级联锁等待与死锁",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "0",
+        "deadlock_timeout": "1s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控告警显示，多个订单处理事务失败，错误日志中包含`deadlock detected`。DBA登录数据库，在`pg_log`目录下的日志文件中确认存在死锁报告。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先分析死锁日志，发现涉及事务在等待`AccessShareLock`和`RowExclusiveLock`。随后检查当前锁状态和慢查询。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, locktype, relation::regclass, mode, granted, fastpath FROM pg_locks WHERE relation = 'orders'::regclass;\"",
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE query LIKE '%orders%';\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_activity WHERE state = 'active' AND now() - state_change > interval '10 seconds';\""
+        ],
+        "findings": "1. 发现多个会话在`orders`表上持有或等待`AccessShareLock`。2. `pg_stat_activity`显示有UPDATE语句状态为`active`但长时间无进展，等待事件类型为`Lock`。3. 其中一个会话的查询是`UPDATE orders SET status='processed' WHERE order_id=...`，但其用户上下文显示为`app_user`。",
+        "observed_obs": [
+          "OB-010",
+          "OB-012",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-04",
+          "D3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01 (长事务未提交持锁)：检查`pg_stat_activity`和`pg_locks`，未发现持有锁的长时间空闲事务。",
+          "B3-RC-04 (大批量更新未分批执行)：死锁日志和当前活动查询显示的是基于主键的单行更新，并非大批量操作。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑权限问题。直接测试应用账号对目标表的权限，并追溯权限变更历史。",
+        "confirmed_rc": "D3-RC-01",
+        "evidence": "执行命令 `gsql -d postgres -U app_user -c \"UPDATE orders SET status='test' WHERE order_id=-1;\"` 直接返回错误 `ERROR: permission denied for table orders`。进一步检查权限：`gsql -d postgres -c \"\\dp orders\"` 发现`app_user`只有`SELECT, INSERT`权限，缺少`UPDATE`权限。与运维记录核对，前一天有权限清理操作误移除了`app_user`对`orders`表的`UPDATE`权限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复权限配置，并观察系统恢复情况。",
+        "actions_taken": [
+          "使用高权限账号执行：`gsql -d postgres -c \"GRANT UPDATE ON orders TO app_user;\"`",
+          "通知应用团队重启或重连应用连接池，使新权限生效。",
+          "监控锁等待和死锁日志，确认告警消除，业务恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

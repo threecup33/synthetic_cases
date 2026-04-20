@@ -1,0 +1,168 @@
+{
+  "case_id": "A1-RC-05_EP-QRY_L3",
+  "rc_node": {
+    "id": "A1-RC-05",
+    "canonical_name": "DN进程内存泄漏累积"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-05",
+        "type": "RC",
+        "canonical_name": "DN进程内存泄漏累积",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-022",
+        "type": "OB",
+        "canonical_name": "进程other内存使用率高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-05",
+        "to": "OB-022",
+        "mechanism": "DN进程因代码缺陷或第三方库问题，在处理特定查询后未释放分配的内存，导致进程的‘other’内存（非shared_buffers、work_mem等）持续累积增长。"
+      },
+      {
+        "from": "OB-022",
+        "to": "OB-019",
+        "mechanism": "DN进程内存泄漏导致其RSS（常驻内存集）持续增长，最终超过操作系统为进程或cgroup设置的内存限制，触发Linux OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer强制终止了发生内存泄漏的DN主进程，导致该DN实例异常退出，进程消失。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过定期心跳检测发现该DN进程已不存在，连续多次心跳超时后，CM将该DN标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-004",
+        "mechanism": "在分布式架构中，一个DN下线导致数据分片不可用。CN节点在执行涉及该分片的查询时，会因无法连接到对应DN而报错或长时间等待重连，从应用视角看就是查询响应时间异常升高或失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-022",
+        "OB-019"
+      ],
+      "refutation_evidence": "通过查询 dbe_perf.session_memory 和 dbe_perf.session_memory_detail 视图，发现内存占用最高的会话并非在执行复杂查询（如大表Hash Join、排序等），其‘used memory’并不高，但进程总RSS却持续增长。同时，检查 pg_stat_activity 发现活跃会话数和查询复杂度在故障前保持平稳，未出现突增的业务负载。这排除了因业务负载突增导致的工作内存（work_mem）等动态内存短期暴涨，指向了进程自身的内存管理问题（泄漏）。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB因DN内存泄漏触发OOM，导致集群降级与查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统告警，显示核心交易接口平均响应时间从50ms飙升至5秒以上，失败率超过30%。DBA接到应用团队投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录CN节点，使用gsql检查当前活动会话和集群状态。发现部分查询卡在‘running’状态。检查CM状态时发现异常。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat_activity WHERE state='active' AND duration > interval '10 second';\"",
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT node_name, node_type, status FROM pgxc_node;\""
+        ],
+        "findings": "1. 多个查询状态为‘active’，但等待事件为‘coordinator transaction’。2. cm_ctl查询显示，集群中一个DN（dn_6002）状态为‘Down’。3. pgxc_node视图中该DN状态为‘d’。",
+        "observed_obs": [
+          "OB-005",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-05",
+          "A1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03: 通过检查该DN所在主机的dmesg和磁盘SMART信息，未发现硬件I/O错误或坏块报告。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA登录故障DN所在主机，检查操作系统日志和数据库日志，定位进程退出原因。",
+        "commands_run": [
+          "ssh dn_host \"sudo tail -100 /var/log/messages\"",
+          "ssh dn_host \"sudo grep -A 5 -B 5 'gaussdb' /var/log/messages | tail -50\"",
+          "ssh dn_host \"cat /gaussdb/data/dn_6002/pg_log/postgresql-*.log | grep -E '(FATAL|ERROR|terminating)' | tail -20\"",
+          "ssh dn_host \"ps aux | grep gaussdb\""
+        ],
+        "confirmed_rc": "A1-RC-05",
+        "evidence": "1. 操作系统/var/log/messages显示在故障时间点有日志‘Out of memory: Killed process [gaussdb pid]’。确认OOM Killer触发。2. 数据库日志中无数据文件损坏或事务回滚相关的FATAL错误。3. 结合之前排除A1-RC-01的证据（无高负载会话），以及监控历史显示该DN进程RSS在过去24小时内呈缓慢但稳定的线性增长（从~10GB增长至~30GB，直至触发32GB的max_process_memory限制），最终确认为DN进程内存泄漏。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急重启故障DN以恢复服务。2. 长期措施：收集core dump和内存快照，联系研发分析泄漏点；在修复前，为该DN主机设置更激进的内存监控和自动重启策略。",
+        "actions_taken": [
+          "cm_ctl start -n dn_6002",
+          "监控确认DN状态恢复为‘Normal’，集群恢复完整服务能力。",
+          "调整主机监控，对GaussDB进程RSS设置阈值告警（如达到max_process_memory的85%）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

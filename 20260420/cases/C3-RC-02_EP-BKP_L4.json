@@ -1,0 +1,234 @@
+{
+  "case_id": "C3-RC-02_EP-BKP_L4",
+  "rc_node": {
+    "id": "C3-RC-02",
+    "canonical_name": "大量临时文件未清理"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-02",
+        "type": "RC",
+        "canonical_name": "大量临时文件未清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-04",
+        "type": "RC",
+        "canonical_name": "work_mem不足致磁盘排序",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-026",
+        "type": "OB",
+        "canonical_name": "temp_files目录占用过大",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-04",
+        "to": "OB-002",
+        "mechanism": "并发执行的复杂查询（如多表JOIN、大结果集排序）所需内存超过 work_mem 配置，导致排序和哈希操作无法在内存中完成，必须将中间结果写入磁盘临时文件。"
+      },
+      {
+        "from": "C3-RC-02",
+        "to": "OB-026",
+        "mechanism": "数据库未配置自动清理临时文件（如未设置合适的 temp_file_limit 或清理机制失效），导致 /tmp 或 pg_tblspc 下的临时文件目录中累积了大量历史临时文件，占用大量磁盘空间。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-026",
+        "mechanism": "持续生成的磁盘排序临时文件直接增加了 temp_files 目录的磁盘占用，加剧了空间消耗。"
+      },
+      {
+        "from": "OB-026",
+        "to": "OB-024",
+        "mechanism": "temp_files 目录和数据库数据目录位于同一文件系统，临时文件的持续累积导致该文件系统的整体使用率超过告警阈值（如90%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-051",
+        "mechanism": "备份工具 gs_basebackup 在执行物理全量备份时，需要在目标路径生成与源数据目录大小相近的备份文件。由于源数据所在磁盘空间已满，备份工具在检查目标路径时，发现即使目标路径有空间，但源端磁盘无足够空间生成必要的元数据或临时文件，导致备份进程判定为空间不足而失败。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-004",
+        "mechanism": "磁盘空间不足导致数据库进程（包括后台进程和用户会话）在尝试写入数据文件、WAL日志或临时文件时，遇到 I/O 错误或长时间等待，使得查询响应时间显著增加。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "部分需要大量磁盘空间的操作（如大事务、创建索引）因无法获得磁盘空间而长时间等待，表现为语句状态持续为 running 但无任何进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-050",
+        "mechanism": "备份进程 gs_basebackup 在启动时需要获取数据库的一致性快照，可能被上述长时间 running 且持有锁的语句阻塞，最终因超时或无法获取快照而退出，返回非0错误码。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-050",
+        "mechanism": "备份进程在初始化阶段检测到源端或目标端磁盘空间不足，直接报错并退出，返回非0错误码。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-024",
+        "OB-025"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，查询 `SELECT * FROM pg_stat_archiver;`，发现 `last_failed_time` 为NULL，`last_archived_wal` 和 `last_archived_time` 显示归档正常进行。检查 `pg_xlog` (或 `pg_wal`) 目录大小增长平稳，使用 `gs_ctl querybuild` 确认当前WAL LSN与归档LSN差距在正常范围内，未发现WAL积压。排除了归档阻塞导致WAL目录膨胀占满磁盘的可能性。"
+    },
+    {
+      "wrong_rc_id": "C3-RC-03",
+      "wrong_rc_name": "表/索引膨胀致空间持续增长",
+      "supporting_obs": [
+        "OB-024",
+        "OB-027"
+      ],
+      "refutation_evidence": "使用 gsql 查询 `SELECT schemaname, tablename, pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) as total_size FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY pg_total_relation_size(schemaname||'.'||tablename) DESC LIMIT 10;` 并对比一周前的快照，发现主要业务表的大小增长与数据增量匹配，未出现异常翻倍。同时查询 `dbe_perf.stat_user_tables` 的 `n_dead_tup` 和 `last_vacuum`/`last_autovacuum`，确认autovacuum工作正常，死元组比例未超阈值。排除了表/索引膨胀作为主要空间消耗者的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "磁盘空间因临时文件堆积告急导致物理备份失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "4MB",
+        "temp_file_limit": "-1",
+        "maintenance_work_mem": "64MB",
+        "shared_buffers": "16GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "夜间定时物理备份任务失败告警。监控系统显示备份脚本返回码为 1，日志提示 'could not write to target directory' 或 'no space left on device' 相关错误。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先检查备份目标服务器磁盘空间，发现充足。于是登录主数据库节点进行检查。使用 `df -h` 发现数据库数据目录 `/gaussdb/data` 所在分区使用率达到 98%。初步怀疑是数据库文件增长导致。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "gsql -c \"SELECT pg_size_pretty(pg_database_size(current_database()));\""
+        ],
+        "findings": "数据库分区使用率98%，但查询数据库逻辑大小与昨日相比仅增长约5GB，与磁盘已满的近百GB缺口不符。",
+        "observed_obs": [
+          "OB-024",
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03 (表膨胀证据不足)",
+          "C3-RC-01 (归档正常)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "排除常见原因后，开始定位具体占用空间的文件。使用 `du -sh /gaussdb/data/*` 和 `find /gaussdb/data -type f -size +100M -exec ls -lh {} \\; | head -20` 进行大文件查找。发现 `/gaussdb/data/base/pgsql_tmp` 目录异常巨大，占用超过 70GB 空间。同时，业务监控显示部分复杂报表查询响应时间从几分钟延长到超时。",
+        "commands_run": [
+          "du -sh /gaussdb/data/*",
+          "find /gaussdb/data -name \"pgsql_tmp\" -type d | xargs du -sh",
+          "gsql -c \"SELECT datname, pid, query_start, query, state FROM pg_stat_activity WHERE state='active' AND query LIKE '%ORDER BY%' OR query LIKE '%JOIN%';\"",
+          "gsql -c \"SELECT * FROM dbe_perf.statement WHERE query LIKE '%ORDER BY%' ORDER BY start_time DESC LIMIT 5;\""
+        ],
+        "findings": "临时文件目录 `/gaussdb/data/base/pgsql_tmp` 占用70GB+。活动会话中有多个长时间运行的复杂查询，涉及多表关联和排序。",
+        "observed_obs": [
+          "OB-026",
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "B1-RC-04"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "深入分析临时文件生成原因。检查数据库参数并分析慢查询。",
+        "confirmed_rc": "C3-RC-02, B1-RC-04",
+        "evidence": "1. 执行 `gsql -c \"SHOW work_mem;\"` 确认 work_mem 设置为 4MB，对于当前的复杂查询负载明显偏小。2. 查询 `SELECT * FROM dbe_perf.statement_complex_runtime` 历史记录，发现大量查询的 `sort_spill_count` 和 `hash_spill_count` 大于0。3. 检查 `temp_file_limit` 设置为 -1（无限制）。4. 观察到 `/gaussdb/data/base/pgsql_tmp` 目录下文件时间戳跨度达数周，且文件数量极多，表明临时文件从未被自动清理。结论：work_mem 配置过低导致大量查询溢出到磁盘生成临时文件，而数据库未有效清理这些临时文件，两者共同导致磁盘被占满，进而使得备份进程因空间不足而失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施释放空间并调整配置防止复发。",
+        "actions_taken": [
+          "1. 在业务低峰期，手动停止部分非关键长时间查询。",
+          "2. 安全地清理历史临时文件：`find /gaussdb/data/base/pgsql_tmp -type f -mtime +1 -delete`。",
+          "3. 调整数据库参数：通过 gsql 执行 `ALTER SYSTEM SET work_mem TO '32MB';` 并重启生效（或reload）。",
+          "4. 评估并设置合理的 `temp_file_limit`，例如 `ALTER SYSTEM SET temp_file_limit TO '10GB';`。",
+          "5. 增加磁盘空间使用率监控，并设置针对 `pgsql_tmp` 目录大小的专项监控。",
+          "6. 清理空间后，重新执行备份任务成功。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

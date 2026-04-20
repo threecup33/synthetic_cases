@@ -1,0 +1,122 @@
+{
+  "case_id": "B4-RC-01_EP-CPU_L1",
+  "rc_node": {
+    "id": "B4-RC-01",
+    "canonical_name": "线程池大小配置不足"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-01",
+        "type": "RC",
+        "canonical_name": "线程池大小配置不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-01",
+        "to": "OB-015",
+        "mechanism": "线程池大小（thread_pool_size）配置过低，导致系统无法为所有并发请求分配工作线程。当并发请求数超过线程池容量时，活跃线程数立即达到配置上限，新请求只能排队等待。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-016",
+        "mechanism": "由于活跃线程数已达上限，所有可用的工作线程都在满负荷处理请求，没有空闲线程。这些线程持续执行查询逻辑（如解析、优化、数据访问、计算），导致CPU资源被完全占用，使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置不足导致CN节点CPU持续高负载",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "16",
+        "max_connections": "2000",
+        "cpu_cores": "32"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示CN-01节点的CPU使用率持续超过95%，持续时间超过10分钟。通过gsql连接到CN-01，执行简单查询（如SELECT 1）响应明显变慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先怀疑是业务负载突增或存在大量复杂查询。通过gsql连接到CN-01，查询当前活跃会话和线程池状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT count(*) FROM dbe_perf.session_stat WHERE state='active';\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.thread_wait_status;\"",
+          "gsql -d postgres -p 25308 -c \"SHOW thread_pool_size;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.global_threadpool_status;\"",
+          "top -H -p `head -1 $GAUSSHOME/bin/gs_ctl status | grep -oP 'PID:\\s*\\K\\d+'`"
+        ],
+        "findings": "1. 活跃会话数约180个，但`dbe_perf.global_threadpool_status`显示`active_thread_count`稳定在16（等于thread_pool_size配置），`waiting_task_count`持续在160以上。2. `thread_wait_status`显示大量会话状态为`thread pool wait`。3. top命令显示GaussDB进程下所有工作线程CPU使用率都很高，且线程数稳定在配置值附近。",
+        "observed_obs": [
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02（高并发短查询CPU争抢）：虽然CPU高，但检查`dbe_perf.statement`视图，并未发现大量超短耗时（<10ms）的查询。同时，线程池排队现象表明瓶颈在于线程资源，而非纯粹的CPU计算竞争。",
+          "B4-RC-02（大量慢查询长期占用线程）：检查长时间运行的会话，发现其执行的SQL本身并不复杂，且`dbe_perf.thread_wait_status`显示它们大部分时间在等待线程分配，而非在执行。慢查询是结果，不是原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合线程池状态和系统配置，确认根因。",
+        "confirmed_rc": "B4-RC-01",
+        "evidence": "关键证据：1. `SHOW thread_pool_size;`返回值为16。2. 服务器CPU核数为32。3. `dbe_perf.global_threadpool_status`中`active_thread_count`恒等于16，`waiting_task_count`远大于0。这表明线程池大小（16）远小于系统可用的CPU并行能力（32核），也远小于实际并发请求数（~180）。当业务并发量上升时，线程池立即成为瓶颈，所有线程满负荷运行导致CPU使用率100%，同时大量请求在队列中等待，整体响应时间变差。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整线程池大小，并评估长期配置。",
+        "actions_taken": [
+          "使用gsql执行动态修改（需重启生效的参数将在后续计划重启中应用）：`gsql -d postgres -p 25308 -c \"ALTER SYSTEM SET thread_pool_size TO 32;\"`",
+          "执行`gs_ctl reload`使部分参数生效（thread_pool_size为静态参数，需重启生效，但先执行重载检查配置语法）。",
+          "在业务低峰期，计划重启CN-01节点使新配置生效：`gs_ctl restart -D $GAUSSDATA -M primary`。",
+          "重启后监控显示`active_thread_count`上限变为32，`waiting_task_count`降至个位数，CPU使用率稳定在70%-80%，业务响应时间恢复正常。",
+          "根据业务峰值和CPU核数，将生产环境所有CN节点的`thread_pool_size`参数统一调整为`cpu_cores * 0.8`（取整）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

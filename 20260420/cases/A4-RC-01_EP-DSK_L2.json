@@ -1,0 +1,136 @@
+{
+  "case_id": "A4-RC-01_EP-DSK_L2",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN进程因内存泄漏或work_mem配置不当导致内存使用量持续增长，最终超出操作系统物理内存和swap限制，触发Linux内核的OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer根据评分机制选择内存占用最高的进程进行强制终止。在分布式GaussDB中，CN进程（gaussdb）通常是内存消耗大户，因此被选中并发送SIGKILL信号，导致CN进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-024",
+        "mechanism": "CN进程异常退出后，其持有的数据库连接和事务上下文丢失，可能导致正在进行的大事务（如批量数据加载、复杂查询）回滚失败或处于未定义状态。在分布式架构下，CN协调DN执行，CN异常可能导致部分DN上的临时文件（如排序、hash溢出文件）未被正常清理，堆积在数据目录的pgsql_tmp/下，快速消耗磁盘空间。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN进程OOM崩溃引发临时文件堆积致磁盘告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "max_process_memory": "32GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示集群中一个CN节点（cn1）的根分区磁盘使用率在10分钟内从75%飙升至95%，超过90%的告警阈值。告警信息包含磁盘路径 /gaussdb/data/dn1。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录cn1节点，首先检查磁盘空间占用详情，发现pgsql_tmp目录异常巨大。随后检查数据库进程状态，发现CN进程已不存在，且系统日志中存在OOM记录。同时，尝试通过gsql连接该CN失败。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "du -sh /gaussdb/data/dn1/pg_location/pgsql_tmp/*",
+          "ps aux | grep gaussdb",
+          "grep -i 'killed process' /var/log/messages",
+          "gsql -h cn1 -p 5432 -d postgres -c 'select 1;'"
+        ],
+        "findings": "1. /gaussdb/data/dn1 目录下 pgsql_tmp 子目录占用超过 50GB 空间。2. 未找到 gaussdb 的 CN 进程。3. /var/log/messages 显示约15分钟前有日志 'Out of memory: Killed process 12345 (gaussdb) total-vm:...'。4. gsql 连接返回 'could not connect to server: Connection refused'。",
+        "observed_obs": [
+          "OB-024",
+          "OB-019",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "C3-RC-03",
+          "A4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-02 (大量临时文件未清理)：临时文件确实是直接原因，但需要探究为何未被清理。",
+          "C3-RC-03 (表/索引膨胀致空间持续增长)：检查 pg_database_size 和表大小未发现同期有类似规模的增长，排除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "结合系统日志中的OOM记录和CN进程消失的现象，确认根因是CN进程因内存问题被OOM Killer杀死。进一步分析CN节点在崩溃前的监控历史，发现其内存使用率在崩溃前半小时内持续线性增长至接近 max_process_memory 上限。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 系统日志明确记录 gaussdb (CN) 进程被 OOM Killer 终止。2. 进程监控历史显示内存使用持续增长至触发OOM。3. CN进程异常退出后，其协调的DN节点上遗留了大量未清理的临时文件（pgsql_tmp），这与分布式查询执行模型相符（CN分配任务，DN生成临时文件）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先清理临时文件释放磁盘空间，然后重启CN进程恢复服务，最后调整内存配置并分析内存增长原因。",
+        "actions_taken": [
+          "停止 cn1 节点的数据库服务：`cm_ctl stop -n cn1`",
+          "清理临时文件：`rm -rf /gaussdb/data/dn1/pg_location/pgsql_tmp/*`",
+          "启动 cn1 节点的数据库服务：`cm_ctl start -n cn1`",
+          "通过 gsql 连接CN，检查并调低可能过高的 work_mem 或 maintenance_work_mem 会话级设置。",
+          "分析崩溃前CN上的慢查询日志（pg_log/），定位可能导致内存泄漏的复杂查询或存储过程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

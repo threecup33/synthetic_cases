@@ -1,0 +1,184 @@
+{
+  "case_id": "C3-RC-04_EP-CLU_L3",
+  "rc_node": {
+    "id": "C3-RC-04",
+    "canonical_name": "备份文件未定期清理"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-04",
+        "type": "RC",
+        "canonical_name": "备份文件未定期清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-04",
+        "to": "OB-024",
+        "mechanism": "备份文件持续累积，占用了大量磁盘空间，导致数据盘使用率持续上升并最终达到100%。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-025",
+        "mechanism": "磁盘空间耗尽后，数据库进程无法在pg_xlog目录下创建新的WAL文件，导致WAL目录大小停止增长，但已存在的WAL文件无法被归档或删除，表现为目录大小异常（无法回收）。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-037",
+        "mechanism": "归档进程尝试将WAL文件移动到已满的归档目录时失败，归档命令因目标磁盘空间不足而执行失败，错误信息被记录在数据库日志中。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-040",
+        "mechanism": "主DN因WAL归档失败，无法继续生成新的WAL日志（受max_wal_size和wal_keep_segments限制），最终导致主DN进程因无法写入WAL而异常退出。CM（Cluster Manager）检测到主DN进程消失，判定该DN下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，多数派DN下线（本例中因主DN下线，且备DN因磁盘满也无法启动）导致集群无法满足多数派存活条件，CM将集群状态置为不可用（Unavailable）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-025",
+        "OB-037"
+      ],
+      "refutation_evidence": "通过 `gsql -d postgres -c \"SELECT pid, state, query FROM pg_stat_activity WHERE backend_type = 'archiver';\"` 查询，发现归档进程状态为 `idle` 而非 `active` 或阻塞状态。进一步检查归档日志 `$GAUSSLOG/pg_log/dn_*/postgresql-*.log`，发现大量 `could not archive file \"xxx\": No space left on device` 错误，表明归档失败的直接原因是目标磁盘空间不足，而非归档进程本身被锁或其他资源阻塞。"
+    }
+  ],
+  "narrative": {
+    "title": "备份文件积压致磁盘满，引发主DN异常与集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/archive/%f",
+        "data_directory": "/data/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态不可用”告警。DBA通过CM管理界面确认集群状态为“Unavailable”，所有业务连接中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录其中一个CN节点，使用cm_ctl检查集群状态，发现主DN（dn_6001）状态为“Down”，备DN状态为“Normal”但无法提升为主。初步怀疑是DN进程异常。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "cm_ctl check -B"
+        ],
+        "findings": "cm_ctl query 显示 dn_6001 状态为 Down。cm_ctl check 报告集群健康检查失败，原因为“多数派DN不可用”。",
+        "observed_obs": [
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-04",
+          "A2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-04: 登录备节点检查备DN日志，未发现数据文件损坏的报错。A2-RC-02: 检查主DN所在服务器的系统日志（/var/log/messages），未发现磁盘硬件SMART错误或坏块报告。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主DN所在服务器，尝试手动启动主DN进程失败。检查数据库日志（$GAUSSLOG/pg_log/dn_6001/postgresql-*.log），发现大量关于WAL归档失败和无法创建WAL文件的致命错误。同时注意到系统命令 `df -h` 显示数据盘 `/data` 使用率为100%。",
+        "commands_run": [
+          "tail -100 $GAUSSLOG/pg_log/dn_6001/postgresql-*.log",
+          "df -h /data",
+          "du -sh /data/gaussdb/data/dn1/pg_xlog",
+          "ls -lh /backup/archive/ | tail -20"
+        ],
+        "findings": "1. 数据库日志最后几行显示 `PANIC: could not create file \"pg_xlog/xxx\": No space left on device`。2. 更早的日志有大量 `archive command failed with exit code 1` 和 `No space left on device` 错误。3. `/data` 磁盘已满。4. `/backup` 分区（与归档目录共享）也已满，目录下存在大量日期久远的 `gs_basebackup` 生成的完整备份文件。",
+        "observed_obs": [
+          "OB-024",
+          "OB-025",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01: 通过 gsql 连接到尚存的备DN，查询归档进程状态正常（idle），且日志错误明确指向‘No space left on device’，排除了归档进程被锁阻塞的假设。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA深入分析磁盘空间占用。发现 `/backup` 目录下除了归档日志，还有大量每周全量备份文件，最近一次清理是在3个月前。备份策略是每周全备但未设置自动清理旧备份，导致备份文件累积占满磁盘。",
+        "confirmed_rc": "C3-RC-04",
+        "evidence": "1. 执行 `du -sh /backup/*` 显示，`/backup/full_backup_*` 目录总大小占用了 `/backup` 分区85%的空间。2. 检查备份脚本和计划任务（crontab），确认没有删除过期备份的步骤。3. 归档目录 `/backup/archive` 与备份目录共享同一文件系统，备份文件积压是导致该文件系统空间耗尽的根本原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理：在 `/backup` 文件系统上，根据备份保留策略（如保留最近4周），手动删除最旧的全量备份目录以释放空间。2. 恢复服务：磁盘空间释放后，WAL归档自动恢复。使用 `cm_ctl start -n dn_6001` 启动原主DN，CM自动将其作为备DN加入集群，集群状态恢复为“Normal”。3. 长期修复：修改备份脚本，在生成新备份后自动删除超过保留期限的旧备份文件。同时，将归档目录和备份目录规划到不同的物理磁盘或文件系统，避免相互影响。",
+        "actions_taken": [
+          "rm -rf /backup/full_backup_202401* (示例)",
+          "cm_ctl start -n dn_6001",
+          "更新备份脚本，加入 `find /backup/full_backup_* -mtime +28 -exec rm -rf {} \\;` 逻辑"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

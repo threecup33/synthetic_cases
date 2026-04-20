@@ -1,0 +1,122 @@
+{
+  "case_id": "A6-RC-03_EP-THR_L1",
+  "rc_node": {
+    "id": "A6-RC-03",
+    "canonical_name": "内核bug致进程卡在系统调用"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-03",
+        "type": "RC",
+        "canonical_name": "内核bug致进程卡在系统调用",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-03",
+        "to": "OB-005",
+        "mechanism": "数据库工作线程（backend process）因内核bug在执行某个系统调用（如futex、poll）时被永久阻塞，无法响应中断或超时，导致其正在执行的SQL语句状态持续为‘running’，但没有任何进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-014",
+        "mechanism": "多个工作线程因系统调用卡住而无法释放，导致线程池中可用的工作线程数持续减少。新的客户端连接请求到达时，因没有空闲线程处理，只能进入等待队列，造成队列积压。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "内核bug导致工作线程卡死引发线程池队列积压",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_attr": "'16,2,(nobind)'",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示数据库连接池队列积压，大量应用连接超时。通过gsql连接数据库时响应缓慢。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录数据库主节点，检查线程池状态和活动会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.threadpool_status;\"",
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start;\""
+        ],
+        "findings": "threadpool_status显示活跃线程数达到配置上限（16），且队列中有大量等待连接。pg_stat_activity中发现有超过10个会话状态为‘active’，但query_start时间已过去数十分钟，查询语句为简单的SELECT或UPDATE，理论上应在秒级完成。",
+        "observed_obs": [
+          "OB-005",
+          "OB-014",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B4-RC-02",
+          "A6-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01（等待行锁被其他事务阻塞）：检查pg_locks和pg_stat_activity的wait_event字段，未发现锁等待。",
+          "B4-RC-02（大量慢查询长期占用线程）：检查长时间‘active’会话的查询，均为简单语句，且通过EXPLAIN分析执行计划正常，非慢查询。",
+          "A6-RC-05（线程池耗尽新请求无法处理）：这是结果而非根因，需要找到线程无法释放的原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "对卡住的数据库进程进行深入分析，定位到内核级阻塞。",
+        "confirmed_rc": "A6-RC-03",
+        "evidence": "1. 对其中一个长时间‘active’的数据库进程PID（如1234）执行strace -p 1234，发现进程卡在futex系统调用上，状态为FUTEX_WAIT，且长时间无返回。\n2. 检查系统日志（/var/log/messages），发现同一时间段内核有相关警告信息（可能与特定内核版本下的futex实现bug相关）。\n3. 尝试向该进程发送SIGINT或SIGTERM信号，进程无响应，确认其在内核态被深度挂起，符合‘内核bug致进程卡在系统调用’的特征。多个工作线程因此‘僵尸化’，无法处理新请求也无法被回收。"
+      },
+      {
+        "phase": "resolution",
+        "description": "强制终止卡死的进程并考虑系统层修复。",
+        "actions_taken": [
+          "使用 kill -9 <pid> 强制终止所有处于卡死状态的数据库后台进程。",
+          "进程终止后，观察线程池状态恢复，队列积压消除，应用连接恢复正常。",
+          "记录受影响的内核版本号，并计划在维护窗口升级内核至已修复该bug的版本。",
+          "作为临时规避措施，增加监控对长时间‘active’且无CPU消耗的会话进行告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

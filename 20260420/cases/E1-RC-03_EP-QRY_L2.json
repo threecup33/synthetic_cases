@@ -1,0 +1,133 @@
+{
+  "case_id": "E1-RC-03_EP-QRY_L2",
+  "rc_node": {
+    "id": "E1-RC-03",
+    "canonical_name": "大事务致WAL日志量突增"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-03",
+        "type": "RC",
+        "canonical_name": "大事务致WAL日志量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-03",
+        "to": "OB-025",
+        "mechanism": "一个长时间运行、涉及大量数据修改的事务（例如，批量更新或删除数千万行数据）会持续产生WAL日志。由于事务未提交，相关的WAL日志无法被回收或归档，导致pg_xlog（或pg_wal）目录下的WAL文件持续堆积，占用大量磁盘空间。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-034",
+        "mechanism": "WAL目录空间被大量未提交事务的日志占满，导致主库的WAL发送进程（WAL sender）无法及时将新的WAL日志发送给备库。同时，备库的WAL接收和应用进程也可能因为需要处理海量的WAL数据而I/O饱和，处理速度跟不上主库的生成速度，从而复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-004",
+        "mechanism": "在分布式GaussDB中，CN节点需要协调所有DN的数据。当某个DN因复制延迟导致其备库数据严重落后时，CN发起的涉及该DN的强一致性读查询（或某些需要所有DN状态一致的内部操作）会被阻塞，等待该DN的备库追平进度或超时，从而导致应用端查询响应时间异常升高甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "大事务阻塞WAL回收导致主备延迟及查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_connections": "2000",
+        "replication_timeout": "60s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控平台显示，多个业务模块的数据库查询响应时间（P99）从凌晨开始异常升高，部分关键交易出现超时告警。DBA收到应用团队投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录CN节点，使用gsql检查当前活跃会话和慢查询。发现大量查询状态为‘active’，但执行时间远超平时，且等待事件多为‘DN waiting’。进一步检查集群状态和DN节点。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat_activity WHERE state='active' AND now() - state_change > interval '30s' ORDER BY query_start;\"",
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_replication;\"",
+          "gsql -h dn1 -p 15400 -d postgres -c \"SELECT pg_xlog_location_diff(pg_current_xlog_location(), replay_location) AS replication_lag_bytes, * FROM pg_stat_get_wal_senders();\""
+        ],
+        "findings": "1. 大量查询在等待某个特定的DN节点（假设为DN1）。2. cm_ctl显示集群状态正常，所有节点在线。3. 查询pg_stat_replication发现，DN1备库的replay_lsn与主库sent_lsn差距巨大，且延迟字节数在持续增长（OB-034）。4. 登录DN1主节点，发现pg_xlog目录使用率已达95%（OB-025）。",
+        "observed_obs": [
+          "OB-034",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01：检查主备节点间网络带宽和延迟，未发现异常。",
+          "E1-RC-02：检查备库节点磁盘I/O（iostat），发现utilization不高，排除备库自身I/O瓶颈。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于DN1主库WAL目录爆满的原因。检查未归档的WAL段和长时间运行的事务。",
+        "confirmed_rc": "E1-RC-03",
+        "evidence": "执行命令 `gsql -h dn1 -p 15400 -d postgres -c \"SELECT pid, xid, query_start, now() - query_start AS duration, query FROM dbe_perf.session_stat_activity WHERE state='active' AND now() - query_start > interval '1 hour' ORDER BY duration DESC;\"` 发现一个已运行超过2小时的会话，其SQL为 `UPDATE huge_table SET status = 'processed' WHERE create_time < '2024-01-01';`。该表有数亿行数据。同时，`pg_stat_activity`中该事务的`backend_xid`不为空，表明它是一个写事务。正是这个长事务阻止了其开始时间点之前的WAL日志被回收（`pg_xlog`或`pg_wal`），导致WAL目录被撑满，进而阻塞了主备复制。"
+      },
+      {
+        "phase": "resolution",
+        "description": "与开发团队确认后，决定终止该长事务，并建议业务将大批量操作改为分批次执行。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(pid);` 终止导致问题的大事务进程。",
+          "事务终止后，观察到DN1主库的WAL发送进程恢复，积压的WAL开始快速同步到备库，复制延迟逐渐下降。",
+          "监控显示，应用查询响应时间在几分钟内恢复正常。",
+          "后续与开发团队制定规范，禁止在业务高峰期运行未分批次的大数据量DML操作。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

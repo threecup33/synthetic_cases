@@ -1,0 +1,123 @@
+{
+  "case_id": "A3-RC-05_EP-CLU_L1",
+  "rc_node": {
+    "id": "A3-RC-05",
+    "canonical_name": "备DN健康检查长期不通过"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-05",
+        "type": "RC",
+        "canonical_name": "备DN健康检查长期不通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-05",
+        "to": "OB-044",
+        "mechanism": "在主DN异常退出后，CM（Cluster Manager）启动选主流程。但由于备DN的健康检查（如进程状态、数据目录、网络连通性）长期无法通过，CM无法将任何备DN提升为新的主DN，导致选主流程卡在等待健康节点就绪的阶段，无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-041",
+        "mechanism": "选主流程无法完成，导致整个数据库集群在较长时间内（超过配置的故障切换超时时间）没有可用的主DN。由于没有主DN，所有读写请求都无法被处理，集群对外表现为完全不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备DN健康检查失败导致主备切换卡住，集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_auto_switchover": "on",
+        "health_check_timeout": "30s",
+        "failover_timeout": "300s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示数据库集群状态为“不可用”。业务应用反馈所有数据库连接均失败，报错“无法连接到服务器”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过集群管理工具检查集群整体状态，发现集群处于无主状态。进一步检查CM日志和DN状态，发现主DN进程已退出，但备DN未能成功接管。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl query -v",
+          "tail -100 /gaussdb/app/log/cm/cm_agent-*.log",
+          "gs_ctl query -D /gaussdb/data/dn1"
+        ],
+        "findings": "`cm_ctl query -Cv` 显示集群状态为“Unavailable”。`cm_ctl query -v` 显示DN实例列表中，原主DN状态为“Down”，两个备DN状态均为“Unknown”。CM Agent日志显示，在主DN故障后，CM启动了选主流程，但反复尝试对备DN进行健康检查均失败，日志中有大量“Health check for standby DN failed”的记录。",
+        "observed_obs": [
+          "OB-044",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-02",
+          "A3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (网络抖动致选主超时)：检查网络监控和CM日志，未发现网络丢包或延迟突增的迹象，且选主流程已启动，并非因网络问题无法发起。",
+          "A3-RC-02 (备DN同步落后超阈值致接管被拒)：通过检查原主DN最后已知的LSN和备DN的replay LSN（虽然备DN进程未完全启动），差距在可接受范围内，且CM日志中未出现同步落后的告警，而是直接报告健康检查失败。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析备DN健康检查失败的具体原因。登录到备DN节点，尝试手动启动备DN进程并观察日志。",
+        "confirmed_rc": "A3-RC-05",
+        "evidence": "在备DN节点执行 `gs_ctl start -D /gaussdb/data/dn1 -M standby` 后，进程短暂启动后立刻退出。查看备DN的 `pg_log/postgresql-*.log`，发现错误日志：“FATAL: could not open directory \"/gaussdb/data/dn1/pg_xlog\": Permission denied”。检查目录权限，发现 `/gaussdb/data/dn1/pg_xlog` 目录的属主被误修改，不再是运行数据库的 `omm` 用户，导致备DN进程无法读取WAL目录，健康检查中的文件系统检查项失败。CM的周期性健康检查因此始终无法通过，选主流程被阻塞。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复备DN的数据目录权限，恢复集群可用性。",
+        "actions_taken": [
+          "在备DN节点上，使用root用户执行 `chown -R omm:dbgrp /gaussdb/data/dn1/pg_xlog` 修复目录权限。",
+          "通过CM手动触发重新选举：`cm_ctl switchover -n <备DN节点ID>`。",
+          "观察CM日志和集群状态，确认新的主DN选举成功并上线。",
+          "验证业务连接和基本读写功能恢复正常。",
+          "制定巡检规范，将关键目录权限检查加入日常巡检项。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,167 @@
+{
+  "case_id": "E2-RC-05_EP-BKP_L3",
+  "rc_node": {
+    "id": "E2-RC-05",
+    "canonical_name": "WAL归档失败致备份不完整"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-05",
+        "type": "RC",
+        "canonical_name": "WAL归档失败致备份不完整",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-05",
+        "to": "OB-037",
+        "mechanism": "由于归档命令配置错误（目标路径权限问题），导致WAL日志无法成功归档，归档进程持续报错。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档失败导致已写满的WAL段文件无法被移除，WAL目录下的文件持续堆积，占用空间不断增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录位于数据库数据盘，其大小异常增长直接导致该磁盘分区的整体使用率超过告警阈值（如90%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-053",
+        "mechanism": "当执行物理备份（gs_basebackup）时，进程需要读取WAL文件以构建一致性备份点。由于磁盘空间不足，进程在尝试写入备份文件或临时文件时失败，导致生成的备份文件不完整或为空。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程（gs_basebackup）因无法完成备份文件的写入而异常退出，返回非0的退出码，触发备份任务失败告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E2-RC-01",
+      "wrong_rc_name": "备份目标路径磁盘空间不足",
+      "supporting_obs": [
+        "OB-024",
+        "OB-053",
+        "OB-050"
+      ],
+      "refutation_evidence": "DBA检查了备份命令（gs_basebackup -D /backup/20240501）指定的目标路径`/backup`，发现其剩余空间充足（>500GB）。同时，检查备份日志发现错误并非在写入最终备份文件时发生，而是在备份进程内部处理WAL文件阶段报错，错误指向数据库主数据目录所在的磁盘。"
+    }
+  ],
+  "narrative": {
+    "title": "因WAL归档失败导致磁盘空间耗尽，进而引发物理备份任务失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "凌晨定时备份任务失败告警。监控系统显示，主节点上执行的物理全量备份任务（使用gs_basebackup）退出码为1，任务失败。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查备份任务日志。发现备份进程在运行一段时间后报错退出，错误信息模糊，提示“无法完成备份”。同时，监控系统发出另一条告警：数据库主数据盘使用率超过95%。",
+        "commands_run": [
+          "tail -100 /var/log/gaussdb/backup_20240501.log",
+          "df -h /data/gaussdb/data"
+        ],
+        "findings": "备份日志末尾显示进程在“waiting for required WAL segments to be archived”阶段卡住后失败。`df`命令显示`/data`分区使用率已达96%。",
+        "observed_obs": [
+          "OB-024",
+          "OB-053"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01：检查备份目标路径`/backup`，其剩余空间充足，排除此原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA深入排查磁盘空间占用。发现WAL目录（pg_xlog）异常巨大。检查数据库日志（pg_log）和归档状态，确认归档命令已长时间失败。",
+        "commands_run": [
+          "du -sh /data/gaussdb/data/pg_xlog",
+          "grep -i 'archive' /data/gaussdb/data/pg_log/postgresql-2024-05-01_*.log | tail -20",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\""
+        ],
+        "confirmed_rc": "E2-RC-05",
+        "evidence": "1. `pg_stat_archiver`视图显示`last_failed_time`为最近时间，`last_failed_wal`有值，`failed_count`持续增长。2. 数据库日志中反复出现“archive command failed with exit code 1”错误，具体错误是“cp: cannot create regular file '/archive/0000000100000001000000A1': Permission denied”。3. WAL目录大小超过200GB，远超正常范围。确认根因是归档目录`/archive`权限配置错误（属主非运行数据库的`omm`用户），导致WAL归档持续失败，WAL文件堆积占满磁盘，进而使依赖WAL一致性的gs_basebackup进程失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复归档配置并清理空间，重新发起备份。",
+        "actions_taken": [
+          "1. 临时清理部分旧的、已确认无用的WAL文件以释放磁盘空间。",
+          "2. 修正归档目录`/archive`的权限：`chown omm:dbgrp /archive`。",
+          "3. 手动触发一次归档检查：`gsql -d postgres -c \\\"SELECT pg_switch_wal();\\\"`，并观察`pg_stat_archiver`状态恢复成功。",
+          "4. 重新执行备份命令`gs_basebackup -D /backup/20240501_repair -h 127.0.0.1 -p 5432`，备份成功完成。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

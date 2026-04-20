@@ -1,0 +1,122 @@
+{
+  "case_id": "E3-RC-02_EP-DSK_L1",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-037",
+        "mechanism": "DBA执行清理旧WAL日志的运维操作（如手动删除或移动归档日志），由于操作期间网络中断（如SSH连接断开、NFS挂载点失效），导致清理命令未完整执行，归档进程（archiver）后续尝试归档新WAL日志时，因目标路径不可达或状态异常而持续失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-024",
+        "mechanism": "归档进程持续失败，导致已写满的WAL段文件（pg_xlog或pg_wal目录下）无法被成功归档并清理。主库会保留这些未归档的WAL日志，防止数据丢失。随着数据库持续运行产生新的WAL日志，WAL目录占用的磁盘空间持续增长，最终触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络中断致WAL清理失败，引发主库磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/archive/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主库（Primary）所在服务器的 `/data` 分区磁盘使用率达到95%，超过90%的告警阈值。告警信息包含节点IP和挂载点。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库服务器，首先检查各目录空间占用情况，发现 `pg_xlog` 目录异常巨大。随后检查数据库日志和归档状态。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/gaussdb/data/db1/pg_xlog",
+          "tail -100 /data/gaussdb/data/db1/pg_log/postgresql-*.log",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_archiver;\""
+        ],
+        "findings": "1. `pg_xlog` 目录占用超过300GB，为主要空间消耗者。2. 数据库日志中频繁出现 `archive command failed with exit code 1` 错误，最近一次成功归档记录是2天前。3. `pg_stat_archiver` 视图显示 `last_failed_time` 持续更新，`last_failed_wal` 不断变化，但 `last_archived_wal` 和 `last_archived_time` 已长时间未更新。",
+        "observed_obs": [
+          "OB-037",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "E3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01 (归档进程长期阻塞致WAL无法释放): 检查发现归档命令配置正确，且归档目标目录 `/backup/archive` 本地权限和空间均正常。排除了因归档目标本身问题导致的长期阻塞。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步调查两天前的运维记录和网络状态。发现当时DBA曾执行过清理 `/backup/archive` 目录下过期归档日志的操作，该目录通过NFS挂载。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 查询服务器历史命令记录 (`history` 或审计日志)，发现约两天前有 `rm -rf /backup/archive/*.old` 命令执行记录，但随后不久有 `Write failed: Broken pipe` 和 `Connection reset by peer` 的SSH连接错误日志。2. 检查NFS挂载状态 (`mount | grep backup`)，发现挂载参数中未使用 `hard` 和 `intr` 选项。3. 模拟测试：在清理命令执行过程中，手动断开网络，复现了归档命令后续持续失败的现象，且 `pg_xlog` 目录开始堆积。结合时间点吻合，确认根因为网络中断导致运维操作（清理）未完成，进而破坏了归档路径的可用性。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络连接和归档进程，清理积压的WAL日志以释放磁盘空间。",
+        "actions_taken": [
+          "1. 恢复稳定的网络连接，并重新正确挂载NFS目录 (`mount -o hard,intr nfs_server:/backup/archive /backup/archive`)。",
+          "2. 手动执行归档命令测试：`cp /data/gaussdb/data/db1/pg_xlog/0000000100000001000000A1 /backup/archive/`，确认成功。",
+          "3. 在数据库中使用 `gsql` 执行 `SELECT pg_switch_wal();` 触发归档进程尝试归档当前WAL段，观察日志确认归档恢复成功。",
+          "4. 监控 `pg_stat_archiver` 视图，确认 `last_archived_wal` 开始推进。",
+          "5. 待归档进程正常运行一段时间，清理掉已归档的WAL段文件后，磁盘使用率下降至正常水平。",
+          "6. 制定运维规范：对涉及数据库外部依赖（如网络存储）的运维操作，需在操作前检查网络稳定性，并在操作后验证功能正常；考虑为关键清理操作编写具备断点续做和状态检查的脚本。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

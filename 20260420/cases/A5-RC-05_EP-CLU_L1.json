@@ -1,0 +1,120 @@
+{
+  "case_id": "A5-RC-05_EP-CLU_L1",
+  "rc_node": {
+    "id": "A5-RC-05",
+    "canonical_name": "备集群资源不足无法启动"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-05",
+        "type": "RC",
+        "canonical_name": "备集群资源不足无法启动",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-05",
+        "to": "OB-056",
+        "mechanism": "容灾倒换时，备集群所在节点的物理内存资源严重不足，导致备集群的DN进程在启动过程中因无法分配足够的内存（如shared_buffers、work_mem等）而触发OOM或直接启动失败，进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式GaussDB集群中，CM（Cluster Manager）检测到备集群的DN进程异常退出后，由于没有可用的备用节点接管，导致该DN角色缺失。当多数派DN无法形成时，整个集群无法提供读写服务，状态变为不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾倒换因备集群内存不足失败导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "256MB",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示生产集群状态为“不可用”。业务应用反馈所有数据库连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录运维管理节点，使用cm_ctl工具检查集群状态。发现集群中一个DN（备角色）状态异常，CM报告该DN进程不存在。尝试手动启动该DN失败。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "gs_ctl start -D /gaussdb/data/dn1 -Z datanode",
+          "tail -n 100 /gaussdb/data/dn1/pg_log/postgresql-*.log"
+        ],
+        "findings": "1. cm_ctl查询显示集群状态为“Unavailable”，DN实例`datanode1_standby`状态为“Down”。2. 手动启动该DN时，进程短暂出现后立即退出。3. 查看该DN的日志，发现启动过程中有大量内存分配失败的报错，如“could not allocate shared memory segment: Cannot allocate memory”，随后进程终止。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-04",
+          "A5-RC-05",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-04 (倒换时主集群未完全停止)：检查主集群节点，确认其数据库进程已完全停止，且网络隔离策略已生效，排除旧主干扰。",
+          "A1-RC-04 (DN数据文件损坏)：检查备DN数据目录，文件完整性校验通过，无损坏报告，且错误日志明确指向内存分配失败，而非数据读取错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于备集群节点资源检查。登录备集群所在物理主机，检查系统资源使用情况。发现该主机在倒换前已运行其他高内存消耗应用，导致剩余可用内存远低于GaussDB DN启动所需的最小内存。",
+        "confirmed_rc": "A5-RC-05",
+        "evidence": "1. 执行 `free -g` 命令，显示系统可用内存仅剩不到2GB。2. 根据GaussDB配置，仅`shared_buffers`一项就需要32GB，远超可用内存。3. 检查系统日志 `/var/log/messages`，发现在DN启动尝试的时间点，有内核触发OOM Killer终止进程的记录。4. 容灾预案文档中未对备集群节点的资源预留做严格规定和检查，导致资源被抢占。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急扩容备集群节点资源，并规范容灾资源管理流程。",
+        "actions_taken": [
+          "1. 紧急协调资源，停止备集群节点上非关键的高内存消耗应用，释放内存。",
+          "2. 使用 `gs_ctl start` 命令重新启动备DN进程，启动成功。",
+          "3. 通过 `cm_ctl switchover` 或等待CM自动完成集群重构，恢复集群可用状态。",
+          "4. 事后修订容灾切换检查清单，强制要求在执行倒换前，检查备集群所有节点的CPU、内存、磁盘空间等资源充足性，并设置资源预留策略。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

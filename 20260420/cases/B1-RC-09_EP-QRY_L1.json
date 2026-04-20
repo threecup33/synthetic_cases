@@ -1,0 +1,121 @@
+{
+  "case_id": "B1-RC-09_EP-QRY_L1",
+  "rc_node": {
+    "id": "B1-RC-09",
+    "canonical_name": "并行查询配置不当"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-09",
+        "type": "RC",
+        "canonical_name": "并行查询配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-09",
+        "to": "OB-016",
+        "mechanism": "`max_parallel_workers_per_gather` 参数被全局设置为一个过高的值（如16），导致单个复杂分析查询启动过多并行工作进程，这些进程同时执行全表扫描和聚合操作，争抢并耗尽了主DN节点的CPU资源。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "由于CPU资源被大量并行工作进程耗尽，系统调度延迟增加，所有并发查询（包括触发并行查询的语句本身及其他业务查询）的执行时间都因CPU等待而显著变长，整体查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "并行度配置过高导致CPU资源耗尽引发查询性能退化",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_parallel_workers_per_gather": "16",
+        "cpu_cores": "8"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统触发告警，多个核心报表查询的响应时间从平时的秒级飙升至分钟级，应用出现大量超时，用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主CN节点，首先检查当前活跃会话和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, application_name FROM dbe_perf.session_stat WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_cpu_stat ORDER BY cpu_time DESC LIMIT 10;\"",
+          "top -H -p `head -1 /proc/`pidof gaussdb`/task/*/comm | awk -F'/' '{print $5}'`"
+        ],
+        "findings": "发现多个会话正在执行相同的复杂报表查询，且每个查询都关联了大量（超过10个）的`gather`工作进程。操作系统层面显示，数据库进程的CPU使用率持续在95%以上，`load average`高达25（远超8核CPU）。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-10",
+          "C1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01：检查相关表的索引，发现用于过滤和连接的字段均有合适索引，执行计划显示使用了索引扫描，并非全表扫描。",
+          "B1-RC-10：检查`pg_stat_activity`和`dbe_perf.thread_wait_status`，活跃连接数并未达到`max_connections`上限，且等待事件主要为`CPU`，而非连接池争抢。",
+          "C1-RC-01：虽然有全表扫描，但执行计划显示是并行扫描，且是优化器在并行计划下选择的，根源在于并行度配置。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析问题查询的执行计划和数据库并行相关配置。",
+        "confirmed_rc": "B1-RC-09",
+        "evidence": "1. 使用`gsql`执行`EXPLAIN (ANALYZE, VERBOSE) ...`查看问题报表SQL，发现其执行计划中`Gather`节点的`Workers Planned`数量为16。\n2. 检查数据库参数：`gsql -d postgres -c \"SHOW max_parallel_workers_per_gather;\"`，结果显示为`16`。而该DN节点的物理CPU核数仅为8。\n3. 结合`dbe_perf.session_stat`视图，观察到每个并行查询启动的`gather worker`进程数都达到了配置上限16，这些进程共同执行大表的全量扫描和哈希聚合，瞬间将CPU利用率打满。证据链表明，不合理的`max_parallel_workers_per_gather`（远超CPU核数）是导致CPU资源耗尽和查询性能退化的根本原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整并行度参数，并优化相关查询。",
+        "actions_taken": [
+          "在业务低峰期，通过gsql连接主DN，执行：`ALTER SYSTEM SET max_parallel_workers_per_gather TO 4;` （设置为略小于物理核数）。",
+          "执行`SELECT pg_reload_conf();`使参数生效。",
+          "建议业务侧对报表SQL进行优化，考虑增加更有效的过滤条件或使用物化视图，减少全量数据处理。",
+          "监控调整后的CPU使用率和查询响应时间，确认恢复至正常水平。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,124 @@
+{
+  "case_id": "C4-RC-05_EP-QRY_L1",
+  "rc_node": {
+    "id": "C4-RC-05",
+    "canonical_name": "存储硬件性能退化"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C4-RC-05",
+        "type": "RC",
+        "canonical_name": "存储硬件性能退化",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-05",
+        "to": "OB-031",
+        "mechanism": "存储硬件（如SSD/HDD）性能退化，导致其内部读写延迟（如SSD的P/E周期耗尽、HDD寻道时间变长）显著增加，数据库进程发起的I/O请求响应时间变长。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-004",
+        "mechanism": "数据库查询执行过程中需要从磁盘读取数据页或写入WAL日志，存储读写延迟的突增直接导致每个I/O操作的等待时间变长，从而使得整个查询的响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "存储硬件性能退化导致业务查询响应时间异常升高",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "checkpoint_timeout": "15min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用侧告警，多个核心业务查询响应时间（P95）从平时的100ms左右突增至2秒以上，部分查询超时，用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，检查当前活动会话和慢查询。发现大量查询状态为‘active’，但执行时间远超历史基线。初步怀疑是锁等待或资源争抢。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.statement WHERE query like '%核心业务表%' ORDER BY total_elapsed_time DESC LIMIT 10;\""
+        ],
+        "findings": "慢查询视图显示，多个不同类型的查询（包括简单点查和范围查询）的执行时间都异常升高，且执行计划未发生突变（Seq Scan和Index Scan比例稳定）。排除了单一SQL执行计划突变（OB-003）或锁等待（OB-010）导致大面积查询变慢的可能。",
+        "observed_obs": [
+          "OB-004",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B2-RC-01",
+          "C4-RC-01",
+          "C4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01（缺少索引）：历史执行计划显示查询一直使用索引，且索引状态正常。",
+          "B2-RC-01（锁等待）：查询pg_locks和pg_stat_activity，未发现明显的行锁或对象锁阻塞链。",
+          "C4-RC-01（随机读负载突增）：检查业务监控，查询QPS与历史持平，未发现突增。",
+          "C4-RC-02（checkpoint I/O突发）：检查pg_stat_bgwriter，最近checkpoint间隔和buffers_clean数量正常，且问题持续存在，非周期性。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA将排查重点转向系统层I/O性能。通过操作系统命令和数据库I/O统计视图，发现磁盘await指标异常高，且数据库进程的物理读延迟显著增加。",
+        "confirmed_rc": "C4-RC-05",
+        "evidence": "1. 操作系统iostat命令显示，数据库数据盘（/dev/sdb）的await指标持续在100ms以上（正常<10ms），而util（使用率）并未饱和（约60%），这表明单个I/O请求的处理时间变长，而非队列堆积。\n2. 查询GaussDB系统视图`dbe_perf.iostat`（或通过`pg_stat_io`结合进程号估算），发现backend进程读取数据文件的平均延迟飙升至百毫秒级。\n3. 对比同一集群备库（使用不同物理磁盘）的相同查询，响应时间正常，备库磁盘await指标正常。\n4. 联系基础设施团队，对主库数据盘进行硬件诊断，SMART检测报告显示该SSD盘的“Media_Wearout_Indicator”已降至临界值，确认存储介质性能已严重退化。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是硬件性能退化，需更换存储介质。为避免长时间业务中断，制定在线迁移方案。",
+        "actions_taken": [
+          "1. 启动应急预案，通过负载均衡将部分读流量切至备库（读延迟可接受）。",
+          "2. 使用GaussDB在线扩容功能，为主库添加一个新的、性能健康的磁盘卷。",
+          "3. 将部分用户表空间迁移至新磁盘卷，分散I/O压力。",
+          "4. 协调运维窗口，将原退化磁盘上的剩余数据文件迁移至新磁盘，并下线故障磁盘。",
+          "5. 后续加强硬件健康度监控，将磁盘SMART关键指标纳入监控平台。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

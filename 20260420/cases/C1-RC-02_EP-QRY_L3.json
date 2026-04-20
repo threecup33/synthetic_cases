@@ -1,0 +1,163 @@
+{
+  "case_id": "C1-RC-02_EP-QRY_L3",
+  "rc_node": {
+    "id": "C1-RC-02",
+    "canonical_name": "高并发短查询CPU争抢"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-02",
+        "type": "RC",
+        "canonical_name": "高并发短查询CPU争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-02",
+        "to": "OB-015",
+        "mechanism": "大量并发短查询同时到达，每个查询都需要一个数据库工作线程来处理，导致配置的 max_connections 或线程池大小被迅速占满。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "活跃线程数达到上限后，新到达的查询请求无法立即获得处理线程，只能在队列中等待，形成积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-016",
+        "mechanism": "大量活跃线程并发执行短查询，每个查询都需要进行解析、优化、执行等CPU密集型操作，导致系统CPU使用率持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-017",
+        "mechanism": "CPU使用率饱和导致大量进程（包括数据库工作线程和排队等待的线程）在CPU运行队列中等待调度，系统负载平均值（load average）因此持续超过物理CPU核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-004",
+        "mechanism": "高系统负载导致CPU调度延迟增加，每个查询从获得CPU时间片到执行完成的整体时间变长，表现为查询响应时间（RT）异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C1-RC-01",
+      "wrong_rc_name": "大量并发全表扫描",
+      "supporting_obs": [
+        "OB-016",
+        "OB-017"
+      ],
+      "refutation_evidence": "通过查询 dbe_perf.statement 视图，发现当前活跃的SQL语句均为简单的点查或小范围扫描（如 `SELECT * FROM users WHERE id = ?`），执行计划显示为索引扫描（Index Scan），并未出现全表扫描（Seq Scan）。同时，检查 pg_stat_user_tables 发现 seq_scan 和 seq_tup_read 计数在告警期间无明显突增。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发短查询导致CPU饱和与查询RT飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "'16,8'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示核心交易接口平均响应时间（RT）从平时的50ms飙升至超过2秒，大量请求超时，用户投诉无法完成交易。通过监控大盘初步观察，数据库主节点查询RT P99值异常升高。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查当前活动会话和系统资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "top -H -p `head -1 /proc/`pidof gaussdb`/task/../stat | awk '{print $4}'`",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_cpu_statistics ORDER BY cpu_time DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT query, query_plan FROM dbe_perf.statement WHERE state='active' LIMIT 5;\""
+        ],
+        "findings": "1. pg_stat_activity 显示有近1000个活跃（active）会话。2. top命令显示gaussdb进程的多个子线程CPU使用率很高，系统整体CPU使用率稳定在95%以上，load average达到32（机器为16核）。3. session_cpu_statistics 显示大量会话的CPU时间在快速增长。4. 查看活跃语句，发现都是简单的基于主键的SELECT查询。",
+        "observed_obs": [
+          "OB-015",
+          "OB-016",
+          "OB-017"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：怀疑是大量全表扫描导致CPU高，但检查活跃语句的执行计划均为索引扫描，且 pg_stat_user_tables 的 seq_scan 计数未突增，故排除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析应用连接模式和查询特征，确认根因。",
+        "confirmed_rc": "C1-RC-02",
+        "evidence": "1. 与应用团队确认，此时正值业务高峰，并发用户数激增。2. 检查连接池配置，发现应用端连接池最大连接数设置为800，且未设置合理的等待超时。3. 通过 gsql 连续执行 `SELECT count(*) FROM pg_stat_activity WHERE state='active';`，观察到活跃连接数持续在 max_connections (1000) 附近波动。4. 分析 dbe_perf.thread_wait_status，发现大量线程状态为‘running’，且等待事件为‘CPU’，表明CPU是主要瓶颈。5. 综合现象：高并发（接近max_connections）、短查询（简单索引查询）、CPU饱和、负载高、RT飙升，符合‘高并发短查询CPU争抢’的特征。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和长期优化相结合的措施。",
+        "actions_taken": [
+          "【临时】与业务方协调，通过应用层或接入层对非核心交易进行限流降级，降低数据库并发压力。",
+          "【临时】在数据库端，谨慎调整 thread_pool_attr 参数，尝试增加工作组数量以改善CPU调度效率（例如从‘16,8’调整为‘32,8’），并观察效果。",
+          "【长期】推动应用优化：a) 优化连接池配置，设置合理的最大连接数和获取连接超时时间。b) 引入查询缓存（如Redis），减少对数据库的重复简单查询。c) 考虑对数据库进行读写分离，将部分读流量导向备库。",
+          "【长期】监控加固：对活跃连接数、CPU使用率、查询RT设置更精细的告警阈值。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

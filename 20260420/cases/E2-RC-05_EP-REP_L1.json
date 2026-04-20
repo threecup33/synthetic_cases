@@ -1,0 +1,124 @@
+{
+  "case_id": "E2-RC-05_EP-REP_L1",
+  "rc_node": {
+    "id": "E2-RC-05",
+    "canonical_name": "WAL归档失败致备份不完整"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-05",
+        "type": "RC",
+        "canonical_name": "WAL归档失败致备份不完整",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-05",
+        "to": "OB-037",
+        "mechanism": "由于归档目标存储空间不足，配置的归档命令（例如 `archive_command = 'cp %p /archive/%f'`）在尝试复制WAL段文件时因磁盘满而执行失败，返回非零退出码。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-034",
+        "mechanism": "归档命令持续失败导致主库无法清理旧的WAL日志文件。主库的`pg_wal`目录空间被占满，WAL发送进程（WAL sender）因无法写入新的WAL位置信息而阻塞，进而中断了向备库的WAL流传输，导致备库的`replay_lsn`持续落后于主库的`sent_lsn`，复制延迟不断升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "归档目标磁盘满导致备份失败并引发主备复制延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/archive_wal/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示备库的复制延迟（replay lag）持续升高，已超过10分钟。同时，备份任务执行失败告警被触发。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查主备复制状态和WAL归档情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, sent_location, write_location, replay_location, sync_state FROM pg_stat_replication;\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\"",
+          "du -sh /backup/archive_wal/",
+          "df -h /backup"
+        ],
+        "findings": "1. `pg_stat_replication`显示备库的`replay_location`远落后于`sent_location`，且`sent_location`长时间未更新。2. `pg_stat_archiver`视图显示`last_failed_wal`和`last_failed_time`字段有值，`last_archived_wal`的LSN位置已停滞。3. `/backup`分区使用率为100%。4. `/backup/archive_wal/`目录下WAL文件数量远超`wal_keep_segments`配置。",
+        "observed_obs": [
+          "OB-034",
+          "OB-037",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "E2-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01 (网络带宽不足致同步延迟)：通过`ping`和`iftop`检查主备网络，未发现带宽瓶颈或丢包。",
+          "E1-RC-02 (备库I/O能力不足)：检查备库`iostat`，磁盘util和await值正常，排除备库自身I/O问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合归档失败和磁盘满的观察，确认根因。进一步检查主库`pg_wal`目录和数据库日志。",
+        "confirmed_rc": "E2-RC-05",
+        "evidence": "1. 主库`pg_log`日志中持续出现错误：`‘cp’ command failed with exit code 1`，对应归档命令执行失败。2. 执行`gs_basebackup`进行物理备份时也因无法归档必要的WAL日志而失败，报错提示需要LSN xxx的WAL文件，但该文件因归档失败已被覆盖。3. 清理`/backup/archive_wal/`目录释放空间后，手动执行归档命令成功，随后观察到`pg_stat_archiver`状态恢复，主备复制延迟开始下降。这证实了归档失败是初始原因，并连锁导致了备份失败和复制延迟。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理归档目录，恢复归档功能，并设置归档目录空间监控。",
+        "actions_taken": [
+          "清理`/backup/archive_wal/`目录下过期的WAL归档文件，释放磁盘空间。",
+          "检查并确认归档命令恢复执行成功：`pg_stat_archiver.last_failed_wal`变为空。",
+          "观察主备复制延迟逐渐降为0。",
+          "重新执行`gs_basebackup -D /backup/full_backup_$(date +%Y%m%d) -h primary_host -p 5432`，备份成功完成。",
+          "为归档目录`/backup`添加磁盘使用率监控告警，阈值设置为85%。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

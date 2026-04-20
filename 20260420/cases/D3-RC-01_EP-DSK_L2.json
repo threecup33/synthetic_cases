@@ -1,0 +1,133 @@
+{
+  "case_id": "D3-RC-01_EP-DSK_L2",
+  "rc_node": {
+    "id": "D3-RC-01",
+    "canonical_name": "权限配置错误"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-01",
+        "type": "RC",
+        "canonical_name": "权限配置错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-01",
+        "to": "OB-037",
+        "mechanism": "由于归档命令（archive_command）配置的脚本或命令执行权限不足（如脚本无执行权限、目标目录无写入权限），导致归档进程（archiver）无法成功调用该命令将已写满的WAL日志文件归档到指定位置，归档进程持续报告失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令持续失败，导致已写满的WAL日志文件（位于pg_xlog或pg_wal目录）无法被成功清理。数据库主节点（Primary）会持续产生新的WAL日志，但旧的WAL日志因归档失败而无法被删除，导致WAL目录占用的磁盘空间持续、快速地增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录是数据库数据目录的一部分，其空间占用不受控制地增长，最终导致数据库所在文件系统的整体磁盘使用率超过告警阈值，触发磁盘空间告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "归档命令权限错误导致WAL积压与磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "/opt/scripts/archive_wal.sh %p %f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘使用率告警，显示数据库主节点（node1）的`/data`分区使用率已达到95%，超过90%的告警阈值。告警信息显示空间增长主要来自数据库数据目录（`/data/gaussdb/data`）。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主节点，首先检查数据目录下各子目录的空间占用情况。发现`pg_xlog`目录（WAL日志目录）大小异常巨大，远超正常水平。随后检查数据库日志（`pg_log`）和归档状态。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/gaussdb/data/* | sort -rh",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_archiver;\"",
+          "tail -100 /data/gaussdb/data/pg_log/postgresql-*.log | grep -E 'archive|ERROR|FATAL'"
+        ],
+        "findings": "1. `pg_xlog`目录占用超过200GB。2. `pg_stat_archiver`视图显示`last_failed_time`和`last_failed_wal`字段有值，且`failed_count`持续增长，`last_archived_wal`长时间未更新。3. 数据库日志中频繁出现`archive command failed with exit code 1`和`archiving write-ahead log file ... failed too many times, will try again later`的错误信息。",
+        "observed_obs": [
+          "OB-025",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "E1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01（归档进程长期阻塞致WAL无法释放）：检查发现归档进程（archiver）状态为活跃，并未阻塞，只是命令执行失败。",
+          "E1-RC-04（归档命令长期失败）：这是观察到的现象（OB-037），但需要进一步排查其根因，例如是脚本本身错误、网络问题还是权限问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA手动测试归档命令，以数据库运行用户（`omm`）身份执行，发现权限错误。",
+        "confirmed_rc": "D3-RC-01",
+        "evidence": "执行命令 `su - omm -c \"/opt/scripts/archive_wal.sh dummy dummy\"` 返回 `Permission denied`。检查归档脚本`/opt/scripts/archive_wal.sh`，发现其属主和权限为`-rw-r--r-- 1 root root`。数据库进程（属主`omm`）没有该脚本的执行权限（`x`），导致每次调用归档命令都失败。进一步检查发现，运维人员在更新归档脚本后，错误地使用`root`用户保存了文件，且未赋予`omm`用户执行权限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正归档脚本的权限，并触发一次手动归档以验证。",
+        "actions_taken": [
+          "chown omm:dbgrp /opt/scripts/archive_wal.sh",
+          "chmod 750 /opt/scripts/archive_wal.sh",
+          "以`omm`用户执行脚本测试：`su - omm -c \\\"/opt/scripts/archive_wal.sh dummy dummy\\\"`，确认执行成功。",
+          "在数据库内执行检查点并切换WAL文件以触发归档：`gsql -p 26000 -d postgres -c \\\"CHECKPOINT; SELECT pg_switch_xlog();\\\"`",
+          "监控`pg_stat_archiver`视图，确认`last_archived_wal`开始更新，`failed_count`停止增长。",
+          "安排低峰期清理积压的WAL日志（需确保备库同步正常后，可适当调整`wal_keep_segments`并重启或使用`pg_archivecleanup`）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

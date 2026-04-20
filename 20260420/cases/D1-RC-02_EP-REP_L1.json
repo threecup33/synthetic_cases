@@ -1,0 +1,118 @@
+{
+  "case_id": "D1-RC-02_EP-REP_L1",
+  "rc_node": {
+    "id": "D1-RC-02",
+    "canonical_name": "读写分离路由错误读到高延迟备库"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D1-RC-02",
+        "type": "RC",
+        "canonical_name": "读写分离路由错误读到高延迟备库",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D1-RC-02",
+        "to": "OB-004",
+        "mechanism": "应用通过读写分离中间件连接数据库，但中间件配置的延迟检测阈值过高或失效，导致部分读请求被错误地路由到复制延迟很高的备库。查询在备库上执行时，需要等待回放完成或读取旧版本数据，响应时间显著增加。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-034",
+        "mechanism": "DBA在收到应用侧查询响应时间升高的告警后，开始排查数据库性能。通过检查主备复制状态，发现备库的 replay_lsn 持续落后于主库的 sent_lsn，且延迟值（sent_lsn - replay_lsn）在持续增长，从而观测到主备复制延迟持续升高这一现象。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "读写分离中间件误路由导致应用查询响应时间升高",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_commit": "on",
+        "wal_keep_segments": "1024",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控系统的告警，显示核心业务查询的响应时间（P99）从平时的50ms左右突然升高至5秒以上，大量用户反馈页面加载缓慢。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，检查数据库负载和慢查询。发现主库负载正常，pg_stat_activity中活跃查询数量不多，且执行时间均在正常范围内。怀疑问题可能出在备库或网络层面。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT count(*) FROM dbe_perf.session_stat WHERE state='active';\"",
+          "gsql -d postgres -p 5432 -c \"SELECT query, now()-query_start AS duration FROM dbe_perf.session_stat WHERE state='active' ORDER BY duration DESC LIMIT 10;\""
+        ],
+        "findings": "主库活跃会话数正常（~50），最长的活跃查询执行时间仅为120ms，与告警的5秒级延迟不符。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-10",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01（主库无慢查询）， B1-RC-10（主库连接数正常）， C1-RC-02（主库CPU使用率正常）"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA检查主备复制状态，发现备库存在严重延迟。同时，与应用开发团队沟通后得知，应用使用了读写分离中间件（如ShardingSphere、HAProxy等），且部分读请求的响应时间异常与告警时间点吻合。检查中间件配置，发现其用于判断备库是否可读的延迟阈值（max_replication_lag）设置为一个非常大的值（如10GB），导致即使备库延迟很高，中间件仍将其标记为“健康”并路由读请求。",
+        "confirmed_rc": "D1-RC-02",
+        "evidence": "1. 通过 `gsql -h standby_ip -p 5432 -c \"SELECT pg_last_xlog_replay_location(), pg_last_xlog_receive_location();\"` 与主库 `pg_current_xlog_location()` 对比，确认备库 replay_lsn 落后超过 1GB，且延迟在持续增加（OB-034）。2. 检查中间件日志和配置，确认其路由策略为“读负载均衡”，且健康检查配置的 `max_replication_lag` 参数为 ‘10737418240’（10GB），远高于当前实际延迟，导致中间件未将高延迟备库从读池中剔除。3. 在中间件管理界面临时禁用该备库节点后，应用查询响应时间立即恢复正常。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复读写分离中间件的配置，并优化备库性能以消除延迟。",
+        "actions_taken": [
+          "1. 调整读写分离中间件的配置，将 `max_replication_lag` 参数设置为一个合理的阈值（例如 104857600，即100MB）。",
+          "2. 重启中间件服务使配置生效，将高延迟备库自动从读路由池中隔离。",
+          "3. 分析备库延迟原因：通过 `gsql -h standby_ip -p 5432 -c \"SELECT * FROM dbe_perf.replication_stat;\"` 和检查备库I/O、CPU，发现是备库磁盘I/O性能瓶颈导致回放慢。后续计划升级备库存储或优化checkpoint相关参数。",
+          "4. 建立中间件配置与数据库复制延迟的联动监控，当备库延迟超过阈值时自动告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

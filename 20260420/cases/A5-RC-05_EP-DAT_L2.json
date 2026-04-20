@@ -1,0 +1,131 @@
+{
+  "case_id": "A5-RC-05_EP-DAT_L2",
+  "rc_node": {
+    "id": "A5-RC-05",
+    "canonical_name": "备集群资源不足无法启动"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-05",
+        "type": "RC",
+        "canonical_name": "备集群资源不足无法启动",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-05",
+        "to": "OB-056",
+        "mechanism": "容灾倒换时，备集群所在节点的物理内存资源严重不足，导致备DN进程在启动过程中因无法分配足够内存而异常崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "备DN进程异常退出后，集群管理器（CM）通过心跳检测机制发现该DN节点无响应，连续超时后将其标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-048",
+        "mechanism": "CM检测到备DN下线后，尝试在其他可用节点上拉起新的备DN。由于备集群整体资源不足，新拉起的DN进程在读取数据文件进行恢复时，因内存压力导致I/O错误或内存损坏，进而触发数据页checksum校验失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾倒换因备集群内存不足触发数据页校验失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "256MB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "执行容灾倒换演练，手动停止主集群后，启动备集群接管。备集群启动过程中，监控系统告警显示备DN日志中出现大量数据页checksum校验失败的错误信息，随后备集群状态异常，无法对外提供服务。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录备集群节点，首先检查数据库日志（pg_log），发现大量 'invalid page in block' 和 'checksum verification failed' 错误。随后检查集群状态。",
+        "commands_run": [
+          "tail -f /gaussdb/data/dn1/pg_log/postgresql-2024-10-21_*.log",
+          "cm_ctl query -Cvid",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_activity WHERE state='active';\""
+        ],
+        "findings": "1. 数据库日志确认存在OB-048现象。2. cm_ctl查询显示备DN状态为'Down'。3. gsql连接失败，提示无法连接到数据库。",
+        "observed_obs": [
+          "OB-048",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-03",
+          "A5-RC-04",
+          "A5-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-03：检查主备同步日志，确认在倒换前备集群已追齐主集群WAL，sent_lsn与replay_lsn一致，排除数据未追齐。",
+          "A5-RC-04：通过系统命令确认主集群所有GaussDB进程已完全停止，排除旧主干扰。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "怀疑是备集群节点自身问题导致启动失败。进一步检查备集群节点的系统资源状态和DN进程的启动日志。",
+        "confirmed_rc": "A5-RC-05",
+        "evidence": "1. 执行 `free -h` 和 `top` 命令，发现备节点可用内存极低（< 1GB），且存在大量其他非数据库进程占用内存。2. 检查DN进程启动前的最后日志（/gaussdb/data/dn1/pg_log/startup.log），发现进程在申请大块共享内存时失败，并记录 'Cannot allocate memory' 错误后退出。3. 对比主备节点配置，备节点物理内存仅为32GB，而主节点为64GB，且备节点上部署了多个其他内存密集型应用，导致数据库启动时资源不足。这直接导致了OB-056（单DN进程异常退出）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "释放备集群节点资源，确保数据库有足够内存启动。",
+        "actions_taken": [
+          "临时停止备节点上非关键的其他内存密集型应用。",
+          "重新执行 `cm_ctl start` 命令启动备集群。",
+          "启动成功后，立即调整运维计划：为容灾备集群规划独立的、与生产环境规格相当的硬件资源，并严格限制其上运行非数据库服务。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

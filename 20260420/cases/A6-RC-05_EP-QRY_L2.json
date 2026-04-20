@@ -1,0 +1,129 @@
+{
+  "case_id": "A6-RC-05_EP-QRY_L2",
+  "rc_node": {
+    "id": "A6-RC-05",
+    "canonical_name": "线程池耗尽新请求无法处理"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-05",
+        "type": "RC",
+        "canonical_name": "线程池耗尽新请求无法处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-05",
+        "to": "OB-015",
+        "mechanism": "线程池大小（thread_pool_attr）配置过低，而业务并发连接数（max_connections）远超线程池容量。当并发请求数超过线程池最大工作线程数时，所有可用线程均被占用，导致活跃线程数达到配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "所有工作线程被占用后，新到达的客户端连接请求无法立即分配到工作线程进行处理，只能进入线程池的等待队列排队，导致队列长度持续增长，形成积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-004",
+        "mechanism": "新查询请求在队列中长时间等待，直到有工作线程完成当前任务并空闲出来。这个等待时间被计入查询总响应时间，导致从应用视角看，查询响应时间（包括排队等待时间）异常升高，甚至触发应用超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置不足导致业务查询大面积超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "'16,2, (nobind)'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警显示，多个服务的数据库查询响应时间（P99）从正常的几十毫秒飙升至数秒，大量请求超时失败。用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查数据库整体状态和活跃会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status;\"",
+          "gsql -d postgres -c \"SHOW thread_pool_attr;\"",
+          "gsql -d postgres -c \"SHOW max_connections;\""
+        ],
+        "findings": "发现大量会话状态为‘active’，但通过thread_wait_status视图观察到，许多会话的wait_status为‘thread pool queue’，表示正在队列中等待。thread_pool_attr配置为‘16,2,(nobind)’，即最大工作线程数为16，而max_connections为1000。活跃线程数已达到16的上限。",
+        "observed_obs": [
+          "OB-015",
+          "OB-014"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-10",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-10 (连接数过高致资源争抢)：虽然连接数高，但检查pg_stat_activity发现大部分查询本身并不复杂，且系统CPU使用率（OB-016）和load average（OB-017）并未达到危险水平，排除了单纯CPU争抢。C1-RC-02 (高并发短查询CPU争抢)：同样，CPU指标未达瓶颈，且问题核心现象是查询在排队而非执行慢。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合配置与现象，确认根因是线程池容量配置严重不足。",
+        "confirmed_rc": "A6-RC-05",
+        "evidence": "1. 配置证据：thread_pool_attr显示最大工作线程数仅为16，而业务高峰并发请求数远超此值。2. 实时状态证据：dbe_perf.thread_wait_status显示大量会话等待原因为‘thread pool queue’。3. 排除性证据：系统CPU、内存、I/O资源均未饱和，说明瓶颈不在硬件资源，而在任务调度机制。三者结合，确认为线程池耗尽导致新请求无法被及时处理。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整线程池配置以缓解问题，并规划长期优化。",
+        "actions_taken": [
+          "使用gs_guc reload动态调整线程池大小：`gs_guc reload -Z datanode -N all -I all -c \"thread_pool_attr='64,4,(nobind)'\"`。",
+          "调整后，监控线程池队列长度（OB-014）迅速下降，查询响应时间（OB-004）逐步恢复正常。",
+          "后续与开发团队沟通，评估业务真实并发需求，并考虑引入连接池、优化查询以减少不必要的数据库连接。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

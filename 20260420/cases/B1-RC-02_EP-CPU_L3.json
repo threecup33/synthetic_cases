@@ -1,0 +1,185 @@
+{
+  "case_id": "B1-RC-02_EP-CPU_L3",
+  "rc_node": {
+    "id": "B1-RC-02",
+    "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-02",
+        "type": "RC",
+        "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-02",
+        "to": "OB-006",
+        "mechanism": "autoanalyze被禁用或触发阈值（autovacuum_analyze_threshold）设置过高，导致表数据发生大量变更后，系统未能自动触发ANALYZE操作，表的统计信息无法更新，严重滞后于真实数据分布。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-003",
+        "mechanism": "优化器在生成执行计划时，依赖过时且不准确的统计信息（如行数、数据分布直方图），导致其错误地低估了某些查询条件的过滤性，从而选择了错误的执行计划。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "错误的执行计划导致原本应使用高效索引扫描的查询，变成了对全表数据的顺序扫描（Seq Scan），以读取远多于实际需要的数据行。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要从磁盘读取大量数据页到内存并进行处理，I/O和CPU开销巨大，导致单个查询的响应时间显著增加。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-016",
+        "mechanism": "大量并发执行的查询都因统计信息滞后而选择了低效的全表扫描计划，这些查询长时间占用CPU进行数据过滤和计算，导致数据库进程整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到数据库，使用`\\d+`命令检查了响应慢的核心业务表，确认表上存在与WHERE条件匹配的B-tree索引。进一步使用`EXPLAIN (ANALYZE, BUFFERS)`分析慢查询，发现执行计划中确实显示了索引的存在，但优化器估算的索引扫描成本远高于全表扫描，因此未选择索引。这表明问题不在于索引缺失，而在于优化器的成本估算失真。"
+    }
+  ],
+  "narrative": {
+    "title": "因autoanalyze阈值过高导致统计信息滞后，引发全表扫描和CPU饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_analyze_threshold": "10000",
+        "autovacuum_analyze_scale_factor": "0.2",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，Load Average达到16（8核机器），业务方反馈多个关键查询响应缓慢。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主节点，首先使用top命令确认是gaussdb进程占用高CPU。随后通过gsql连接数据库，查询当前活跃会话。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state='active' ORDER BY query_start;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT datname, pid, usename, application_name, client_addr, state, query FROM dbe_perf.session WHERE state='active';\""
+        ],
+        "findings": "发现大量活跃会话执行时间较长，执行的SQL语句涉及几张核心业务表，状态为‘active’。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (通过检查表索引和执行计划排除)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "针对一个典型的慢查询，获取其执行计划进行分析，并检查相关表的统计信息状态。",
+        "commands_run": [
+          "gsql -d mydb -p 26000 -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM order_tbl WHERE create_date > '2024-01-01' AND status = 'PENDING';\"",
+          "gsql -d mydb -p 26000 -c \"SELECT schemaname, tablename, last_analyze, last_autoanalyze, n_mod_since_analyze FROM pg_stat_all_tables WHERE tablename = 'order_tbl';\"",
+          "gsql -d mydb -p 26000 -c \"SELECT relname, reltuples, relpages FROM pg_class WHERE relname = 'order_tbl';\"",
+          "gsql -d mydb -p 26000 -c \"SHOW autovacuum_analyze_threshold; SHOW autovacuum_analyze_scale_factor;\""
+        ],
+        "findings": "1. 执行计划显示对`order_tbl`进行了全表扫描（Seq Scan），尽管存在`(create_date, status)`复合索引。优化器估算返回约5000行，实际返回超过50万行，估算严重偏差。2. `pg_stat_all_tables`显示`last_autoanalyze`是3周前，`n_mod_since_analyze`高达1,200,000。3. `autovacuum_analyze_threshold`为10000，`autovacuum_analyze_scale_factor`为0.2。触发analyze的阈值计算为 10000 + 0.2 * reltuples。由于表很大（reltuples约5000万），阈值高达1000万，而`n_mod_since_analyze`仅为120万，未达到触发条件。",
+        "observed_obs": [
+          "OB-001",
+          "OB-003",
+          "OB-004",
+          "OB-006"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-02",
+          "B1-RC-11"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "综合排查信息，确认根因。",
+        "confirmed_rc": "B1-RC-02",
+        "evidence": "关键证据：1. `last_autoanalyze`时间久远，`n_mod_since_analyze`累积巨大但未达到基于`autovacuum_analyze_threshold`和`autovacuum_analyze_scale_factor`计算的触发阈值。2. 过时的统计信息直接导致优化器成本估算错误（OB-006 -> OB-003），选择了全表扫描而非索引扫描（OB-001）。3. 大量并发全表扫描查询消耗了所有CPU资源（OB-004 -> OB-016）。排除了索引缺失（B1-RC-01）和单纯的统计信息采样偏差（B1-RC-11，因为问题根本是长期未采样）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即手动更新统计信息以缓解问题，并调整自动分析配置防止复发。",
+        "actions_taken": [
+          "在业务低峰期，对关键表执行手动ANALYZE：`gsql -d mydb -p 26000 -c \"ANALYZE VERBOSE order_tbl, item_tbl, user_tbl;\"`",
+          "动态调整自动分析阈值，降低触发门槛：`gsql -d postgres -p 26000 -c \"ALTER SYSTEM SET autovacuum_analyze_threshold TO 5000;\"` 和 `gsql -d postgres -p 26000 -c \"ALTER SYSTEM SET autovacuum_analyze_scale_factor TO 0.05;\"`",
+          "重载配置使动态参数生效：`gsql -d postgres -p 26000 -c \"SELECT pg_reload_conf();\"`",
+          "将参数修改写入`postgresql.conf`文件以确保重启后生效。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

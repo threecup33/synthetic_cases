@@ -1,0 +1,226 @@
+{
+  "case_id": "A5-RC-02_EP-CLU_L4",
+  "rc_node": {
+    "id": "A5-RC-02",
+    "canonical_name": "倒换脚本配置错误"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-02",
+        "type": "RC",
+        "canonical_name": "倒换脚本配置错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "A4-RC-04",
+        "type": "RC",
+        "canonical_name": "CN配置参数错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-02",
+        "to": "OB-055",
+        "mechanism": "容灾倒换脚本中错误地将备DN的`recovery_min_apply_delay`参数设置为一个极大值（如24h），导致备DN在收到主DN故障信号后，因配置限制而拒绝立即接管主角色。"
+      },
+      {
+        "from": "A4-RC-04",
+        "to": "OB-039",
+        "mechanism": "CN节点的`pg_hba.conf`配置错误，错误地拒绝了来自DN节点的连接请求，导致CN与DN之间的心跳检测连接失败，CM误判为DN失联。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-044",
+        "mechanism": "备DN拒绝接管，导致CM发起的选主流程无法选出新的主DN，选主流程卡住，无法完成。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM连续检测到多个DN心跳超时，根据集群仲裁规则，CM将这些DN标记为下线状态。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程长时间无法完成，导致整个集群在故障期间没有有效的主DN，进入无主状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-045",
+        "mechanism": "CM检测到多数派DN下线，集群无法维持法定多数，进一步加剧了无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-042",
+        "mechanism": "集群处于无主状态，CN无法连接到可用的主DN处理事务，因此拒绝所有新的客户端连接请求。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "客户端连接全部被拒绝，业务完全中断，集群对外表现为不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA检查主备集群间的网络状态（ping, traceroute）和复制连接。使用`gsql`在主集群查询`pg_stat_replication`视图，显示备集群的WAL sender进程状态为`streaming`，`sent_lsn`与`flush_lsn`差值很小，且`pg_current_xlog_location()`与备库`pg_last_xlog_replay_location()`的差距在正常范围内，排除了网络中断导致数据未同步的假设。"
+    },
+    {
+      "wrong_rc_id": "A5-RC-03",
+      "wrong_rc_name": "备集群数据未追齐主集群",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA在触发倒换前，已通过监控确认备集群的复制延迟（`replay_lag`）一直保持在秒级。通过`gsql`在备库执行`select pg_last_xlog_replay_location(), pg_last_xlog_receive_location();`并与主库的`pg_current_xlog_location()`对比，确认WAL日志已完全接收并回放，备库数据与主库基本一致，排除了数据未追齐的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换因脚本参数配置错误与CN配置错误导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "recovery_min_apply_delay": "24h",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群不可用”告警。业务应用大量报错，提示数据库连接失败。DBA尝试通过gsql连接任意CN节点，均返回“无法连接到服务器”或“连接被拒绝”错误。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过运维管理节点，使用cm_ctl工具检查集群状态。发现集群状态异常，显示部分DN下线，且无主DN。同时，尝试通过CN连接时确认连接被拒绝。初步怀疑是网络分区或主DN故障导致的选主问题。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h cn1 -p 5432 -U monitor -d postgres -c \"select 1;\""
+        ],
+        "findings": "`cm_ctl query`输出显示集群状态为“Unavailable”，DN1、DN2状态为“Down”，且无节点显示为“Primary”。gsql连接CN失败。",
+        "observed_obs": [
+          "OB-040",
+          "OB-042",
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (网络抖动致选主超时)：检查CM和DN节点间的网络延迟和丢包率，均在正常阈值内，且故障持续时间远超选主超时时间。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+20m",
+        "description": "深入分析CM日志（`/var/log/cm/cm_agent-xxx.log`）和DN日志（`/var/log/gaussdb/xxx/pg_log/postgresql-xxx.log`）。发现CM日志显示在触发容灾倒换流程后，尝试提升备DN为主时失败。备DN日志显示拒绝提升，并提示“recovery is paused”。同时，CM日志还显示在故障发生前，出现了来自CN的关于DN心跳超时的告警。",
+        "commands_run": [
+          "tail -100 /var/log/cm/cm_agent.log | grep -E \"failover|switchover|promote\"",
+          "ssh dn_standby \"grep -A5 -B5 'recovery is paused' /var/log/gaussdb/datanode1/pg_log/postgresql-$(date +%Y-%m-%d).log\""
+        ],
+        "findings": "CM日志显示倒换命令已发出，但备DN提升失败。备DN日志明确记录“recovery is paused”。CM日志中还有大量“heartbeat from DNx timeout”记录。",
+        "observed_obs": [
+          "OB-055",
+          "OB-039"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-03",
+          "A5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01，A5-RC-03 (见red_herrings部分)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "针对“recovery is paused”线索，DBA登录备DN节点，检查其恢复配置。发现`recovery_min_apply_delay`参数被设置为24小时。同时，检查CN节点的`pg_hba.conf`，发现其中针对DN IP段的认证方法被误配置为`reject`。",
+        "commands_run": [
+          "ssh dn_standby \"gsql -p 5433 -c 'show recovery_min_apply_delay;'\""
+        ],
+        "confirmed_rc": "A5-RC-02, A4-RC-04",
+        "evidence": "1. 备DN上`recovery_min_apply_delay = 24h`，此参数由自动化容灾倒换脚本在准备阶段错误设置，导致备库在需要接管时因延迟应用而拒绝提升。2. CN节点的`pg_hba.conf`中存在错误行：`host all all dn_ip_range reject`，这阻断了CN与DN之间的心跳检测连接，导致CM误判DN失联，触发了不必要的故障转移流程。两个根因共同作用导致集群不可用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急修复：首先在备DN上执行`gs_guc reload -D /gaussdb/data/datanode1 -c 'recovery_min_apply_delay=0'`，解除恢复延迟。2. 修正CN节点的`pg_hba.conf`文件，将错误的`reject`行改为正确的`sha256`认证并指定合法用户。3. 手动执行`cm_ctl switchover -n <备DN节点ID>`，成功完成主备切换。4. 业务验证恢复后，全面审查并修正容灾倒换自动化脚本中的参数配置逻辑和所有节点的网络访问控制配置。",
+        "actions_taken": [
+          "修改备DN的recovery_min_apply_delay参数为0并重载配置",
+          "修正CN节点pg_hba.conf配置并重载",
+          "通过cm_ctl手动执行切换",
+          "修复自动化脚本并更新配置库"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,124 @@
+{
+  "case_id": "B4-RC-03_EP-CLU_L1",
+  "rc_node": {
+    "id": "B4-RC-03",
+    "canonical_name": "长事务持有线程不释放"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-03",
+        "type": "RC",
+        "canonical_name": "长事务持有线程不释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-03",
+        "to": "OB-015",
+        "mechanism": "应用端一个批量数据处理事务未提交，长时间持有数据库连接和线程池中的工作线程，导致该线程无法被释放回池中供其他请求使用。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-041",
+        "mechanism": "线程池中所有工作线程均被长事务占用，新的客户端连接请求（包括集群管理器CM的心跳检测）无法获取线程进行处理，导致CM与DN节点间心跳超时，CM判定集群不可用并触发状态变更。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "长事务阻塞线程池导致GaussDB集群状态不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "16, 2, (nobind)",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示GaussDB集群状态为“不可用”。通过gs_om工具查看集群状态，确认集群已无法提供正常服务，所有业务连接尝试均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群管理器（CM）状态和日志，排除CM自身故障。然后登录其中一个CN节点，检查数据库进程状态和资源使用情况。",
+        "commands_run": [
+          "gs_om -t status --detail",
+          "cm_ctl query -Cvd",
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE node_name = 'dn_6001';\"",
+          "gsql -d postgres -c \"SELECT datname, usename, application_name, state, backend_start, xact_start, query FROM pg_stat_activity WHERE state = 'active' ORDER BY xact_start;\""
+        ],
+        "findings": "1. CM状态正常，但报告与部分DN节点心跳超时（OB-039）。2. 数据库进程存活，但`pg_stat_activity`显示大量连接状态为‘active’，且`thread_wait_status`视图显示线程池活跃线程数已达到配置上限16个（OB-015）。3. 发现一个`xact_start`时间在2小时前的活跃事务，其查询为一个未提交的批量UPDATE操作。",
+        "observed_obs": [
+          "OB-039",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A4-RC-01",
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (DN内存突增)：检查DN节点`/proc/meminfo`和数据库内存上下文，未发现异常内存使用峰值。",
+          "A4-RC-01 (CN进程OOM)：CN进程运行正常，系统日志`/var/log/messages`无OOM Killer记录。",
+          "B4-RC-01 (线程池配置不足)：线程池配置为16，平时峰值使用在10左右，配置本身并非根本原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析占用线程的事务，并与应用团队确认。",
+        "confirmed_rc": "B4-RC-03",
+        "evidence": "1. 通过`pg_stat_activity`确认一个PID为`35421`的会话，其事务开始时间（`xact_start`）远早于其他会话，且执行语句为一个涉及百万级数据更新的`UPDATE large_table SET ... WHERE ...`，该语句已执行完成但事务未提交。2. 该会话对应的`thread_id`在`dbe_perf.thread_wait_status`中状态为`running`，且正是线程池中的工作线程。3. 应用侧确认，该批量任务因程序逻辑缺陷（未处理完所有子任务前不提交事务）而长时间挂起，导致数据库侧事务和线程一直被占用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止长事务以释放线程池资源，修复应用逻辑，并考虑增加事务超时监控。",
+        "actions_taken": [
+          "在确认业务可接受后，使用`SELECT pg_terminate_backend(35421);`终止该长事务会话。",
+          "观察线程池状态，确认活跃线程数下降，新连接可以正常建立。",
+          "使用`cm_ctl switchover`或等待CM自动检测恢复，集群状态恢复正常。",
+          "协同应用开发修改程序逻辑，将大事务拆分为小批次并及时提交，同时设置客户端侧的事务超时。",
+          "建议在数据库层面设置`idle_in_transaction_session_timeout`参数，防止未来类似情况发生。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

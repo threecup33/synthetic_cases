@@ -1,0 +1,129 @@
+{
+  "case_id": "B4-RC-01_EP-CLU_L2",
+  "rc_node": {
+    "id": "B4-RC-01",
+    "canonical_name": "线程池大小配置不足"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-01",
+        "type": "RC",
+        "canonical_name": "线程池大小配置不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-01",
+        "to": "OB-015",
+        "mechanism": "线程池最大线程数（thread_pool_attr）配置过低（例如默认值），当业务并发连接请求超过此上限时，所有可用线程被占用，导致活跃线程数达到配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "由于所有线程已被占用，新到达的客户端连接请求无法立即获得处理线程，只能进入线程池的等待队列，导致队列长度持续增长，形成积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-041",
+        "mechanism": "集群管理器（CM）定期向各数据节点（DN）发送心跳检测。当DN的线程池队列完全积压，CM的心跳检测请求也无法被及时处理，导致连续心跳超时。CM检测到多数派DN失联，判定集群不可用，触发集群状态变更。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置不足致CM心跳超时触发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "'16,2,(cpubind:0-3)'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台收到集群状态告警，显示集群状态从“Normal”变为“Unavailable”。通过gs_om工具查看集群状态，确认集群不可用，所有业务连接中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群管理器（CM）日志（`/var/log/gaussdb/cm/cm_agent-xxx.log`），发现大量DN心跳超时（`heartbeat to dn_xxxx timeout`）的记录。使用`cm_ctl query`命令确认集群状态为不可用，且多数DN显示状态异常。登录其中一个报告超时的DN节点，尝试连接本地数据库。",
+        "commands_run": [
+          "tail -100 /var/log/gaussdb/cm/cm_agent-xxx.log",
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -p 26000 -c \"select 1;\""
+        ],
+        "findings": "CM日志显示多个DN连续心跳超时。`cm_ctl query`显示集群状态为`Unavailable`。本地gsql连接非常缓慢，最终超时失败，表明DN进程响应极慢。",
+        "observed_obs": [
+          "OB-039",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02: 网络分区致多数派DN失联。使用`ping`和`ss`命令检查DN节点间网络，连通性正常，排除网络分区。",
+          "A4-RC-03: CN与DN连接中断。当前问题是CM与DN心跳超时，且本地连接也失败，问题更可能出在DN自身。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于DN节点自身为何响应缓慢。检查DN的`pg_log`日志，未发现OOM或进程崩溃记录。检查系统资源，发现CPU和内存使用率并不高。通过操作系统命令查看数据库进程状态和连接情况。随后，检查数据库内部线程池状态。",
+        "confirmed_rc": "B4-RC-01",
+        "evidence": "1. 执行`top -H -p <gaussdb_pid>`，观察到大量`gaussdb: woker`线程处于`S`（睡眠）或`D`（不可中断睡眠）状态，但`R`（运行）状态的线程数稳定在16个。\n2. 连接上一个尚未完全僵死的会话，查询`dbe_perf.thread_wait_status`，发现大量线程状态为`wait cmd`或`wait io`，等待客户端请求或I/O。\n3. 关键证据：查询`select * from dbe_perf.global_threadpool_status;`，显示`pooler busy thread num`持续为16（等于`thread_pool_attr`配置的线程数），且`waiting queue size`数值巨大并持续增长。这证实所有线程已被占满，新请求（包括CM心跳）在队列中积压。\n4. 检查`postgresql.conf`，确认`thread_pool_attr = '16,2,(cpubind:0-3)'`，最大工作线程数仅为16，而业务高峰期的并发连接需求远超此值。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时增加线程池容量以恢复集群，长期优化配置并分析业务连接模式。",
+        "actions_taken": [
+          "1. 紧急措施：通过`cm_ctl`将集群置为维护模式，避免状态抖动。在其中一个DN上，动态调整线程池参数：`gs_guc reload -D /gaussdb/data/dn1 -c 'thread_pool_attr=64,2,(cpubind:0-15)'`。观察线程池状态，队列开始被处理。",
+          "2. 集群恢复：在所有DN节点上动态调整线程池参数后，CM心跳恢复，集群状态自动恢复为`Normal`。",
+          "3. 根本解决：结合服务器CPU核数（如32核）和业务实际并发模型，将`thread_pool_attr`中的最大线程数从16调整为128，并更新所有节点的配置文件。",
+          "4. 后续分析：使用`dbe_perf.session_stat`视图分析业务连接和会话行为，考虑引入连接池（如PgBouncer）管理应用层连接。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

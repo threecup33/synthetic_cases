@@ -1,0 +1,167 @@
+{
+  "case_id": "A5-RC-01_EP-REP_L3",
+  "rc_node": {
+    "id": "A5-RC-01",
+    "canonical_name": "容灾网络中断致数据未同步"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-01",
+        "type": "RC",
+        "canonical_name": "容灾网络中断致数据未同步",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-01",
+        "to": "OB-035",
+        "mechanism": "主集群与容灾备集群之间的物理网络链路中断，导致主库上的WAL sender进程无法与备库的WAL receiver进程建立TCP连接或维持心跳，连接被强制断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-039",
+        "mechanism": "WAL sender进程断开后，主备集群间的数据同步心跳也随之停止。集群管理器（CM）依赖这些心跳判断节点健康状态，连续多次心跳超时后，CM判定容灾备集群的DN节点失联。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-043",
+        "mechanism": "CM检测到容灾备集群的DN节点失联，但主集群内部节点（CN和主DN）仍健康。根据多数派原则，主集群无法与备集群形成多数派，因此集群状态从“可用”降级为“降级运行”，主集群继续对外提供读写服务，但容灾保护失效。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-037",
+        "mechanism": "集群进入降级运行状态后，主库的归档进程（archiver）尝试将已写满的WAL日志文件通过配置的归档命令（如scp/rsync到远程容灾存储）进行归档。由于网络中断，归档命令执行失败，返回非零退出码。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-034",
+        "mechanism": "归档命令持续失败，导致主库的pg_xlog/pg_wal目录下已写满的WAL日志文件无法被成功移除。主库必须保留这些WAL文件以备未来可能的同步，这阻止了备库落后的LSN位置之前的WAL被清理，从监控视角看，sent_lsn与flush_lsn的差值（复制延迟）会持续增大并告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-02",
+      "wrong_rc_name": "倒换脚本配置错误",
+      "supporting_obs": [
+        "OB-043"
+      ],
+      "refutation_evidence": "DBA检查了容灾倒换预案脚本和CM的配置文件（如cm_agent.conf, cm_server.conf），未发现语法错误或路径配置异常。通过手动模拟执行倒换脚本的预检查步骤（使用 `bash -n` 检查语法，并模拟执行关键命令如 `cm_ctl switchover -n node_name`），脚本逻辑和命令均能正常解析和执行，未报配置错误。因此排除脚本配置问题。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾网络中断导致主备复制延迟告警及集群降级",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "scp %p backup_server:/gaussdb/archive/%f",
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“主备复制延迟持续升高”告警，显示主集群到容灾备集群的同步延迟已超过30分钟并持续增长。同时，集群状态监控显示状态为“Degraded”（降级）。",
+        "observed_obs": [
+          "OB-034",
+          "OB-043"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主集群的CN节点进行排查。首先检查集群状态和复制链路。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT local_role, db_state, sync_state FROM pg_stat_get_stream_replications();\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver where last_failed_time > now() - interval '1 hour';\"",
+          "ping -c 5 <disaster_recovery_dn_ip>",
+          "traceroute <disaster_recovery_dn_ip>"
+        ],
+        "findings": "1. `cm_ctl query` 显示集群状态为 `Degraded`，容灾站点的两个DN节点状态为 `Unknown`。2. `pg_stat_get_stream_replications` 显示对应容灾备DN的WAL sender进程状态为 `disconnected`。3. `pg_stat_archiver` 显示最近1小时内有大量归档失败记录，last_failed_msg 显示“Network is unreachable”。4. 网络测试显示到容灾备DN IP的ping全部超时，traceroute在到达核心交换机后中断。",
+        "observed_obs": [
+          "OB-035",
+          "OB-039",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-02",
+          "A5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-02：检查倒换脚本和CM配置未发现错误（见red_herrings）。A5-RC-03：备集群数据未追齐通常表现为延迟稳定在某个值，而非无限增长，且当前问题是网络完全不通，而非同步慢。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "联合网络团队进行排查，定位网络中断点。",
+        "confirmed_rc": "A5-RC-01",
+        "evidence": "网络团队确认，连接主数据中心与容灾数据中心的光纤链路因市政施工被意外挖断，导致两个数据中心之间的路由完全中断。这直接解释了所有到容灾IP的网络测试失败、WAL sender断开、心跳超时以及依赖网络的归档命令失败。根本原因是物理网络中断导致数据同步停止。"
+      },
+      {
+        "phase": "resolution",
+        "description": "启动应急流程，优先恢复业务连续性，待网络修复后重建容灾。",
+        "actions_taken": [
+          "1. 确认主集群运行正常，业务访问无影响。",
+          "2. 临时调整归档命令，将WAL归档到本地备用目录，防止pg_xlog目录撑满磁盘：`gs_guc reload -Z datanode -N all -I all -c \"archive_command='cp %p /home/omm/archive_temp/%f'\"`。",
+          "3. 联系运营商紧急修复光纤链路。",
+          "4. 网络恢复后，使用gs_rewind工具重建容灾备库，重新建立同步关系。",
+          "5. 恢复原有的远程归档配置。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

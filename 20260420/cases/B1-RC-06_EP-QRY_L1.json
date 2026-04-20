@@ -1,0 +1,116 @@
+{
+  "case_id": "B1-RC-06_EP-QRY_L1",
+  "rc_node": {
+    "id": "B1-RC-06",
+    "canonical_name": "autovacuum清理速率追不上写入产生死元组速率"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-06",
+        "type": "RC",
+        "canonical_name": "autovacuum清理速率追不上写入产生死元组速率",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-06",
+        "to": "OB-007",
+        "mechanism": "业务高峰期对核心表进行大批量UPDATE/DELETE操作，产生了大量死元组。由于autovacuum的清理速度（受autovacuum_vacuum_cost_limit和autovacuum_vacuum_cost_delay限制）远低于死元组的产生速度，导致表上的死元组比例持续快速上升，远超设定的vacuum阈值。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-004",
+        "mechanism": "表上堆积的大量死元组导致查询（即使是索引扫描）需要扫描更多的物理数据页来定位有效数据，增加了I/O开销。同时，由于表膨胀，shared_buffers中有效数据的缓存命中率下降，进一步加剧了查询延迟。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "核心业务表死元组堆积导致查询性能急剧下降",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "autovacuum_vacuum_cost_limit": "200",
+        "autovacuum_vacuum_cost_delay": "20ms"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统告警，核心交易系统的多个关键查询响应时间从平时的几十毫秒飙升至数秒，应用出现大量超时，用户投诉激增。通过gsql连接到数据库，在dbe_perf.statement_history中确认相关SQL的执行时间确实异常升高。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "初步排查，怀疑是执行计划突变或锁等待。首先检查锁信息和慢SQL执行计划。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, locktype, relation::regclass, mode, granted FROM pg_locks WHERE NOT granted;\"",
+          "gsql -d postgres -c \"SELECT query, query_plan FROM dbe_perf.statement_history WHERE query LIKE '%核心表名%' ORDER BY start_time DESC LIMIT 5;\""
+        ],
+        "findings": "未发现未授权的锁等待（OB-010）。查询执行计划未发生突变（排除OB-003），依然是正常的索引扫描。但注意到查询的物理读（shared_blks_read）指标异常高。",
+        "observed_obs": [],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-03",
+          "B1-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01（索引存在且计划使用索引），B1-RC-03（autovacuum进程在运行）"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "怀疑表膨胀导致I/O增加。检查核心表的死元组和膨胀情况。",
+        "confirmed_rc": "B1-RC-06",
+        "evidence": "使用pg_stat_user_tables和pg_catalog.pg_class视图计算核心表的死元组比例。发现该表的n_dead_tup高达数百万，n_live_tup约为千万级，死元组比例超过30%，远超autovacuum触发阈值（20%）。进一步查询pg_stat_all_tables，发现该表的last_autovacuum时间就在几分钟前，但autovacuum_count在过去一小时内仅增加了1次，而n_dead_tup的增长曲线非常陡峭。这表明单次autovacuum的清理量（受cost limit限制）远不足以应对业务高峰期的死元组产生速度，导致死元组持续堆积，表持续膨胀。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时调高autovacuum清理速度，并对核心表进行手动VACUUM以快速回收空间。长期优化业务逻辑，将大批量更新拆分为小批次。",
+        "actions_taken": [
+          "gsql -d postgres -c \"ALTER TABLE 核心表名 SET (autovacuum_vacuum_cost_limit = 1000);\"",
+          "gsql -d postgres -c \"VACUUM (VERBOSE, ANALYZE) 核心表名;\"",
+          "监控死元组比例和查询性能，确认恢复正常后，与开发团队评审批量更新逻辑。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

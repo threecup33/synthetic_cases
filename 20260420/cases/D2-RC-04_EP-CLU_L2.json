@@ -1,0 +1,132 @@
+{
+  "case_id": "D2-RC-04_EP-CLU_L2",
+  "rc_node": {
+    "id": "D2-RC-04",
+    "canonical_name": "存储层静默错误（silent corruption）"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-04",
+        "type": "RC",
+        "canonical_name": "存储层静默错误（silent corruption）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-04",
+        "to": "OB-048",
+        "mechanism": "存储硬件（如磁盘、内存、RAID卡）或文件系统发生静默错误，导致从磁盘读取的数据页内容与写入时不一致，破坏了数据页的完整性。GaussDB在读取数据页时会计算并校验其checksum，当发现不匹配时，会抛出checksum校验失败的错误。"
+      },
+      {
+        "from": "OB-048",
+        "to": "OB-056",
+        "mechanism": "当GaussDB DN进程在读取关键的系统表（如pg_class, pg_database）或事务日志（WAL）数据页时遇到checksum校验失败，进程无法继续安全地执行，会触发PANIC级别的错误并立即终止进程，以避免进一步的数据损坏。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式GaussDB集群中，一个DN进程异常退出后，集群管理器（CM）会尝试在其他节点上重启该DN。然而，由于数据文件本身已损坏，重启的DN进程在初始化阶段读取损坏的数据页时，会再次触发checksum失败并退出，导致该DN无法恢复。当多数派DN（超过半数）因同一原因无法启动时，集群将因无法达成多数派共识而进入不可用状态，拒绝所有客户端连接。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式GaussDB集群因存储静默错误导致DN反复崩溃，集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "data_checksums": "on",
+        "max_connections": "5000",
+        "shared_buffers": "32GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出集群状态告警，显示集群状态为“不可用”。通过gsql连接任意CN节点均失败，返回“FATAL: the cluster is unavailable”。集群管理工具cm_ctl显示集群状态异常。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "使用cm_ctl工具检查集群详细状态，发现三个DN节点中有两个（DN1和DN2）的状态为“Down”，且不断在“Starting”和“Down”之间切换，无法稳定启动。第三个DN（DN3）状态正常。检查DN1和DN2的数据库日志（pg_log）。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "tail -f /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "tail -f /gaussdb/data/dn2/pg_log/postgresql-*.log"
+        ],
+        "findings": "DN1和DN2的日志中均反复出现类似错误：“PANIC: invalid page in block 12345 of relation base/16384/1259” 以及 “checksum verification failed”。这表明进程在启动过程中读取特定数据页时遇到了校验和失败，触发了PANIC导致进程退出。CM不断尝试重启，但每次都在读取同一损坏页面时失败。",
+        "observed_obs": [
+          "OB-056",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-01：硬件故障致数据页损坏。虽然现象类似，但初步检查存储硬件（如SMART信息、RAID状态）未报告明确错误。且两个独立DN节点的不同数据文件同时出现损坏，概率较低，更倾向于底层存储子系统（如内存、总线）的静默错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "为了确认损坏范围，尝试在DN3（正常节点）上对损坏页面所属的表进行查询，并尝试使用gs_dump导出数据。同时，协调系统管理员对物理服务器进行深度硬件诊断。",
+        "confirmed_rc": "D2-RC-04",
+        "evidence": "1. 系统管理员报告，在服务器内存诊断工具（如memtest86+）的运行记录中，发现了近期可纠正错误（ECC Correctable Errors）率陡增的记录，表明内存子系统存在间歇性静默错误。2. 损坏的数据页（pg_class系统表）在DN1和DN2上位置不同但功能关键，且损坏发生在非连续写入时段，符合内存静默错误随机破坏已落盘数据的特征，而非磁盘物理坏道导致的连续区域损坏。结合checksum失败和硬件诊断记录，根因为存储层（此处为内存）静默错误。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于损坏发生在系统表，常规恢复手段困难。采取从备份恢复并结合日志回放的策略。",
+        "actions_taken": [
+          "1. 更换报告ECC错误的内存条。",
+          "2. 停止所有DN和CN进程。",
+          "3. 从最近的全量物理备份（使用gs_basebackup创建）中，恢复DN1和DN2的数据目录。",
+          "4. 配置归档恢复，从WAL归档日志中恢复备份之后的数据。",
+          "5. 使用cm_ctl启动集群，并验证数据一致性和业务功能。",
+          "6. 加强硬件监控，对ECC错误设置更严格的告警阈值。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,190 @@
+{
+  "case_id": "A2-RC-02_EP-REP_L3",
+  "rc_node": {
+    "id": "A2-RC-02",
+    "canonical_name": "少数派DN磁盘故障"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A2-RC-02",
+        "type": "RC",
+        "canonical_name": "少数派DN磁盘故障",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A2-RC-02",
+        "to": "OB-056",
+        "mechanism": "备DN（Standby DN）所在节点的磁盘发生物理故障（如坏道），导致数据库进程在尝试读写数据文件或WAL日志时遭遇I/O错误，进程崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-039",
+        "mechanism": "备DN进程异常退出后，集群管理器（CM）无法通过心跳机制检测到该DN的存活状态，导致连续多次心跳探测超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM在连续心跳超时后，根据集群仲裁规则，判定该备DN节点已下线，并更新集群状态信息。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "由于是少数派（例如3副本中的1个）DN故障，集群未丧失多数派，因此CM将集群状态切换为降级运行（Degraded），允许剩余DN继续提供服务，但数据冗余度降低。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-034",
+        "mechanism": "集群降级后，故障的备DN不再接收和回放主DN发送的WAL日志。主DN的WAL发送进程（wal sender）会持续尝试连接失败的备DN，但连接失败。虽然主库业务不受影响，但监控系统检测到主备复制链路中断，复制延迟指标（sent_lsn - replay_lsn）持续增长并告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A2-RC-03",
+      "wrong_rc_name": "少数派DN网络中断",
+      "supporting_obs": [
+        "OB-039",
+        "OB-040",
+        "OB-043",
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA登录故障备DN所在物理节点，使用 `ping` 和 `ss -ant` 命令检查网络连通性和端口监听，发现网络正常，且数据库监听端口（如`5432`）处于LISTEN状态。进一步检查CM日志（`/var/log/cm/cm_agent-xxx.log`），发现日志中记录的是与备DN进程通信失败，而非网络连接超时。同时，检查操作系统日志（`/var/log/messages`）发现大量磁盘I/O错误记录，如 `blk_update_request: I/O error`，指向存储设备故障，而非网络问题。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因备DN磁盘故障导致降级运行与复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "wal_keep_segments": "1024",
+        "replication_type": "1主2备"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控平台告警，显示生产集群 `prod-cluster` 的主备复制延迟持续升高，已超过阈值30分钟。告警详情显示，DN组 `group_1` 中备DN `dn_1_standby` 的 `replay_lsn` 停滞不前。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过gsql连接主CN，查询集群状态和复制情况。",
+        "commands_run": [
+          "gsql -h cn_primary -p 25308 -d postgres -c \"SELECT * FROM pgxc_get_senders_catchup_time;\"",
+          "gsql -h cn_primary -p 25308 -d postgres -c \"SELECT node_name, node_type, status FROM pgxc_node;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "查询显示 `dn_1_standby` 的状态为 `Down`，其对应的 `wal sender` 进程状态为 `NULL`。`cm_ctl query` 命令确认集群状态为 `Degraded`。初步怀疑是备DN节点故障。考虑到网络是常见故障点，DBA先假设是网络中断（A2-RC-03）。",
+        "observed_obs": [
+          "OB-040",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-03"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA SSH登录到备DN `dn_1_standby` 所在物理主机进行排查。首先检查网络和进程。",
+        "commands_run": [
+          "ping -c 4 dn_1_primary_ip",
+          "ss -ant | grep :25308",
+          "ps -ef | grep gaussdb | grep dn_1",
+          "tail -100 /var/log/cm/cm_agent-xxx.log | grep -i 'dn_1'",
+          "tail -50 /var/log/messages"
+        ],
+        "findings": "网络ping测试正常，数据库端口25308在监听。但未找到 `dn_1` 的gaussdb进程。CM Agent日志显示多次尝试与 `dn_1` 进程通信失败。关键发现：操作系统日志 `/var/log/messages` 中存在大量关于 `/dev/sdb1`（数据盘）的I/O错误日志，如 `end_request: I/O error, dev sdb, sector xxxxx`。这强烈指向磁盘硬件故障，而非网络问题。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-02",
+          "A2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-03"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "基于操作系统日志的磁盘I/O错误，DBA进一步使用 `smartctl` 工具确认磁盘健康状态，并尝试手动启动备DN进程以观察错误信息。",
+        "commands_run": [
+          "smartctl -a /dev/sdb",
+          "cd /gaussdb/data/dn1; gs_ctl start -D . -Z datanode -M standby 2>&1 | head -20"
+        ],
+        "confirmed_rc": "A2-RC-02",
+        "evidence": "1. `smartctl` 输出显示磁盘 `/dev/sdb` 的 `Reallocated_Sector_Ct` 和 `Current_Pending_Sector` 属性值严重超标，SMART状态为 `FAILED`，确认为磁盘硬件故障。2. 手动启动备DN进程立即失败，日志报错 `could not open file \"/gaussdb/data/dn1/base/xxxx/xxxx\": Input/output error`，直接证明了数据文件因磁盘故障无法读取，导致进程启动失败。结合CM之前记录的心跳超时（OB-039），完整的因果链被确认。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是少数派DN故障，集群处于降级运行状态，业务在主DN上仍可正常运行。修复需要更换故障磁盘并重建备DN。",
+        "actions_taken": [
+          "1. 联系基础设施团队，对主机 `host_dn1_standby` 的 `/dev/sdb` 磁盘进行热更换或整机替换。",
+          "2. 在新磁盘上创建文件系统并挂载至原数据目录 `/gaussdb/data`。",
+          "3. 使用 `gs_basebackup` 从当前主DN `dn_1_primary` 拉取全量备份进行数据重建：`gs_basebackup -h dn_1_primary_ip -p 25308 -D /gaussdb/data/dn1 -Fp -Xs -P -R -v`。",
+          "4. 修改重建后目录下的 `postgresql.conf` 和 `pg_hba.conf` 配置，确保与集群一致。",
+          "5. 启动新的备DN进程：`gs_ctl start -D /gaussdb/data/dn1 -Z datanode -M standby`。",
+          "6. 通过 `cm_ctl` 或CN查询确认备DN状态恢复为 `Normal`，集群状态恢复为 `Normal`，复制延迟消除。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

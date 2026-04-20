@@ -1,0 +1,165 @@
+{
+  "case_id": "C2-RC-02_EP-DIO_L3",
+  "rc_node": {
+    "id": "C2-RC-02",
+    "canonical_name": "work_mem过大致并发内存消耗"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-02",
+        "type": "RC",
+        "canonical_name": "work_mem过大致并发内存消耗",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-02",
+        "to": "OB-019",
+        "mechanism": "work_mem配置过大（如256MB），当大量并发查询（如报表生成）同时执行排序或Hash操作时，每个会话都会申请其独立的work_mem内存。并发数乘以work_mem远超出系统可用物理内存，导致系统内存耗尽，触发OOM Killer强制终止进程以回收内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-020",
+        "mechanism": "OOM Killer频繁触发，系统内存压力巨大，内核开始将不活跃的内存页交换（swap）到磁盘，以腾出物理内存空间。这导致OS swap使用率持续快速上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-004",
+        "mechanism": "由于大量内存页被交换到磁盘，当数据库进程需要访问这些数据时，会发生大量的缺页中断（page fault），需要从慢速的磁盘swap分区读取数据，导致查询处理速度急剧下降，响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "响应时间升高导致大量查询积压，这些查询在等待I/O（从swap或数据文件读取）时，在pg_stat_activity中长时间处于‘active’状态，表现为语句长时间running且无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-028",
+        "mechanism": "大量积压的查询持续进行磁盘I/O操作（包括从swap分区读取和因内存不足导致的额外数据文件读取），磁盘队列深度激增，I/O等待时间（await）持续处于高位，磁盘I/O等待率告警被触发。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C2-RC-01",
+      "wrong_rc_name": "shared_buffers配置过高挤占OS cache",
+      "supporting_obs": [
+        "OB-020",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过gsql连接数据库，查询关键内存配置：`SHOW shared_buffers;` 结果显示 shared_buffers 为 16GB，而服务器总内存为 64GB，占比25%，处于合理范围（通常建议20%-25%）。同时，检查操作系统缓存使用 `free -h`，发现 `buff/cache` 列仍有约20GB可用，表明OS cache并未被严重挤占。因此排除此假设。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发报表查询引发内存耗尽与磁盘I/O风暴",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "256MB",
+        "shared_buffers": "16GB",
+        "max_connections": "500"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点磁盘 `/dev/sdb` 的 I/O 等待时间（await）持续超过 200ms，使用率接近100%。同时，业务侧反馈多个报表查询超时。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查系统资源。使用 `iostat -x 1` 确认磁盘 await 持续高位。使用 `top` 和 `free -h` 发现系统内存几乎耗尽，swap使用率在快速上升。检查数据库活动会话。",
+        "commands_run": [
+          "iostat -x 1",
+          "free -h",
+          "top",
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat_activity WHERE state='active' ORDER BY query_start LIMIT 20;\""
+        ],
+        "findings": "1. 磁盘 await 持续 >200ms。2. 可用内存不足100MB，swap使用率从10%升至40%且仍在增长。3. pg_stat_activity 显示大量活跃的报表查询（包含 ORDER BY 和 GROUP BY 子句），状态为 'active'，等待事件多为 'DataFileRead' 和 'BufFileRead'。4. 系统日志 `/var/log/messages` 中发现近半小时内有多次 `gaussdb` 进程被 OOM Killer 杀死的记录。",
+        "observed_obs": [
+          "OB-020",
+          "OB-004",
+          "OB-005",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-01",
+          "C2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01 — 通过 `SHOW shared_buffers;` 和 `free -h` 确认 shared_buffers 配置合理且 OS cache 仍有空间，排除此假设。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于内存消耗的具体来源。检查数据库内存配置和当前会话的内存使用情况。",
+        "confirmed_rc": "C2-RC-02",
+        "evidence": "1. 执行 `SHOW work_mem;` 显示配置为 256MB。2. 估算影响：当前活跃的复杂报表查询约50个，每个查询可能因多阶段排序/哈希使用数倍 work_mem。粗略估算并发内存需求可能超过 50 * 256MB = 12.8GB，叠加 shared_buffers 等，极易触发系统OOM。3. 查询 `SELECT pid, query_start, state FROM dbe_perf.session_stat_activity WHERE query LIKE '%ORDER BY%' OR query LIKE '%GROUP BY%';` 确认这些高内存消耗查询的并发启动时间与内存耗尽、swap激增、I/O飙升的时间点完全吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低 work_mem 并优化查询，长期调整并发控制策略。",
+        "actions_taken": [
+          "1. 紧急通过 gsql 执行 `ALTER SYSTEM SET work_mem TO '32MB';` 并 `SELECT pg_reload_conf();` 以快速降低单查询内存上限。",
+          "2. 联系业务方，将报表查询任务错峰执行，降低并发度。",
+          "3. 在应用层引入查询队列或使用数据库资源管理（Resource Manager）功能，限制同时执行的大内存查询数量。",
+          "4. 对相关报表SQL进行复审，考虑增加索引以避免不必要的排序，或优化SQL写法。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

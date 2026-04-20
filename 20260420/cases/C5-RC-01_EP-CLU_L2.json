@@ -1,0 +1,133 @@
+{
+  "case_id": "C5-RC-01_EP-CLU_L2",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-032",
+        "mechanism": "运维人员使用 gs_dump/gs_restore 进行跨集群数据迁移，产生持续、高吞吐量的网络数据流，导致数据库集群节点间的网络链路带宽被大量占用。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-039",
+        "mechanism": "网络带宽被数据迁移流量占满，导致集群管理组件（CM）用于检测DN节点存活状态的心跳包（轻量级UDP/TCP包）无法在规定时间内送达或返回，从而在CM侧记录为心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "CM连续检测到多个DN节点心跳超时，根据多数派存活原则，CM判断集群已无法维持多数派DN在线，无法保证数据一致性和高可用性，因此将集群状态置为不可用（Unavailable），并可能触发主备切换保护流程。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "数据迁移占用带宽致集群心跳超时进入不可用状态",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "thread_pool_workers": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出紧急告警，显示 GaussDB 集群状态由 'Normal' 变为 'Unavailable'。通过 CM 管理界面查看，集群状态显示为红色，提示多数派 DN 不可用。业务应用反馈所有数据库连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先通过 cm_ctl 命令检查集群状态，确认 CM 自身运行正常，但报告多个 DN 节点失联。随后登录到其中一个 CN 节点，尝试连接数据库并查询系统视图，发现连接缓慢且部分查询超时。通过操作系统命令检查网络和进程。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT node_name, node_type, state FROM pgxc_node;\"",
+          "ifconfig eth0",
+          "sar -n DEV 1 5",
+          "netstat -anp | grep -E '(gs_dump|gs_restore)'",
+          "ps aux | grep -E '(gs_dump|gs_restore)'"
+        ],
+        "findings": "1. `cm_ctl query` 显示 DN1, DN2, DN3 状态为 'Unknown'，心跳超时。2. `sar -n DEV` 显示 eth0 网卡接收和发送带宽利用率均持续在 95% 以上。3. `ps aux` 发现存在一个来自运维跳板机的 `gs_dump` 进程和一个目标端的 `gs_restore` 进程，正在全速运行。4. `pgxc_node` 视图查询缓慢，部分 DN 无返回。",
+        "observed_obs": [
+          "OB-039",
+          "OB-032"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "C5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02: 网络分区致多数派DN失联。虽然现象类似，但通过 `ifconfig` 和 `ping` 检查节点间基础网络连通性正常，排除物理网络中断或交换机故障。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "结合高带宽使用率和发现的迁移进程，定位问题根源。联系运维团队确认，当时正在执行一个从测试环境到生产环境的全库逻辑迁移任务，使用 `gs_dump | gzip | ssh | gs_restore` 管道，未进行任何带宽限制。",
+        "confirmed_rc": "C5-RC-01",
+        "evidence": "1. 网络监控历史图显示，带宽利用率在 `gs_dump` 进程启动后瞬间飙升至接近网卡上限。2. CM 日志中 DN 心跳超时的时间点与带宽打满的时间点完全吻合。3. 暂停 `gs_dump/gs_restore` 进程后，网络带宽利用率迅速下降，CM 在几十秒内陆续收到 DN 心跳恢复，集群状态自动恢复为 'Normal'。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即暂停正在进行的数据迁移任务。制定并实施带宽限制策略后，在业务低峰期重新执行迁移。",
+        "actions_taken": [
+          "使用 `kill -SIGSTOP` 暂停 `gs_dump` 和 `gs_restore` 进程。",
+          "监控确认集群状态自动恢复为 'Normal'，业务连接恢复。",
+          "与运维团队制定规范：后续大数据量迁移必须使用 `pv`、`ionice`、`trickle` 等工具进行带宽和 I/O 限速，或安排在专属维护窗口进行。",
+          "考虑部署网络 QoS 策略，为 CM 心跳流量保障最低带宽。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

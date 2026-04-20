@@ -1,0 +1,138 @@
+{
+  "case_id": "B1-RC-12_EP-DSK_L2",
+  "rc_node": {
+    "id": "B1-RC-12",
+    "canonical_name": "Hint或Plan guide失效"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-12",
+        "type": "RC",
+        "canonical_name": "Hint或Plan guide失效",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-12",
+        "to": "OB-001",
+        "mechanism": "由于优化器Hint失效，原本应走索引扫描（Index Scan）的关键业务查询错误地选择了全表扫描（Seq Scan），导致需要读取和处理大量数据页。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-002",
+        "mechanism": "全表扫描产生了巨大的中间结果集，超出了 work_mem 配置，导致排序和Hash聚合操作无法在内存中完成，必须将中间数据写入磁盘临时文件（temp files）。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-024",
+        "mechanism": "大量并发查询同时生成巨大的临时文件，这些文件位于数据库的临时表空间（默认在数据目录的 pgsql_tmp 子目录下），快速消耗了数据盘的空间，触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "Hint失效引发全表扫描与临时文件激增导致磁盘空间告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "temp_file_limit": "-1",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示生产环境 GaussDB 集群中一个数据节点（DN）的数据盘使用率超过 90% 阈值，且仍在快速上升。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA 登录告警节点，首先检查磁盘空间占用明细，发现 pg_tblspc 下的临时表空间目录占用异常巨大。随后检查数据库当前活动会话和资源消耗。",
+        "commands_run": [
+          "df -h /gaussdb/data/dn1",
+          "du -sh /gaussdb/data/dn1/pg_tblspc/*",
+          "gsql -p 26000 -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_statistics WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT datname, temp_files, temp_bytes FROM dbe_perf.stat_database WHERE datname NOT LIKE 'template%';\""
+        ],
+        "findings": "1. 数据盘 /gaussdb/data/dn1 使用率已达 95%。2. 临时表空间目录（对应 pg_tblspc 下的链接）占用了超过 200GB 空间。3. 当前有大量活跃查询，其 SQL 文本显示为同一报表查询。4. stat_database 视图显示，业务数据库的 temp_files 和 temp_bytes 在过去一小时内激增。",
+        "observed_obs": [
+          "OB-002",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "B1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-02 (大量临时文件未清理)：临时文件是当前正在运行的查询产生的，并非历史残留。",
+          "B1-RC-04 (work_mem不足致磁盘排序)：检查发现 work_mem 配置为 64MB，对于该报表查询的中间结果集确实偏小，但这只是直接原因，需要探究为何会产生如此巨大的中间结果集。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA 对其中一个运行缓慢的报表查询进行深入分析，获取其执行计划，并与历史正常时期的计划进行对比。",
+        "commands_run": [
+          "gsql -p 26000 -d mydb -c \"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) SELECT /*+ indexscan(tbl idx_col) */ ... FROM large_table tbl WHERE ...;\"",
+          "gsql -p 26000 -d mydb -c \"SELECT schemaname, tablename, indexname FROM pg_catalog.pg_indexes WHERE tablename = 'large_table';\"",
+          "gsql -p 26000 -d mydb -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_catalog.pg_stat_all_tables WHERE relname = 'large_table';\""
+        ],
+        "confirmed_rc": "B1-RC-12",
+        "evidence": "1. 关键报表查询的执行计划显示，尽管 SQL 中使用了 `/*+ indexscan(tbl idx_col) */` 的 GaussDB 优化器 Hint，但实际执行计划却采用了 Seq Scan on large_table。2. 目标索引 idx_col 确认存在且状态正常。3. 表 large_table 的统计信息近期已更新（last_autoanalyze 为几小时前），排除统计信息滞后问题。4. 对比历史执行计划快照，确认该查询在之前一直正确使用索引扫描。综合判断，优化器 Hint 在此特定场景下失效，导致执行计划突变，引发全表扫描。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时清理磁盘空间并修复查询执行计划。",
+        "actions_taken": [
+          "紧急终止部分正在生成大量临时文件的报表查询会话（使用 `SELECT pg_terminate_backend(pid);`）。",
+          "清理已完成的临时文件（重启数据库实例或等待会话结束自动清理）。",
+          "修改问题 SQL，将失效的 `/*+ indexscan */` Hint 替换为更明确的 `/*+ indexscan(tbl) */` 或使用 `set enable_seqscan=off;` 会话级参数强制禁用全表扫描，并进行测试验证。",
+          "将修复后的 SQL 部署到应用端。",
+          "长期措施：建立执行计划基线（Plan Guide）管理机制，并监控关键查询的执行计划稳定性。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

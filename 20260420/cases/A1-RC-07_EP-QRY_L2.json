@@ -1,0 +1,137 @@
+{
+  "case_id": "A1-RC-07_EP-QRY_L2",
+  "rc_node": {
+    "id": "A1-RC-07",
+    "canonical_name": "文件系统损坏未完成fsck"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-07",
+        "type": "RC",
+        "canonical_name": "文件系统损坏未完成fsck",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-07",
+        "to": "OB-056",
+        "mechanism": "文件系统损坏导致数据目录中的关键文件（如pg_control、数据页）无法被数据库进程正常读取或写入，引发I/O错误，最终导致DN进程（gaussdb）因无法处理文件系统错误而异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "DN进程异常退出后，集群管理组件（CM）通过心跳机制检测到该DN节点不再响应，CM会将其标记为下线状态，并更新集群状态视图。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-004",
+        "mechanism": "在分布式集群中，一个或多个DN下线导致数据分片不可用。当应用查询需要访问这些下线DN上的数据时，CN节点无法获取完整数据，查询会长时间等待或失败重试，最终表现为应用端查询响应时间异常升高甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群因文件系统损坏导致DN异常退出引发查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "500",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用告警，多个核心业务查询响应时间从毫秒级飙升至数十秒，大量请求超时。通过监控大盘，发现集群整体查询延迟（P99）异常升高。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录CN节点，使用gsql连接数据库，检查当前活动会话和集群状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE state='active' AND duration > 10000;\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_catalog.gs_total_node_group_detail;\"",
+          "cm_ctl query -Cvd"
+        ],
+        "findings": "1. 发现大量查询状态为‘active’且持续时间很长。2. 集群状态查询显示，节点组中有一个DN（dn_6002_6003）状态为‘Down’。3. cm_ctl查询确认CM已检测到该DN下线。",
+        "observed_obs": [
+          "OB-005",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-03",
+          "A1-RC-04",
+          "A1-RC-07"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02（网络分区）：通过ping和ssh测试，确认到故障DN节点的网络连通性正常，排除网络问题。",
+          "A1-RC-03（存储硬件故障）：初步检查存储设备SMART信息，未报告严重错误。",
+          "A1-RC-04（DN数据文件损坏）：这是可能的，但需要进一步定位是逻辑损坏还是物理介质问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA登录到故障DN节点（dn_6002_6003），尝试检查数据库进程和日志，并检查文件系统状态。",
+        "confirmed_rc": "A1-RC-07",
+        "evidence": "1. 使用`ps aux | grep gaussdb`发现该DN进程不存在。2. 检查数据库日志`/gaussdb/data/dn_6002/pg_log/postgresql-*.log`，发现大量‘could not read block XXX in file \"base/XXX/XXX\": Input/output error’错误，随后进程记录‘terminating on I/O error’并退出。3. 尝试手动启动DN进程失败，报类似I/O错误。4. 使用`dmesg | tail -50`查看系统日志，发现内核报告该数据盘对应文件系统（ext4）存在‘metadata corruption’错误，且系统提示需要运行fsck。5. 回顾运维记录，该节点上周因异常断电重启，但重启后未按要求执行文件系统检查（fsck）。综合日志和系统信息，判断为文件系统损坏导致数据库文件读取失败，进而引发DN进程异常退出。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是文件系统损坏，需隔离故障节点并进行修复，同时恢复集群服务。",
+        "actions_taken": [
+          "1. 通过cm_ctl确认集群已处于降级运行状态（部分数据分片不可用）。",
+          "2. 在CM中，将故障DN节点标记为不可用，防止CM尝试自动重启。",
+          "3. 卸载故障DN的数据盘文件系统，使用`fsck -y /dev/sdX`进行强制检查和修复。",
+          "4. 文件系统修复完成后，重新挂载。使用`gs_ctl start -D /gaussdb/data/dn_6002 -Z datanode`尝试启动DN进程。",
+          "5. DN启动后，CM自动将其重新加入集群，并开始同步落后数据。",
+          "6. 监控主备同步延迟，待延迟消除后，集群恢复完整服务能力。",
+          "7. 制定巡检规范，强制要求异常关机重启后必须检查文件系统日志并执行fsck。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

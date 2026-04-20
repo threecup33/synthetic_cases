@@ -1,0 +1,133 @@
+{
+  "case_id": "C3-RC-03_EP-QRY_L2",
+  "rc_node": {
+    "id": "C3-RC-03",
+    "canonical_name": "表/索引膨胀致空间持续增长"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-03",
+        "type": "RC",
+        "canonical_name": "表/索引膨胀致空间持续增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-03",
+        "to": "OB-027",
+        "mechanism": "由于表上存在大量UPDATE/DELETE操作，且autovacuum清理不及时，导致死元组堆积，表和索引物理文件持续膨胀，使得数据库整体占用空间（pg_database_size）快速增长。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库文件（包括膨胀的表和索引）的持续增长，直接占用了数据盘的大量空间，导致磁盘使用率不断攀升并最终超过预设的告警阈值（如85%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-004",
+        "mechanism": "磁盘空间接近耗尽时，文件系统可能进入只读模式或I/O性能急剧下降。同时，数据库在进行数据写入、扩展文件或执行需要临时空间的查询时，会因磁盘空间不足而遭遇I/O错误或严重延迟，导致查询响应时间异常升高甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "核心业务表膨胀导致磁盘空间告警及查询性能劣化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队反馈，核心交易系统的多个查询接口响应时间从平时的毫秒级飙升至数秒甚至数十秒，部分请求超时。同时，监控系统发出磁盘使用率超过85%的告警。",
+        "observed_obs": [
+          "OB-004",
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，检查数据库整体状态和空间使用情况，排除因锁等待、CPU/内存瓶颈导致的性能问题。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT datname, pg_size_pretty(pg_database_size(datname)) FROM pg_database ORDER BY pg_database_size(datname) DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"SELECT schemaname, tablename, pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) as total_size, n_live_tup, n_dead_tup FROM pg_stat_user_tables WHERE n_dead_tup > 0 ORDER BY n_dead_tup DESC LIMIT 10;\"",
+          "df -h /gaussdb/data"
+        ],
+        "findings": "1. 业务数据库大小在过去一周内增长了约200GB，远超日常增量。2. 发现核心交易表 `t_order` 的死元组数量（n_dead_tup）高达数千万，其物理大小（total_size）异常巨大。3. 数据目录所在磁盘使用率已达92%。",
+        "observed_obs": [
+          "OB-027",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "C3-RC-05",
+          "C3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-02：检查 `pg_stat_activity` 和 `pg_stat_statements`，未发现大量生成临时文件的查询。`temp_files` 目录大小正常。",
+          "C3-RC-05：检查 `pg_log` 和 `gs_profile` 目录，日志轮转策略正常，日志文件总大小可控，非主要空间占用源。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA深入分析问题表，确认空间膨胀是根本原因。",
+        "confirmed_rc": "C3-RC-03",
+        "evidence": "对表 `t_order` 执行详细的空间分析：`gsql -d mydb -c \"SELECT schemaname, tablename, pg_size_pretty(pg_relation_size(schemaname||'.'||tablename)) as table_size, pg_size_pretty(pg_indexes_size(schemaname||'.'||tablename)) as index_size, pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) as total_size, n_live_tup, n_dead_tup, (n_dead_tup::float/(n_live_tup+n_dead_tup)) as dead_ratio FROM pg_stat_user_tables WHERE tablename = 't_order';\"`。结果显示，该表死元组比例（dead_ratio）超过40%，索引大小与表数据大小比例失调，表明表和索引均存在严重膨胀。结合业务确认，该表近期有高频的UPDATE状态操作，但 `autovacuum_vacuum_scale_factor` 设置为0.2，触发阈值过高，导致清理不及时。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理膨胀空间并优化维护策略。",
+        "actions_taken": [
+          "1. 在业务低峰期，对表 `t_order` 执行 `VACUUM FULL` 以回收空间（`gsql -d mydb -c \"VACUUM FULL VERBOSE ANALYZE t_order;\"`）。操作后，该表物理空间释放超过150GB。",
+          "2. 调整该表的自动清理参数，降低触发阈值：`gsql -d mydb -c \"ALTER TABLE t_order SET (autovacuum_vacuum_scale_factor = 0.05);\"`。",
+          "3. 监控磁盘使用率回落至正常水平，应用查询响应时间恢复。",
+          "4. 制定计划，对类似模式的其他大表进行空间健康度巡检和参数优化。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

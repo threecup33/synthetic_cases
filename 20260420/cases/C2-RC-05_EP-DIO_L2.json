@@ -1,0 +1,135 @@
+{
+  "case_id": "C2-RC-05_EP-DIO_L2",
+  "rc_node": {
+    "id": "C2-RC-05",
+    "canonical_name": "大量并发hash join同时持有内存"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-05",
+        "type": "RC",
+        "canonical_name": "大量并发hash join同时持有内存",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-05",
+        "to": "OB-020",
+        "mechanism": "多个并发查询同时执行Hash Join操作，每个操作根据work_mem配置申请大量内存用于构建哈希表。当总申请量超过物理内存时，操作系统被迫将部分活跃内存页交换（swap）到磁盘，以腾出物理内存空间，导致swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-004",
+        "mechanism": "由于大量内存页被交换到磁盘，当数据库进程需要访问这些被换出的数据时，会触发缺页中断（page fault），必须等待磁盘I/O将数据从swap分区读回物理内存。这种等待导致查询处理速度急剧下降，表现为查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-028",
+        "mechanism": "大量查询因等待内存页换入而阻塞在I/O上，这些I/O请求（包括数据页读取和swap换入操作）在磁盘队列中堆积。磁盘设备忙于处理这些请求，导致平均服务时间（await）和队列长度（avgqu-sz）指标持续处于高位，表现为磁盘I/O等待率高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发报表查询引发内存耗尽，swap激增导致磁盘I/O延迟告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发磁盘I/O延迟告警。DBA登录主机，使用 `iostat -x 1` 命令观察，发现数据盘（`/dev/sdb`）的 `await` 指标持续在150ms以上，`%util` 接近100%，确认存在OB-028（磁盘I/O等待率高）。同时，业务侧反馈多个报表查询超时。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先怀疑是存储硬件或底层I/O调度问题（C4-RC-05）。但检查 `dmesg` 和存储阵列日志，未发现硬件错误。同时，使用 `free -h` 和 `vmstat 1` 命令发现系统内存使用异常：可用内存（`available`）极低，swap使用量（`si/so`）持续有数据交换，且swap分区使用率已从平时的1%飙升到40%并持续增长，确认存在OB-020（OS swap使用率持续上升）。这提示问题可能源于内存压力，而非单纯的磁盘性能问题。",
+        "commands_run": [
+          "iostat -x 1",
+          "dmesg | tail -50",
+          "free -h",
+          "vmstat 1"
+        ],
+        "findings": "磁盘await高，但未发现硬件故障。关键发现是系统内存不足，swap使用率异常且持续增长。",
+        "observed_obs": [
+          "OB-028",
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-05：存储硬件性能退化。排除证据：存储阵列日志无告警，同一阵列上其他业务磁盘I/O正常。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA聚焦于内存问题。首先通过 `top` 命令查看，未发现单个进程内存异常。接着，使用gsql连接数据库，查询当前活跃会话的内存使用和正在执行的SQL。发现大量会话处于‘active’状态，且执行计划中均包含‘Hash Join’。这些会话的查询涉及大表关联，估算的hash表大小远超配置的work_mem（64MB）。由于并发数高（约50个类似查询同时执行），估算的总哈希内存需求超过30GB，远超主机剩余的物理内存。这直接触发了操作系统的内存回收和swap机制。",
+        "commands_run": [
+          "top",
+          "gsql -d postgres -c \"SELECT pid, query, state FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT pid, queryid, plan FROM dbe_perf.statement WHERE query LIKE '%JOIN%' AND state='active';\" (注：实际需结合执行计划查看)"
+        ],
+        "confirmed_rc": "C2-RC-05",
+        "evidence": "1. `pg_stat_activity` 显示大量并发活跃查询。2. 分析这些查询的执行计划（通过EXPLAIN或查询 `dbe_perf.statement` 相关视图），确认其执行计划均包含Hash Join节点，且关联表数据量大。3. 结合 `work_mem=64MB` 配置和并发数，估算出并发Hash Join总内存需求远超物理内存容量。4. 内存压力与swap激增、磁盘I/O等待高的时间线完全吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时措施：通过 `SELECT pg_terminate_backend(pid)` 终止部分非关键的长查询报表会话，立即缓解内存压力。根本解决：1. 与开发团队评审报表SQL，对关联键增加索引，将部分Hash Join转化为更省内存的Nested Loop Join或Merge Join。2. 调整数据库参数，在会话级动态设置 `work_mem`，对于已知的大查询单独分配合理内存，避免全局设置过高。3. 优化报表调度，错峰执行，降低并发度。",
+        "actions_taken": [
+          "终止部分并发报表查询会话",
+          "为关联字段添加复合索引",
+          "优化报表SQL执行计划",
+          "调整报表任务调度策略降低并发"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

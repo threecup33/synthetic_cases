@@ -1,0 +1,213 @@
+{
+  "case_id": "A4-RC-01_EP-CLU_L4",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-10",
+        "to": "OB-019",
+        "mechanism": "应用端连接池配置错误，瞬间创建大量连接，每个连接消耗内存，导致CN节点总内存需求超出物理内存上限，触发操作系统OOM Killer。"
+      },
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN进程因内存泄漏或work_mem配置不当，在执行复杂查询时内存使用失控，持续增长直至耗尽系统内存，触发OOM Killer。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer根据策略选择并终止了内存消耗最大的CN进程，导致该CN进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳检测发现CN进程消失，判断该CN节点下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "在分布式架构中，CN是协调节点，其下线触发了该CN所在分区的选主流程，试图从备CN中选出新的主CN。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "由于备CN节点资源紧张或网络问题，选主流程超时或失败，导致该分区在一段时间内没有可用的主CN，进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-042",
+        "mechanism": "无主状态意味着没有CN可以接受和处理客户端连接请求，因此所有新的客户端连接尝试都会被拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "客户端连接被拒绝，导致业务完全中断，从集群外部视角看，集群已进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-02",
+      "wrong_rc_name": "CN磁盘满致WAL写入失败",
+      "supporting_obs": [
+        "OB-024",
+        "OB-025"
+      ],
+      "refutation_evidence": "通过 `df -h` 检查CN节点磁盘使用率，发现数据盘和WAL盘使用率分别为65%和70%，未达到告警阈值（如85%）。检查 `pg_log/` 近期日志，未发现 'could not write to log file' 或 'disk full' 等WAL写入失败的错误。排除了磁盘满导致CN进程崩溃的可能性。"
+    },
+    {
+      "wrong_rc_id": "A4-RC-03",
+      "wrong_rc_name": "CN与DN连接中断",
+      "supporting_obs": [
+        "OB-039",
+        "OB-040"
+      ],
+      "refutation_evidence": "使用 `cm_ctl query -Cvid` 检查集群状态，发现故障CN节点对应的DN节点状态均为 'Normal'，且心跳正常。查询故障前 `dbe_perf.session_history` 或 `pg_log`，未发现大量 'connection to DN lost' 或 'timeout' 相关错误。同时，其他CN节点可以正常连接DN，排除了网络分区或DN集体故障导致CN连接中断的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因CN进程OOM及连接风暴导致不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "thread_pool_attr": "'16, 65535'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为 'Unavailable'。业务侧反馈所有应用无法连接到数据库，连接超时。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录运维平台，首先检查集群整体状态。使用 `cm_ctl query` 查看集群概览，发现一个CN节点状态为 'Down'，其所在分区的状态为 'No primary'。尝试通过gsql连接该CN的IP和端口，连接被拒绝。检查其他CN节点，发现连接正常但业务负载极高。",
+        "commands_run": [
+          "cm_ctl query",
+          "gsql -h <down_cn_ip> -p 25308 -d postgres -U omm -W '*****'",
+          "top -c -u omm"
+        ],
+        "findings": "CN节点 `cn1` 状态为Down，其所在分区无主节点。直接连接 `cn1` 失败。其他存活CN节点CPU和内存使用率均很高。",
+        "observed_obs": [
+          "OB-045",
+          "OB-042",
+          "OB-016"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-02",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-02 (通过磁盘空间检查排除)",
+          "A4-RC-03 (通过DN状态和网络连通性检查排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "登录故障CN节点 `cn1` 的宿主机。首先检查系统日志 `/var/log/messages`，发现关键信息：`'oom-killer: gaussdb process invoked oom-killer'` 和 `'Killed process <pid> (gaussdb)'`。确认OOM Killer杀死了CN进程。进一步分析，通过 `dbe_perf.session_history` 和 `pg_log` 回溯故障前瞬间，发现两个关键现象：1) 应用日志显示在故障前有批量任务启动，瞬间建立了上千个新连接；2) 同时有一个后台分析报表SQL正在执行，该SQL涉及大表关联和排序，历史执行时曾消耗大量内存。结合 `gs_ctl query -D $GAUSSDATA` 查看进程退出码和 `dmesg` 中的内存分配失败记录，最终确认根因。",
+        "commands_run": [
+          "grep -i oom /var/log/messages",
+          "tail -n 500 $GAUSSLOG/pg_log/postgresql-*.log | grep -E '(FATAL|ERROR).*memory'",
+          "gs_ctl query -D /gaussdb/data/dn1",
+          "dmesg | tail -50"
+        ],
+        "confirmed_rc": "A4-RC-01, B1-RC-10",
+        "evidence": "1) 系统日志明确记录OOM Killer杀死了gaussdb进程 (OB-019)。2) 应用日志和数据库会话历史显示故障前连接数暴增，远超正常水平。3) pg_log中在OOM前有该复杂查询申请大量work_mem的日志。4) 结合两个根因：连接风暴(B1-RC-10)消耗了大量基础内存，复杂查询(A4-RC-01)进一步榨干剩余内存，共同导致内存耗尽触发OOM。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急重启故障CN节点 `cn1`：`cm_ctl start -n cn1`。2. 重启后，集群选主成功，状态恢复。3. 与业务侧确认，临时调整应用连接池配置，限制最大连接数，并错峰执行批量任务。4. 对消耗内存大的报表SQL进行优化，增加索引，并考虑分批查询。5. 长期层面，评估并调整CN节点的物理内存规格，并设置数据库参数 `max_process_memory` 和 `work_mem` 进行更严格的限制，防止单个查询耗尽内存。",
+        "actions_taken": [
+          "cm_ctl start -n cn1",
+          "优化应用连接池配置",
+          "为报表SQL增加索引并改写",
+          "调整数据库内存相关参数"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

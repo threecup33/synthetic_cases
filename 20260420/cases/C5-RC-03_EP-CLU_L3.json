@@ -1,0 +1,167 @@
+{
+  "case_id": "C5-RC-03_EP-CLU_L3",
+  "rc_node": {
+    "id": "C5-RC-03",
+    "canonical_name": "业务查询返回超大结果集"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-03",
+        "type": "RC",
+        "canonical_name": "业务查询返回超大结果集",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-03",
+        "to": "OB-032",
+        "mechanism": "业务应用发起一个未加WHERE条件的SELECT * FROM huge_table查询，该表数据量巨大（如数亿行），查询结果集通过网络从数据库节点（DN）传输到客户端（CN），瞬间占满CN与DN之间的网络带宽。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络带宽被超大结果集查询持续占满，导致CN与DN之间用于心跳检测、数据同步等关键控制流的数据包在网络设备（交换机）的缓冲区中排队、延迟，最终因缓冲区溢出或超时而被丢弃，丢包率显著上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-039",
+        "mechanism": "集群管理器（CM）与各数据节点（DN）之间的心跳包因网络丢包而无法在规定时间内（如心跳超时时间）送达，导致多个DN的心跳连续超时，CM认为这些DN的网络连接不稳定或已失联。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "根据集群仲裁规则，当超过半数（或配置的多数派）的DN心跳连续超时后，集群管理器（CM）会将这些DN标记为下线状态，并更新集群状态视图。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "由于多数派DN被CM标记为下线，集群无法满足多数派在线的基本可用性要求，CM触发集群状态切换，将整个集群状态置为不可用（Unavailable），停止接受新的读写请求。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-01",
+      "wrong_herring_name": "大量数据复制/迁移占用带宽",
+      "supporting_obs": [
+        "OB-032",
+        "OB-033"
+      ],
+      "refutation_evidence": "排查时使用 `gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, query FROM pg_stat_activity WHERE query LIKE '%COPY%' OR query LIKE '%gs_dump%' OR application_name LIKE '%migrate%';\"` 未发现任何正在执行的数据复制或迁移任务。同时检查 `dbe_perf.session_stat_activity` 视图，也未发现长时间运行的批量数据操作会话。网络监控显示流量峰值与特定应用查询的发起时间完全吻合，而非持续性的数据迁移流量。"
+    }
+  ],
+  "narrative": {
+    "title": "超大结果集查询占满网络带宽导致GaussDB分布式集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "thread_pool_workers": "1024",
+        "wal_sender_timeout": "60s",
+        "heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警，显示生产GaussDB集群状态为“不可用”。所有业务应用连接数据库均报错“无法连接到服务器”。CM管理界面显示集群状态为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录CM管理节点，使用 `cm_ctl query -Cvid` 查看集群详细状态。发现3个DN（DN1, DN2, DN3）的状态为“Down”，CM日志显示检测到这些DN心跳超时。同时，网络监控显示CN节点与这3个DN所在物理机之间的网络带宽在告警前瞬间达到100%利用率，且丢包率激增。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "tail -100 /var/log/cm/cm_server.log",
+          "cat /proc/net/dev | grep eth0"
+        ],
+        "findings": "CM检测到DN1、DN2、DN3心跳超时并标记为下线。网络接口eth0在告警时刻的接收/发送字节数暴增，`ifconfig` 显示大量丢包（overruns, errors）。",
+        "observed_obs": [
+          "OB-039",
+          "OB-040",
+          "OB-032",
+          "OB-033"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01",
+          "C5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-01 (通过检查无活跃数据迁移任务和流量模式排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步分析网络流量激增的来源。由于集群已不可用，无法直接查询当前会话。检查历史监控和日志。从应用日志中发现，在告警发生前几秒，有一个数据分析平台发起了一个查询 `SELECT * FROM user_behavior_log`（该表约50亿行，未压缩前预估结果集超过500GB）。同时，检查CN节点的 `pg_log/postgresql-*.log`，发现大量与该查询相关的“发送数据”状态记录，且发送时间持续很长。结合网络流量峰值的时间点，确认该查询是导致网络带宽被瞬间占满的直接原因。",
+        "confirmed_rc": "C5-RC-03",
+        "evidence": "1. 应用日志明确记录了在T-5s时发起 `SELECT * FROM user_behavior_log` 查询。2. CN节点数据库日志（`pg_log/`）显示对应时间点有长时间“sending data”的会话。3. 网络流量监控图显示，流量峰值与查询发起时间完全吻合，且流量方向是从DN流向CN（结果集传输）。4. 排除其他可能（C5-RC-01）后，锁定根因为该无限制条件的全表扫描查询返回了超大结果集。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急措施：通过CM强制停止该问题查询对应的CN节点会话（需在部分恢复的节点上操作）。2. 网络恢复：等待超大结果集传输因连接中断而停止后，网络带宽逐渐释放，CM与DN的心跳恢复。3. 集群恢复：使用 `cm_ctl start -n <DN_ID>` 命令逐个启动被标记下线的DN，并等待CM重新仲裁，集群状态恢复为“Normal”。4. 根本解决：与开发团队沟通，为数据分析查询增加必要的WHERE条件、分页（LIMIT/OFFSET）或改为聚合查询，并审查所有类似的全表扫描SQL。在数据库层面，考虑设置 `max_result_size` 或通过资源池限制此类查询的资源使用。",
+        "actions_taken": [
+          "通过gsql连接到可用CN，执行 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%SELECT * FROM user_behavior_log%';`",
+          "cm_ctl start -n 1",
+          "cm_ctl start -n 2",
+          "cm_ctl start -n 3",
+          "cm_ctl query -Cvid 确认集群状态恢复",
+          "与业务方制定SQL开发规范并审核"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

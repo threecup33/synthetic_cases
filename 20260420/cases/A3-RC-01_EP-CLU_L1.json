@@ -1,0 +1,119 @@
+{
+  "case_id": "A3-RC-01_EP-CLU_L1",
+  "rc_node": {
+    "id": "A3-RC-01",
+    "canonical_name": "网络抖动致选主超时"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-01",
+        "type": "RC",
+        "canonical_name": "网络抖动致选主超时",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-01",
+        "to": "OB-039",
+        "mechanism": "数据中心核心交换机发生瞬时网络抖动，导致集群内多个DN节点之间的心跳包（通过CM组件维护）在短时间内连续丢失或延迟过高，触发了心跳超时机制。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "由于多个DN节点的心跳连续超时，集群管理器（CM）无法准确判断节点的存活状态，触发了选主流程。但在网络抖动环境下，选主节点间通信不稳定，导致选主流程反复启动、超时、重启，始终无法成功选举出主DN，最终集群进入不可用状态，拒绝所有读写请求。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络抖动导致DN选主超时，GaussDB集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "cmserver_heartbeat_timeout": "10s",
+        "cmserver_demote_delay_time": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出集群状态告警，显示GaussDB集群状态为“不可用”。业务应用反馈所有数据库连接均失败，报错“无法连接到服务器”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接集群CN节点，连接被拒绝。使用cm_ctl工具查询集群状态。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl check -B"
+        ],
+        "findings": "cm_ctl query 输出显示集群状态为“Unavailable”。cm_ctl check 显示多个DN节点状态异常，CM组件日志（/var/log/cm/cm_server.log）中频繁出现“heartbeat timeout from dn_xxxx”和“start leader election”的日志条目，但紧接着又出现“election timeout”的日志。",
+        "observed_obs": [
+          "OB-039",
+          "OB-044"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-03",
+          "A3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-03: CM配置错误致选主失败。检查cm_server.ini配置文件，参数与历史备份一致，且其他集群使用相同配置运行正常。",
+          "A3-RC-04: 脑裂致多节点同时竞选。检查CM仲裁日志，未发现同一时间段内出现多个节点宣称自己为主DN的冲突记录。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合CM日志中密集的心跳超时和选主超时记录，怀疑是底层网络问题。联系基础设施团队，并检查数据库服务器操作系统日志及网络监控。",
+        "confirmed_rc": "A3-RC-01",
+        "evidence": "1. 基础设施团队确认，在故障发生时间点，数据中心核心交换机有短暂的端口闪断告警记录，持续时间约2分钟，与CM日志中心跳超时开始的时间点吻合。2. 在数据库服务器上执行 `ping -c 100 <peer_dn_ip>` 并分析结果，发现存在少量但集中的高延迟（>500ms）和丢包，符合间歇性网络抖动的特征。3. CM日志显示，在网络抖动期间，三个DN节点的心跳均出现连续超时，触发CM启动选主，但选主消息同样因网络问题无法在超时（cmserver_heartbeat_timeout * N）内达成一致，导致选主循环失败，集群无法形成有效多数派，状态锁定为不可用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "待网络恢复稳定后，手动干预使集群恢复。",
+        "actions_taken": [
+          "1. 确认核心交换机状态已恢复正常，网络监控指标平稳。",
+          "2. 使用 cm_ctl stop 命令停止整个集群（包括所有DN、CN、CM）。",
+          "3. 使用 cm_ctl start 命令重新启动集群。启动过程中，CM基于持久化的元数据重新选举主DN，集群成功恢复为可用状态。",
+          "4. 建议基础设施团队对网络设备进行深度检查，并评估调整CM心跳超时参数（cmserver_heartbeat_timeout）的可行性，以增强对短暂抖动的容忍度。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

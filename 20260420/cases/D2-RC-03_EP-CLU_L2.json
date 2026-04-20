@@ -1,0 +1,130 @@
+{
+  "case_id": "D2-RC-03_EP-CLU_L2",
+  "rc_node": {
+    "id": "D2-RC-03",
+    "canonical_name": "XID wraparound未及时处理"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-03",
+        "type": "RC",
+        "canonical_name": "XID wraparound未及时处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-049",
+        "type": "OB",
+        "canonical_name": "XID age接近wraparound危险阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-03",
+        "to": "OB-049",
+        "mechanism": "由于长期未执行VACUUM FREEZE，数据库中的事务ID（XID）持续增长，导致最老事务的年龄（age）不断逼近或达到事务ID回卷（wraparound）的警告阈值（vacuum_freeze_warning_age）。"
+      },
+      {
+        "from": "OB-049",
+        "to": "OB-056",
+        "mechanism": "当XID age达到并超过事务ID回卷的危险阈值（vacuum_freeze_min_age）后，数据库为防止数据丢失，会强制进入紧急模式，拒绝所有新事务，并尝试执行紧急VACUUM。如果紧急VACUUM因资源不足或锁冲突无法快速完成，主DN进程会因无法分配新事务ID而主动退出，以防止数据损坏。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，主DN进程异常退出后，集群管理器（CM）会检测到该节点下线。由于该DN是数据分片的主节点，其异常退出导致该分片数据不可读写。如果该分片是关键数据分片或集群配置了强一致性要求，CM会判定整个集群进入不可用状态，以保护数据一致性。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式GaussDB集群因XID回卷紧急处理导致主DN退出，集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "vacuum_freeze_warning_age": "150000000",
+        "vacuum_freeze_min_age": "200000000",
+        "autovacuum_freeze_max_age": "200000000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台收到集群状态告警，显示集群状态为“不可用（Unavailable）”。通过gs_om工具查询集群状态，确认集群已进入不可用状态，所有业务连接均被拒绝。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录CM节点，使用cm_ctl查询集群详细状态。发现其中一个DN分片（dn_6001）状态为“Down”，其备DN状态正常但未自动升主。进一步查看该异常DN的日志文件（$GAUSSLOG/pg_log/dn_6001/postgresql-*.log）。",
+        "commands_run": [
+          "gs_om -t status --detail",
+          "cm_ctl query -Cvd",
+          "tail -100 $GAUSSLOG/pg_log/dn_6001/postgresql-*.log"
+        ],
+        "findings": "日志显示dn_6001进程在退出前打印了大量警告和错误日志，关键词包括“database must be vacuumed within”、“wraparound”、“preventing transaction ID wraparound”。进程最终以FATAL级别错误退出。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-04",
+          "D2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-04 (DN数据文件损坏)：检查日志未发现数据页checksum失败或文件I/O错误。",
+          "D2-RC-01 (硬件故障致数据页损坏)：检查操作系统日志（/var/log/messages）及存储SMART信息，未发现硬件错误报告。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "在确认非硬件或常规数据损坏后，聚焦于XID wraparound问题。尝试在备DN上通过gsql连接（只读模式），查询问题数据库的XID age情况。",
+        "confirmed_rc": "D2-RC-03",
+        "evidence": "执行查询 `SELECT datname, age(datfrozenxid) FROM pg_catalog.pg_database WHERE datname = '业务库名';`，结果显示age值已超过2亿，远高于autovacuum_freeze_max_age的配置值。同时检查pg_catalog.pg_class表，发现大量表的relfrozenxid age也非常高。结合主DN日志中关于紧急VACUUM和事务ID耗尽的FATAL错误，确认根因为XID age达到回卷危险阈值，触发数据库自我保护机制导致主DN退出。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先，通过CM将备DN强制提升为新的主DN（需确认备DN数据同步正常）。然后，在新的主DN上，对问题数据库执行紧急VACUUM FREEZE操作以降低XID age。最后，调整autovacuum相关参数并建立监控，防止问题复发。",
+        "actions_taken": [
+          "cm_ctl switchover -D /path/to/standby_dn_data_dir -R primary",
+          "gsql -d 业务库名 -p 端口 -c \"VACUUM FREEZE;\"",
+          "gs_guc reload -Z datanode -N all -I all -c \"autovacuum_freeze_max_age=180000000\"",
+          "设置监控项定期检查pg_database和pg_class中的XID age"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

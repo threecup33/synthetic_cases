@@ -1,0 +1,118 @@
+{
+  "case_id": "D3-RC-02_EP-QRY_L1",
+  "rc_node": {
+    "id": "D3-RC-02",
+    "canonical_name": "目标对象被删除（表/序列/函数）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-02",
+        "type": "RC",
+        "canonical_name": "目标对象被删除（表/序列/函数）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-02",
+        "to": "OB-005",
+        "mechanism": "一个关键的业务表在业务高峰前被运维人员误删除。当应用尝试对该表执行查询时，由于表对象不存在，数据库内部需要处理对象缺失的异常状态，并尝试获取相关系统目录的锁以确认对象状态，这个过程可能导致查询进程在内部等待锁或进行复杂的异常处理，从而长时间处于‘running’状态但无实际进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量应用查询因等待不存在的表而长时间卡住，无法返回结果。这些查询持续占用数据库连接和线程资源，导致应用端感知的查询响应时间（从发送请求到收到响应）急剧升高，最终触发应用超时告警和用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务高峰查询超时，根因为核心业务表被误删除",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "statement_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午业务高峰时段，监控系统触发大量应用查询超时告警。DBA收到用户投诉，称核心交易页面加载缓慢或报错。通过监控面板观察到数据库整体查询响应时间（P99）从平时的50ms飙升至超过30秒。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，使用gsql连接数据库，检查当前活动会话。发现大量会话状态为‘active’，但执行时间（query_start）已远超正常范围，且查询语句都涉及同一张核心业务表‘t_order’。尝试手动执行一个简单查询（SELECT count(*) FROM t_order;），该命令也长时间挂起，无返回结果。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT pid, usename, application_name, state, query_start, now()-query_start as duration, query FROM pg_stat_activity WHERE state='active' AND query LIKE '%t_order%' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT count(*) FROM t_order;\""
+        ],
+        "findings": "发现超过50个会话正在执行对‘t_order’表的查询，且执行时间均已超过20秒，状态为‘active’。手动执行的count查询也卡住。初步怀疑是表锁或资源争抢。",
+        "observed_obs": [
+          "OB-005",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (等待行锁被其他事务阻塞)：检查pg_locks视图，未发现对t_order表上存在长时间的AccessExclusiveLock或ShareLock。",
+          "B3-RC-01 (长事务未及时提交持锁)：检查长时间运行的事务（SELECT * FROM pg_stat_activity WHERE state='idle in transaction'），未发现持有该表锁的闲置事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "排除锁争抢后，DBA怀疑表本身可能有问题。尝试检查表定义，发现命令报错，提示表不存在。进一步查询系统目录确认。",
+        "confirmed_rc": "D3-RC-02",
+        "evidence": "执行命令 `gsql -d postgres -p 5432 -c \"\\d t_order\"` 返回错误 'relation \"t_order\" does not exist'。执行 `SELECT schemaname, tablename FROM pg_tables WHERE tablename = 't_order';` 返回空结果。确认表‘t_order’已在数据库中被删除。与运维团队核实，确认在凌晨的维护窗口中，一个自动化脚本因路径错误误删了生产环境的‘t_order’表，而非测试环境。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即终止所有卡住的查询会话，避免资源持续占用。从最近的物理备份中恢复‘t_order’表。恢复后，应用查询立即恢复正常。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%t_order%' AND state='active';` 终止相关会话。",
+          "使用gs_restore工具，从昨日凌晨的gs_basebackup全量备份中，仅恢复‘t_order’表的结构和数据。",
+          "通知应用团队验证业务功能。",
+          "修订运维自动化脚本，增加环境检查和确认环节，防止误操作。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

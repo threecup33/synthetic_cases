@@ -1,0 +1,125 @@
+{
+  "case_id": "B1-RC-03_EP-DIO_L1",
+  "rc_node": {
+    "id": "B1-RC-03",
+    "canonical_name": "autovacuum被禁用或配置不当"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum被禁用或配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-03",
+        "to": "OB-007",
+        "mechanism": "autovacuum进程被全局禁用（autovacuum=off），导致表上的死元组（dead tuples）无法被自动清理，随着业务持续更新/删除，死元组比例持续累积，远超正常阈值。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-028",
+        "mechanism": "高比例的死元组导致表膨胀，查询需要扫描更多的物理数据页（包含大量无效的死元组）。同时，由于autovacuum未运行，清理工作只能由后续的查询在访问时触发惰性清理（lazy vacuum），这带来了大量额外的I/O负载，导致磁盘await指标持续高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因autovacuum全局禁用导致表膨胀与I/O等待激增",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "off",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘I/O等待率（await）持续超过50ms的告警，对应数据库主节点。同时，业务侧反馈多个核心查询的响应时间（RT）出现明显抖动和升高。",
+        "observed_obs": [
+          "OB-028",
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录主库，首先使用iostat确认磁盘await指标确实持续偏高。然后通过gsql连接数据库，检查当前活跃会话和I/O相关的系统视图。",
+        "commands_run": [
+          "iostat -x 1",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat_activity WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, round(n_dead_tup::numeric/(n_live_tup+n_dead_tup), 4) as dead_ratio FROM pg_stat_user_tables WHERE n_live_tup > 0 ORDER BY dead_ratio DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SHOW autovacuum;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, last_autovacuum FROM pg_stat_user_tables WHERE relname = 'core_order_table';\""
+        ],
+        "findings": "1. iostat显示磁盘await在70-120ms区间波动。2. session_stat_activity显示多个查询处于‘active’状态，等待类型多为‘DataFileRead’。3. 关键业务表`core_order_table`的死元组比例（dead_ratio）高达0.65（即65%），且`last_autovacuum`列为空。4. 全局参数`autovacuum`的值为‘off’。",
+        "observed_obs": [
+          "OB-007",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-02",
+          "B1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01 (随机读负载突增)：检查业务日志，未发现新的查询模式或批量数据导出操作，排除了负载突增。",
+          "C4-RC-02 (checkpoint致I/O突发)：检查pg_stat_bgwriter，checkpoint写入频率和数量在正常范围，且告警是持续性的，非周期性抖动，排除checkpoint影响。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "结合高死元组比例、缺失的autovacuum记录以及全局autovacuum参数为off的发现，确认根因。进一步检查postgresql.conf配置文件，确认autovacuum参数被显式设置为off。",
+        "confirmed_rc": "B1-RC-03",
+        "evidence": "1. `SHOW autovacuum;`返回结果为‘off’。2. 关键业务表死元组比例严重超标（65%），且`last_autovacuum`为空，证明长期未进行自动清理。3. 在`$GAUSSHOME/data/postgresql.conf`中找到配置行`autovacuum = off`。该配置导致死元组堆积，引发表膨胀和查询时的额外清理I/O，是磁盘高等待的直接根源。"
+      },
+      {
+        "phase": "resolution",
+        "description": "在业务低峰期，动态启用autovacuum并针对膨胀严重的表执行手动VACUUM ANALYZE，随后观察系统指标。",
+        "actions_taken": [
+          "使用gsql执行：`ALTER SYSTEM SET autovacuum TO on;`",
+          "执行`SELECT pg_reload_conf();`使动态参数生效。",
+          "对`core_order_table`执行手动清理和统计信息收集：`VACUUM (VERBOSE, ANALYZE) core_order_table;`",
+          "将`postgresql.conf`中的`autovacuum = off`修改为`autovacuum = on`，并重启数据库实例以持久化配置（在后续维护窗口进行）。",
+          "增加对表死元组比例的定期监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

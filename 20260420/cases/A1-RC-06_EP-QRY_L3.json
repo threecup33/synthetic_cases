@@ -1,0 +1,184 @@
+{
+  "case_id": "A1-RC-06_EP-QRY_L3",
+  "rc_node": {
+    "id": "A1-RC-06",
+    "canonical_name": "shared_buffers与work_mem静态配置超物理内存上限"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-06",
+        "type": "RC",
+        "canonical_name": "shared_buffers与work_mem静态配置超物理内存上限",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-06",
+        "to": "OB-019",
+        "mechanism": "数据库启动时，shared_buffers和work_mem的静态配置值总和超过了物理内存上限，导致数据库进程在初始化内存池时即申请大量内存，触发操作系统的OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer强制终止了主DN的gaussdb进程，导致该数据节点进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-039",
+        "mechanism": "主DN进程退出后，集群管理器（CM）无法收到该DN的心跳，导致连续心跳超时。在分布式架构中，多个DN（构成多数派）因相同配置问题相继被OOM Killer终止，从而出现多个DN心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "由于多数派DN（超过半数）心跳超时并下线，集群无法维持法定多数（quorum），根据分布式一致性协议（如Paxos），集群整体进入不可用状态，拒绝所有读写请求。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-004",
+        "mechanism": "集群进入不可用状态后，客户端发起的查询请求要么被直接拒绝，要么在CN节点等待DN响应时超时，从应用视角观察到的现象就是查询响应时间异常升高或完全失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-019",
+        "OB-056"
+      ],
+      "refutation_evidence": "通过检查系统日志（/var/log/messages）发现OOM Killer触发时间点与数据库服务启动时间点完全吻合，而非业务高峰时段。同时，查询dbe_perf.session_memory和dbe_perf.session_stat视图，在故障发生前并无活跃会话内存使用量激增的记录。这表明内存耗尽发生在进程启动初始化阶段，而非运行时工作负载导致。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因内存参数静态配置过高触发OOM导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "4GB",
+        "max_connections": "100"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午业务高峰时段，监控系统告警显示核心业务接口平均响应时间从50ms飙升至5秒以上，大量请求超时。DBA接到应用团队投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试连接数据库进行初步检查。使用gsql连接CN节点，发现连接缓慢但最终成功。执行简单查询`SELECT 1;`也异常缓慢。检查集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pgxc_node;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "pgxc_node显示所有DN节点状态为'unknown'。cm_ctl查询显示集群状态为'Unavailable'，且DN1、DN2、DN3的状态均为'Down'。",
+        "observed_obs": [
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联) 被初步排除，因为登录各物理服务器网络连通性测试正常，且CM与DN部署在同一节点，本地心跳也应失败。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录到其中一个DN节点（DN1）进行检查。首先查看数据库进程和日志。",
+        "commands_run": [
+          "ps aux | grep gaussdb",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "sudo journalctl -k --since \"10 minutes ago\" | grep -i kill"
+        ],
+        "findings": "gaussdb进程不存在。数据库日志最后显示正在启动。操作系统内核日志（journalctl）显示在数据库启动时间点有OOM Killer记录，杀死了gaussdb进程，原因是`out of memory`。这提示了内存问题。同时，另外两个DN节点（DN2, DN3）的检查结果完全相同。",
+        "observed_obs": [
+          "OB-019",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "基于三个DN同时被OOM Killer杀死这一现象，DBA怀疑是静态配置问题。检查数据库参数配置文件，并与服务器物理内存进行对比。",
+        "commands_run": [
+          "free -h",
+          "cat /gaussdb/data/dn1/postgresql.conf | grep -E \"shared_buffers|work_mem|max_connections\""
+        ],
+        "confirmed_rc": "A1-RC-06",
+        "evidence": "服务器物理内存为48GB。配置文件显示`shared_buffers = 32GB`，`work_mem = 4GB`，`max_connections = 100`。进行理论计算：单个连接在极端情况下可能占用 work_mem，但更关键的是shared_buffers是启动时预分配。32GB的shared_buffers加上其他进程开销（WAL buffer, lock space等）已接近物理内存。当三个DN节点同时启动时，每个节点都试图分配32GB共享内存，严重挤占操作系统和其他进程内存，直接触发OOM Killer。此配置在测试环境（内存更大）可行，但错误部署到生产环境（内存较小）导致启动即崩溃。"
+      },
+      {
+        "phase": "resolution",
+        "description": "调整内存参数配置，并重启集群。",
+        "actions_taken": [
+          "1. 计算可用内存，将`shared_buffers`调整为16GB，`work_mem`调整为256MB。",
+          "2. 使用`gs_guc reload`命令动态调整参数（对于shared_buffers需重启生效）。",
+          "3. 使用`cm_ctl start`命令重新启动整个集群。",
+          "4. 验证集群状态和业务查询恢复正常。",
+          "5. 建立配置变更检查和审核流程，防止类似问题。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

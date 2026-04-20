@@ -1,0 +1,161 @@
+{
+  "case_id": "B1-RC-13_EP-CPU_L3",
+  "rc_node": {
+    "id": "B1-RC-13",
+    "canonical_name": "绑定变量偏斜（bind peeking）"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-13",
+        "type": "RC",
+        "canonical_name": "绑定变量偏斜（bind peeking）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-13",
+        "to": "OB-003",
+        "mechanism": "绑定变量偏斜导致优化器基于首次传入的变量值（例如，一个高选择性的值）生成了一个索引扫描计划，并被缓存。当后续传入低选择性的变量值时，缓存的计划不再高效，但依然被复用。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "对于低选择性的查询条件，缓存的索引扫描计划效率极低，优化器在特定条件下（如统计信息未更新或成本估算偏差）可能选择退化为全表扫描，或者索引扫描后需要回表大量数据，其效果等同于全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要顺序读取大量数据页，导致单个查询的响应时间从毫秒级骤增至秒级甚至分钟级。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-018",
+        "mechanism": "大量并发执行的慢查询（全表扫描）长时间处于active状态，无法快速完成，导致pg_stat_activity中积压了大量正在运行的会话。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量并发的全表扫描操作需要CPU资源进行数据页的解码、谓词过滤和结果集组装，导致数据库进程的CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到数据库，检查了相关表的索引定义：`\\d+ sales_orders`。发现查询条件列`customer_id`和`order_date`上存在复合索引`idx_customer_order`。进一步使用`EXPLAIN ANALYZE SELECT * FROM sales_orders WHERE customer_id = $1 AND order_date > $2;`（传入一个典型的高选择性值）验证，执行计划明确显示使用了该索引（Index Scan using idx_customer_order），且代价很低。这排除了缺少索引的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "因绑定变量偏斜导致关键交易查询全表扫描引发CPU饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "enable_auto_analyze": "on",
+        "plan_cache_mode": "auto",
+        "enable_opfusion": "off"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续10分钟。同时，业务侧反馈核心交易接口响应缓慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先使用top命令确认是gaussdb进程导致CPU高。随后通过gsql连接数据库，检查当前活动会话。",
+        "commands_run": [
+          "top -c -p `pidof gaussdb`",
+          "gsql -d postgres -c \"SELECT datid, pid, usename, application_name, state, query FROM pg_stat_activity WHERE state='active' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_event != 'None';\""
+        ],
+        "findings": "发现大量活跃会话（约50个）都在执行同一条SQL：`SELECT * FROM sales_orders WHERE customer_id = $1 AND order_date > $2;`，状态为‘active’，且已运行数秒至数十秒。等待事件视图未显示明显的锁或I/O等待。",
+        "observed_obs": [
+          "OB-018",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-13"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01：检查表索引后确认相关索引存在，且对高选择性值执行计划正确。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析该SQL的执行计划缓存问题。对比不同参数值下的执行计划。",
+        "confirmed_rc": "B1-RC-13",
+        "evidence": "1. 查询计划缓存：`SELECT query, planid, query_plan FROM dbe_perf.plan_cache WHERE query LIKE '%sales_orders%customer_id%';` 发现该语句只有一个缓存计划。\n2. 获取该计划：`EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM sales_orders WHERE customer_id = 1001 AND order_date > '2024-01-01';` (1001是高活跃客户，订单很少) 显示为高效的`Index Scan using idx_customer_order`。\n3. 模拟问题参数执行：`EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM sales_orders WHERE customer_id = 0 AND order_date > '2024-01-01';` (customer_id=0是一个特殊值，代表‘测试客户’，历史订单量极大，占全表30%)。结果显示执行计划依然使用了`idx_customer_order`，但实际执行时间很长，`Buffers: shared hit=XX read=大量`，且`Rows Removed by Filter: 0` 表明索引选择度极低，几乎读取了所有索引项并回表，实质是低效的索引扫描（效果类全表扫描）。\n4. 根本原因：该语句使用绑定变量，首次执行时传入的是高选择性的customer_id=1001，优化器进行bind peeking后生成了索引扫描计划并缓存。当后续传入低选择性的customer_id=0时，缓存的计划被直接复用，导致性能灾难。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时规避与长期解决方案",
+        "actions_taken": [
+          "1. 临时措施：在业务高峰期，对受影响的会话执行 `DISCARD PLANS;` 清空当前数据库连接的计划缓存，强制下次执行时重新生成计划。",
+          "2. 应用层优化：建议开发修改逻辑，将 customer_id=0 的查询拆分为独立语句或使用Hint（如 `/*+ no plan_cache */`）绕过计划缓存。",
+          "3. 参数评估：评估设置 `plan_cache_mode` 为 `force_generic_plan` 或使用 `custom_plan` 模式的可行性，以应对数据偏斜严重的场景。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

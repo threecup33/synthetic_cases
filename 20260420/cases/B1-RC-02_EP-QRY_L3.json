@@ -1,0 +1,181 @@
+{
+  "case_id": "B1-RC-02_EP-QRY_L3",
+  "rc_node": {
+    "id": "B1-RC-02",
+    "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-02",
+        "type": "RC",
+        "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-02",
+        "to": "OB-006",
+        "mechanism": "autoanalyze被禁用或阈值过高，导致数据库无法自动更新表的统计信息，使得pg_stat_all_tables.last_analyze时间戳远早于当前时间，统计信息严重过时。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-003",
+        "mechanism": "优化器基于过时、不准确的统计信息（如行数、数据分布）进行代价估算，导致生成了与数据现状不匹配的执行计划，例如错误地选择了全表扫描而非索引扫描。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "执行计划突变，导致原本应走索引的范围查询或点查询，错误地选择了对全表进行顺序扫描，访问大量数据页。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "全表扫描需要从磁盘读取大量数据页，产生大量随机I/O请求，导致磁盘I/O队列堆积，await时间（平均I/O等待时间）持续升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "高磁盘I/O等待时间直接增加了每个查询的物理I/O延迟，导致查询的整体响应时间（包括CPU时间和I/O等待时间）异常升高，用户感知变慢。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA通过gsql连接数据库，使用`\\d+`命令检查了慢查询涉及的核心表，确认相关查询字段上已存在B-tree索引。进一步使用`EXPLAIN (ANALYZE, BUFFERS)`执行原查询，发现执行计划中确实显示了索引的存在，但优化器估算使用索引的代价过高而选择了全表扫描，这指向了统计信息问题而非索引缺失。"
+    }
+  ],
+  "narrative": {
+    "title": "因autoanalyze阈值过高导致统计信息过时，引发全表扫描与查询性能退化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_analyze_threshold": "100000",
+        "autovacuum_analyze_scale_factor": "1.0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警及用户投诉，称核心交易系统的多个报表查询响应时间从平时的秒级骤增至分钟级，部分查询超时。通过gsql连接到主库，查询`dbe_perf.session_history`或`pg_stat_activity`，观察到多个长时间运行的SELECT语句。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA开始系统性排查。首先，抓取一个典型慢查询的SQL文本，使用`EXPLAIN (ANALYZE, BUFFERS)`分析其执行计划。发现计划中出现了全表扫描（Seq Scan），且估算的行数与实际返回行数差异巨大（估算几千行，实际返回数百万行）。这首先让人怀疑是否缺少索引（B1-RC-01）。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT query, state, now()-query_start as duration FROM pg_stat_activity WHERE state='active' AND query NOT LIKE '%pg_stat_activity%' ORDER BY duration DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM order_detail WHERE create_date > '2024-01-01' AND region = 'EAST';\"",
+          "gsql -d postgres -c \"\\d+ order_detail\""
+        ],
+        "findings": "1. 存在多个活跃的慢查询。2. 关键查询的执行计划显示为`Seq Scan on order_detail`，且`Rows Removed by Filter`很高。3. 确认`order_detail`表的`create_date`和`region`字段上均存在复合索引。",
+        "observed_obs": [
+          "OB-001",
+          "OB-003"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (通过检查表定义确认索引存在，且执行计划显示优化器评估了索引但未使用，指向代价估算问题)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+30m",
+        "description": "排除索引缺失后，DBA怀疑是统计信息问题。检查系统I/O状态和表统计信息。使用`iostat -x 1`发现数据库数据盘`await`指标持续在100ms以上，表明I/O繁忙。接着检查问题表的统计信息最后更新时间。",
+        "commands_run": [
+          "iostat -x 1",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autoanalyze, last_analyze FROM pg_stat_all_tables WHERE relname = 'order_detail';\"",
+          "gsql -d postgres -c \"SHOW autovacuum_analyze_threshold; SHOW autovacuum_analyze_scale_factor;\""
+        ],
+        "findings": "1. 磁盘`await`指标异常高，与全表扫描现象吻合。2. `order_detail`表的`last_analyze`时间是一周前，而该表每日新增约50万行。3. `autovacuum_analyze_threshold`为100000，`autovacuum_analyze_scale_factor`为1.0。这意味着只有当表的变化行数超过`100000 + 1.0 * 表大小`时才会触发autoanalyze。对于已很大的表，这个阈值极高，导致近期的大量数据插入未触发统计信息更新。",
+        "observed_obs": [
+          "OB-006",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-02",
+          "B1-RC-11"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "综合所有证据，确认根因。过高的`autovacuum_analyze_scale_factor`配置，使得autoanalyze触发条件过于苛刻，在表数据量快速增长期间，统计信息更新严重滞后。",
+        "confirmed_rc": "B1-RC-02",
+        "evidence": "关键证据链：1. 表`last_analyze`时间严重滞后于数据变更时间（OB-006）。2. 执行计划因过时统计信息而发生突变，错误选择全表扫描（OB-003）。3. 全表扫描导致磁盘I/O负载激增（OB-028）。4. 最终表现为查询响应时间飙升（OB-004）。配置参数`autovacuum_analyze_scale_factor=1.0`是导致统计信息无法及时更新的直接原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时修复与长期优化。",
+        "actions_taken": [
+          "1. 立即对`order_detail`及相关大表执行手动ANALYZE：`gsql -d postgres -c 'ANALYZE VERBOSE order_detail;'`。",
+          "2. 优化autoanalyze配置，降低触发阈值和比例因子，例如在`postgresql.conf`中设置：`autovacuum_analyze_scale_factor = 0.05` 和 `autovacuum_analyze_threshold = 50000`，并执行`gs_ctl reload`使配置生效。",
+          "3. 考虑对大表设置基于表级别的、更激进的analyze参数。",
+          "4. 监控`pg_stat_all_tables`中`last_autoanalyze`的时间，确保统计信息及时性。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

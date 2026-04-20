@@ -1,0 +1,164 @@
+{
+  "case_id": "E3-RC-02_EP-MEM_L3",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-039",
+        "mechanism": "DBA在备DN节点执行`gs_basebackup`进行物理备份时，网络突发中断，导致该节点与集群管理器（CM）及其他DN节点之间的心跳包无法送达，CM连续检测到心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM（`cm_ctl`）在连续多个心跳周期内未收到备DN的响应，根据集群仲裁规则，判定该备DN节点已故障下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "由于一个备DN被判定下线，集群可用副本数减少，但主DN仍存活，集群自动进入降级运行状态，以保护数据一致性，此时部分数据分片的副本数可能不满足高可用要求。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-018",
+        "mechanism": "集群降级状态触发业务监控告警，应用运维人员尝试通过管理平台批量执行状态检查SQL，这些查询因网络问题部分超时但未释放连接，同时新的检查请求持续涌入，导致`pg_stat_activity`中积累大量`active`状态的查询会话。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-019",
+        "mechanism": "每个`active`的数据库连接（gsql会话）都会占用一定的内存（如排序、缓存）。短时间内大量连接堆积，导致数据库进程总内存占用急剧攀升，最终触发操作系统OOM Killer，选择并终止占用内存较大的数据库子进程以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E3-RC-01",
+      "wrong_rc_name": "前置环境条件检查未通过",
+      "supporting_obs": [
+        "OB-040",
+        "OB-043"
+      ],
+      "refutation_evidence": "DBA检查了运维操作（`gs_basebackup`）开始前的日志。在`$GAUSSLOG/pg_log/postgresql-*.log`中，备份启动时刻的日志显示`starting base backup`，并无`WARNING`或`ERROR`提示磁盘空间、权限等前置条件失败。同时，使用`df -h`和`ls -ld`命令验证了备份目标路径的磁盘空间和权限，均正常。因此，运维操作本身已启动，并非在环境检查阶段失败。"
+    }
+  ],
+  "narrative": {
+    "title": "网络中断触发备份节点失联，连锁反应致集群降级与OOM",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台连续告警：1）主机内存使用率超过95%，swap使用率快速上升；2）随后告警显示数据库节点`dn_6002`有进程被OOM Killer终止。DBA登录服务器，在`/var/log/messages`中确认存在`\"Out of memory: Killed process <pid> (gaussdb)\"`的日志条目。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先排查数据库内存使用情况。使用`gsql`连接CN，查询`dbe_perf.session_memory`和`pg_stat_activity`，发现大量来自同一管理IP的`active`查询，内容为`SELECT count(*) FROM pg_tables`等简单检查语句，且状态持续数分钟未变。同时，`cm_ctl query`命令显示集群状态为`Degraded`，节点`dn_6002`状态为`Down`。",
+        "commands_run": [
+          "tail -100 /var/log/messages | grep -i oom",
+          "gsql -d postgres -c \"SELECT count(*), state, client_addr FROM pg_stat_activity GROUP BY state, client_addr;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "1. OOM Killer确实杀死了gaussdb进程。2. 存在大量来自管理网段的`active`会话。3. 集群处于降级状态，备DN `dn_6002`已下线。",
+        "observed_obs": [
+          "OB-018",
+          "OB-040",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "E3-RC-01",
+          "E3-RC-02",
+          "A1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-05 (DN进程内存泄漏累积)：被排除，因为`dn_6002`是备节点，负载很低，且OOM发生在主CN节点，与备DN的内存泄漏关联性弱。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA登录故障备DN `dn_6002`进行检查。发现`gaussdb`进程已重启，查看其`pg_log`发现重启前最后一条日志是`\"base backup completed\"`，但紧接着是大量`\"could not receive data from client: Connection reset by peer\"`和CM的心跳超时警告。检查系统网络日志`/var/log/messages`，发现在备份开始后不久，该节点所在机架的网络交换机端口有`\"link flapped\"`记录。同时，管理平台日志显示，在集群状态变为`Degraded`后，平台自动发起了一轮对所有数据库节点的批量健康检查（大量并发查询）。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 网络交换机日志证实了在特定时间点发生了网络端口抖动/中断。2. 数据库日志显示，网络中断发生在`gs_basebackup`命令执行过程中，导致该DN与CM及主DN的心跳中断。3. 时间线吻合：网络中断 -> CM心跳超时（OB-039） -> DN被标记下线（OB-040） -> 集群降级（OB-043） -> 管理平台触发海量健康检查（OB-018） -> CN节点内存耗尽触发OOM（OB-019）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 立即联系网络团队修复交换机端口不稳定问题。2. 在管理平台中，将集群状态告警与自动执行的批量健康检查脚本解耦，改为仅发送告警通知，由人工介入确认。3. 优化健康检查逻辑，使用连接池并设置合理的查询超时（`statement_timeout`）。4. 待网络稳定后，通过`cm_ctl start -n dn_6002`命令重新启动该备DN，使其重新加入集群并同步数据。",
+        "actions_taken": [
+          "修复底层网络硬件故障",
+          "修改管理平台告警联动策略，禁用自动批量健康检查",
+          "为管理查询设置`set statement_timeout='10s'`",
+          "使用`cm_ctl start`恢复下线节点"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

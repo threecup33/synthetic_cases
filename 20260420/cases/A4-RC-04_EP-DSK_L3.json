@@ -1,0 +1,162 @@
+{
+  "case_id": "A4-RC-04_EP-DSK_L3",
+  "rc_node": {
+    "id": "A4-RC-04",
+    "canonical_name": "CN配置参数错误"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-04",
+        "type": "RC",
+        "canonical_name": "CN配置参数错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-04",
+        "to": "OB-025",
+        "mechanism": "CN节点的`wal_keep_segments`参数被误配置为极大值（如100000），导致CN节点上产生的WAL日志文件在归档或复制到备库之前，会长时间保留在pg_xlog/pg_wal目录下，无法被及时清理，造成该目录空间持续增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-027",
+        "mechanism": "WAL日志是数据库物理存储的一部分，其目录的异常增长直接导致通过`pg_database_size()`函数查询到的数据库总大小（包含WAL）出现突增。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-004",
+        "mechanism": "磁盘空间被WAL日志大量占用，导致数据库进行读写操作时，可用的I/O带宽和IOPS减少，同时可能触发文件系统层面的空间紧张处理机制，使得所有依赖磁盘I/O的查询响应时间普遍升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "随着磁盘空间进一步耗尽，I/O等待队列急剧增长，一些需要大量临时文件或频繁读写数据页的复杂查询（如大表Join、排序）会长时间卡在I/O等待状态，在`pg_stat_activity`中显示为长时间running但无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-024",
+        "mechanism": "大量查询因I/O问题挂起，业务感知为系统缓慢或不可用，但根本的、用户可见的表象是监控系统发出的磁盘使用率超过阈值（如95%）的告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-01",
+      "wrong_rc_name": "CN进程OOM崩溃",
+      "supporting_obs": [
+        "OB-004",
+        "OB-005"
+      ],
+      "refutation_evidence": "DBA通过`gsql`连接CN，执行`SELECT * FROM dbe_perf.session_stat WHERE sessid = pg_backend_pid();` 检查当前会话内存使用，并检查`/var/log/messages`及`dmesg`，均未发现OOM Killer杀死GaussDB进程的记录。同时，`top`命令显示`gaussdb`进程内存占用（RES）稳定，并未出现持续暴涨后骤降的OOM典型模式。因此排除OOM崩溃导致性能问题的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "CN节点wal_keep_segments误配致WAL堆积与磁盘空间告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "wal_keep_segments": "100000",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示集群中一个CN节点的数据盘使用率在2小时内从70%快速上升至96%，超过预设的90%阈值。告警信息包含节点IP和挂载点路径。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录告警CN节点，首先使用`df -h`确认磁盘使用率告警属实。随后检查数据库进程状态和日志，试图定位空间占用源。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "ps aux | grep gaussdb",
+          "tail -100 /gaussdb/data/pg_log/postgresql-*.log"
+        ],
+        "findings": "数据库进程运行正常，日志中无致命错误。但发现近期有大量`LOG: archive command failed`的警告，不过归档失败在备库正常时通常不会立即导致空间问题。使用`du -sh /gaussdb/data/*`发现`pg_xlog`目录异常巨大，占用了超过200GB空间。同时，业务方反馈连接该CN的应用程序出现大量查询超时。",
+        "observed_obs": [
+          "OB-025",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (通过检查系统日志和进程内存状态排除OOM)",
+          "C3-RC-01 (归档失败确实存在，但通常WAL会在复制后被清理，怀疑有其它原因阻止了清理)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "深入调查WAL堆积的原因。检查WAL保留策略相关的配置参数，并与正常CN节点进行对比。",
+        "confirmed_rc": "A4-RC-04",
+        "evidence": "通过`gsql`连接该CN，执行`SHOW wal_keep_segments;`，显示结果为`100000`。而集群中其他正常CN节点的该参数值为`1024`。`wal_keep_segments`参数指定为备库保留的WAL段文件的最小数量。设置为极值100000意味着CN需要保留约3TB的WAL日志（假设每个段16MB），这远超磁盘容量。进一步查询`SELECT * FROM pg_stat_replication;`发现备库复制正常，但WAL发送位置（sent_lsn）远早于当前WAL写入位置（write_lsn），由于`wal_keep_segments`的限制，即使复制位置之后的WAL也无法被删除，导致`pg_xlog`目录持续膨胀直至占满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正错误配置，并清理积压的WAL日志以释放磁盘空间。",
+        "actions_taken": [
+          "1. 在业务低峰期，通过`gsql`执行`ALTER SYSTEM SET wal_keep_segments TO 1024;` 并`SELECT pg_reload_conf();` 动态修改参数。",
+          "2. 由于磁盘已近满，手动执行`pg_switch_wal()`切换WAL段，并观察旧的WAL文件是否被清理。发现清理缓慢，因为文件系统删除大文件也需要I/O。",
+          "3. 为快速释放空间，在确认备库同步位置后，使用`gs_ctl`工具指定保留点清理更早的WAL：`gs_ctl -D /gaussdb/data cleanup -m immediate`。",
+          "4. 监控磁盘空间释放情况，并验证业务查询性能恢复正常。事后复盘，该错误配置源于一次批量参数推送时的笔误。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

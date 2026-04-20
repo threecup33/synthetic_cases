@@ -1,0 +1,135 @@
+{
+  "case_id": "A6-RC-03_EP-CLU_L2",
+  "rc_node": {
+    "id": "A6-RC-03",
+    "canonical_name": "内核bug致进程卡在系统调用"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-03",
+        "type": "RC",
+        "canonical_name": "内核bug致进程卡在系统调用",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-047",
+        "type": "OB",
+        "canonical_name": "strace显示进程卡在系统调用",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-03",
+        "to": "OB-047",
+        "mechanism": "数据库内核在处理特定类型的WAL日志回放时，由于一个罕见的并发条件触发了内核bug，导致备DN的WAL回放进程（walsender或startup进程）在执行某个文件系统相关的系统调用（如fdatasync）时陷入无限等待，进程状态变为D（不可中断睡眠），无法响应任何信号或心跳。"
+      },
+      {
+        "from": "OB-047",
+        "to": "OB-040",
+        "mechanism": "备DN的WAL回放进程卡死后，该DN无法继续回放主DN发送的WAL日志，导致其数据状态停滞。集群管理器（CM）通过定期向各DN发送心跳进行健康检查。由于卡死的进程占用了关键资源或导致DN内部状态异常，CM发送的心跳请求无法得到正常响应，连续多次超时后，CM判定该DN已下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式部署（一主两备）中，CM检测到一个备DN下线。由于集群配置了多数派存活策略（例如，要求至少2个DN在线），单个DN下线后，剩余在线的DN数量（1主1备）仍满足多数派要求，集群本应降级运行。然而，由于内核bug的连锁影响，主DN在处理与故障备DN相关的某些内部清理或状态同步时也遇到了问题，导致主DN的对外服务能力受损，最终CM将整个集群状态标记为不可用（Unavailable），拒绝所有新的客户端连接和查询。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "内核bug致备DN回放进程卡死触发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "500",
+        "wal_receiver_timeout": "60s",
+        "cmserver_heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。业务应用大量报错，提示数据库连接被拒绝。通过gsql尝试连接任意CN节点均失败。",
+        "observed_obs": [
+          "OB-041",
+          "OB-042"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到集群管理节点，使用cm_ctl查询集群状态。发现一个备DN（dn_6002）状态为Down，主DN（dn_6001）状态为Unknown，另一个备DN（dn_6003）状态为Normal。集群整体状态为Unavailable。尝试通过cm_ctl start命令启动故障DN失败。登录到故障DN所在主机，检查GaussDB进程，发现postgres主进程存在，但使用gsql连接本地端口超时。检查pg_log日志，发现最后有大量心跳超时和WAL接收/回放相关的警告，但无进程崩溃记录。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "ps aux | grep gaussdb",
+          "gsql -p 15400 -d postgres -c \"select 1;\"",
+          "tail -100 /gaussdb/data/dn_6002/pg_log/postgresql-*.log"
+        ],
+        "findings": "集群因一个备DN下线且主DN状态异常进入不可用状态。故障DN进程存在但无响应，日志无崩溃信息。",
+        "observed_obs": [
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-05",
+          "A6-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01：检查系统内存使用率，未发现突增或OOM迹象。",
+          "A1-RC-05：进程驻留内存（RSS）稳定，未见持续增长。",
+          "A6-RC-02：查询dbe_perf.session_history和当前活跃会话，未发现异常长事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "怀疑是进程Hang住。对故障DN的postgres主进程执行strace -p <pid>，发现进程卡在`fdatasync`系统调用上，长时间无返回。同时，使用gstack打印线程堆栈，发现堆栈停留在内核文件系统模块和WAL回放相关函数内。对比正常DN的进程状态，无此现象。查阅该版本openGauss的已知问题列表，发现一个与特定文件系统（如ext4在某些内核版本下）并发fsync/fdatasync操作相关的内核bug报告，现象吻合。该bug在极端并发WAL写入和回放时可能触发。",
+        "confirmed_rc": "A6-RC-03",
+        "evidence": "1. strace输出显示进程永久阻塞在fdatasync系统调用（OB-047）。2. 线程堆栈指向WAL回放路径。3. 故障现象与已知的内核bug报告描述一致。4. 排除内存、长事务等其他常见原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于进程已处于D状态，无法通过普通信号终止。首先通过CM强制停止故障DN（这会向进程发送SIGKILL）。然后，重启故障DN主机以彻底清理内核状态。重启后，使用cm_ctl start启动该DN，集群自动恢复同步。作为长期措施，联系厂商获取包含该内核bug修复的补丁或升级到已修复的数据库版本。",
+        "actions_taken": [
+          "cm_ctl stop -D /gaussdb/data/dn_6002 -m immediate -f",
+          "reboot (故障DN主机)",
+          "cm_ctl start -D /gaussdb/data/dn_6002",
+          "规划版本升级至openGauss 5.0.3（已知修复版本）"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

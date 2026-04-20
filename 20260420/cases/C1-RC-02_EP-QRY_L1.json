@@ -1,0 +1,122 @@
+{
+  "case_id": "C1-RC-02_EP-QRY_L1",
+  "rc_node": {
+    "id": "C1-RC-02",
+    "canonical_name": "高并发短查询CPU争抢"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-02",
+        "type": "RC",
+        "canonical_name": "高并发短查询CPU争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-02",
+        "to": "OB-016",
+        "mechanism": "业务应用突发大量短查询，并发数远超日常水平。每个查询都需要解析、优化、执行，这些步骤均消耗CPU资源。大量查询同时竞争有限的CPU时间片，导致系统整体CPU使用率被推高至接近饱和状态。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "CPU使用率持续超过90%，意味着CPU资源严重不足。新的查询请求需要排队等待CPU调度，查询的执行时间（包括解析、优化、数据访问等）因等待CPU资源而显著延长，导致整体查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发短查询冲击导致业务查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "cpu_processor": "16"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示核心交易接口的平均响应时间从平时的50ms飙升至2秒以上，大量用户请求超时。通过gsql连接到数据库，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查数据库活动会话和锁情况，排除锁等待问题。然后检查系统资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE datname = '业务库' GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_status = 'active';\"",
+          "top -H -p `head -1 /gaussdb/data/data-1/postmaster.pid`",
+          "gsql -d postgres -c \"SELECT query, state, duration FROM dbe_perf.session_stat ORDER BY duration DESC LIMIT 10;\""
+        ],
+        "findings": "1. pg_stat_activity显示有超过800个活跃(active)会话，远超平日水平。2. wait_events视图未发现显著的锁等待事件。3. top命令显示gaussdb进程的多个工作线程CPU使用率合计接近1600%（即16个核心满载）。4. session_stat中排名靠前的查询均为简单的点查或范围查询，单条执行计划成本不高，但数量巨大。",
+        "observed_obs": [
+          "OB-016",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "C1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (等待行锁被其他事务阻塞): 排查中未在dbe_perf.wait_events中发现明显的行锁或其他锁等待事件，且活跃会话状态多为‘active’而非‘locked’。",
+          "C1-RC-01 (大量并发全表扫描): 检查了session_stat中长时间运行的查询，并利用EXPLAIN分析其执行计划，发现大部分查询都使用了索引扫描(Index Scan)，并未触发全表扫描。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合资源监控和应用日志，定位到问题根源。",
+        "confirmed_rc": "C1-RC-02",
+        "evidence": "1. 操作系统监控（如sar）显示，在问题发生时段，系统整体CPU使用率从30%瞬间跃升并持续维持在95%以上，load average达到25（远超16核）。2. 与应用团队确认，该时段正在进行一场大型营销活动，触发了一波极高的查询请求，并发短查询数量是平时的10倍以上。3. 分析pg_stat_statements（如果启用），发现总调用次数最高的几条SQL正是业务接口的短查询，其总执行时间在问题时段内呈指数级增长，但单次执行时间增长比例远低于总时间增长，符合高并发争抢的特征，而非单条SQL变慢。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时扩容与长期优化结合。",
+        "actions_taken": [
+          "紧急措施：与应用侧协调，通过限流组件暂时降低对数据库的查询并发压力。",
+          "资源调整：在业务低峰期，评估并调整数据库实例规格，增加CPU核心数。",
+          "架构优化：建议业务侧引入应用层缓存（如Redis），对热点数据进行缓存，减少对数据库的重复查询。",
+          "参数微调：复查并优化连接池配置，避免建立过多无效短连接，增加连接复用率。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

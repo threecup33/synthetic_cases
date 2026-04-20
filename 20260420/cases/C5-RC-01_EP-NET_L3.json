@@ -1,0 +1,166 @@
+{
+  "case_id": "C5-RC-01_EP-NET_L3",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-NET",
+  "entry_ob": {
+    "id": "OB-032",
+    "canonical_name": "网络带宽使用率接近上限"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-034",
+        "mechanism": "大量数据复制流量与主备同步WAL流竞争网络带宽，导致备库接收和回放WAL日志的速度变慢，复制延迟持续增加。"
+      },
+      {
+        "from": "C5-RC-01",
+        "to": "OB-033",
+        "mechanism": "网络带宽被数据复制流量占满，导致网络队列拥塞，部分数据包因缓冲区溢出或超时而被丢弃，丢包率上升。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-004",
+        "mechanism": "由于主备复制延迟持续升高，主库需要保留更多未同步的WAL日志，这增加了checkpoint的压力和I/O竞争，间接影响了主库上其他查询的响应时间。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-005",
+        "mechanism": "网络丢包导致数据库客户端与服务器之间的TCP重传增加，连接响应变慢，使得部分查询语句在pg_stat_activity中长时间显示为running状态，但实际进展缓慢。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-032",
+        "mechanism": "查询响应时间升高和语句长时间running，促使DBA检查系统资源，通过操作系统命令（如sar, iftop）发现网络接口的带宽使用率已接近物理上限，这是所有网络相关问题的最终可观测表象。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-032",
+        "mechanism": "语句长时间running无进展，结合业务反馈，引导DBA排查网络连通性与性能，最终通过监控工具确认网络带宽使用率饱和。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-02",
+      "wrong_rc_name": "主备同步数据量突增",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "通过查询备库的pg_stat_replication视图，发现sent_lsn和replay_lsn的差距（replay_lag）虽然大，但sent_lsn的增长速度（即主库WAL生成速率）与历史基线相比并未显著增加。同时，检查主库近期无大事务（通过查询dbe_perf.transaction_summary），排除了因业务大事务导致WAL日志量突增的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "数据迁移任务抢占带宽导致主备延迟与查询性能下降",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_standby_names": "'*'",
+        "max_connections": "1000",
+        "wal_sender_timeout": "60s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到网络监控告警，显示数据库主节点所在服务器的eth0网卡入/出带宽使用率持续超过95%，已接近1Gbps上限。同时，业务方反馈部分查询响应变慢。",
+        "observed_obs": [
+          "OB-032"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，检查数据库内部状态。发现存在大量活跃查询，且部分简单查询执行时间异常。同时检查主备复制状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, now() - xact_start AS duration FROM dbe_perf.session WHERE state = 'active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT client_addr, application_name, sent_lsn, replay_lsn, replay_lag FROM pg_stat_replication;\"",
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session GROUP BY state;\""
+        ],
+        "findings": "1. pg_stat_activity显示有多个查询状态为'active'且持续时间超过5分钟（OB-005）。2. pg_stat_replication显示备库的replay_lag高达15分钟，并且持续增长（OB-034）。3. 活动会话数正常，未达到max_connections上限。",
+        "observed_obs": [
+          "OB-005",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02",
+          "C5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-02。通过检查主库WAL生成速率（对比sent_lsn变化）和排查近期无大事务，排除了主备同步数据量自身突增的可能。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "排除数据库内部原因后，DBA将排查重点转向服务器和网络层。使用系统命令排查网络流量来源。",
+        "confirmed_rc": "C5-RC-01",
+        "evidence": "在数据库主节点服务器上执行 `sudo iftop -P -i eth0`，发现除了与备库（IP_B）的数据库端口通信外，还存在一个到另一台非数据库服务器（IP_C）的持续、高带宽的TCP流，目标端口为一个自定义端口。经与运维团队确认，该流量来自于一个临时的、未经协调的跨机房数据迁移任务（使用gs_dump/gs_restore或类似工具），该任务正在从主库所在服务器拉取大量数据，完全占用了出口带宽。网络丢包率（通过 `netstat -s | grep -i 'segments retransmited'` 发现重传率增高）也因此上升（OB-033）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调暂停数据迁移任务，并制定错峰执行计划。",
+        "actions_taken": [
+          "1. 立即联系相关团队，暂停从生产数据库主节点直接发起的大数据量迁移任务。",
+          "2. 网络带宽使用率迅速回落至正常水平。",
+          "3. 观察pg_stat_replication，备库replay_lag开始下降并逐渐恢复正常。",
+          "4. 制定规范，要求大数据迁移操作必须从备库进行，或在业务低峰期使用限速工具执行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

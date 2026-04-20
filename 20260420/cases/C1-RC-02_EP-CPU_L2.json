@@ -1,0 +1,129 @@
+{
+  "case_id": "C1-RC-02_EP-CPU_L2",
+  "rc_node": {
+    "id": "C1-RC-02",
+    "canonical_name": "高并发短查询CPU争抢"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-02",
+        "type": "RC",
+        "canonical_name": "高并发短查询CPU争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-02",
+        "to": "OB-017",
+        "mechanism": "大量并发短查询同时到达数据库，每个查询都需要CPU资源进行解析、优化和执行，导致系统负载队列中等待CPU调度的任务数激增，超过了物理CPU核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-018",
+        "mechanism": "高负载导致CPU调度延迟，大量查询虽然处于‘active’状态（正在执行），但由于CPU资源饱和，其实际执行进度缓慢，无法快速完成，因此在pg_stat_activity视图中持续堆积。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量处于‘active’状态的查询持续竞争CPU时间片，导致CPU核心始终处于高利用率状态，系统监控显示CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发短查询导致主库CPU持续饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "'16,2,64'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续时间超过10分钟。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主节点，首先检查系统负载和数据库活动会话。",
+        "commands_run": [
+          "uptime",
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\""
+        ],
+        "findings": "系统load average达到24（服务器为16核）。数据库活动会话数超过300，其中绝大部分（约280个）状态为‘active’。",
+        "observed_obs": [
+          "OB-017",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-03",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：检查dbe_perf.statement_history未发现大量全表扫描语句。",
+          "C1-RC-03：检查pg_stat_activity，autovacuum工作进程数量正常（2个），且其CPU占用不高。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析活动会话中的SQL特征，确认CPU争抢来源。",
+        "confirmed_rc": "C1-RC-02",
+        "evidence": "执行 `gsql -d postgres -c \"SELECT query, application_name, client_addr FROM pg_stat_activity WHERE state = 'active' LIMIT 20;\"` 发现大量来自同一应用（application_name='webapp'）的简单SELECT点查语句，结构类似但参数不同。结合应用日志确认，此时正进行一轮高并发压力测试，每秒向数据库发起超过500个简单查询。这些查询本身执行计划高效（使用索引），但极高的并发数导致CPU成为瓶颈。"
+      },
+      {
+        "phase": "resolution",
+        "description": "与应用团队协调，调整压力测试策略，并优化数据库连接和查询模式。",
+        "actions_taken": [
+          "1. 临时与应用方沟通，暂停异常高并发的压力测试任务。",
+          "2. 建议应用端引入连接池，并考虑对极短周期内的同类查询进行合并或缓存，降低数据库QPS。",
+          "3. 监控CPU使用率和活动会话数，确认在压力源停止后，指标恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,133 @@
+{
+  "case_id": "B4-RC-04_EP-CLU_L2",
+  "rc_node": {
+    "id": "B4-RC-04",
+    "canonical_name": "连接数超过线程池容量"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-04",
+        "type": "RC",
+        "canonical_name": "连接数超过线程池容量",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-04",
+        "to": "OB-014",
+        "mechanism": "应用层配置的连接池最大连接数（如 1000）远大于数据库线程池的 max_thread_num（如 100）。当业务高峰并发连接请求超过线程池容量时，新连接无法立即分配到工作线程，只能在队列中等待，形成积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-042",
+        "mechanism": "线程池队列持续积压，导致连接请求的处理延迟急剧增加。当队列满或等待时间超过数据库连接超时参数（如 connect_timeout）时，数据库服务端开始拒绝新的连接请求，返回连接失败错误。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "集群管理组件（CM）通过健康检查探测数据库服务端口，发现主DN（Primary）持续拒绝所有新连接（包括CM自身的探测连接），CM判定该DN服务不可用。根据集群仲裁规则，当主DN被判定不可用且无健康备DN可接管时，CM将集群状态标记为不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务高峰连接数超限致线程池队列积压，引发集群不可用告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "5000",
+        "thread_pool_attr": "'100, 10'",
+        "connect_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。DBA登录集群管理节点，使用 cm_ctl 查询集群状态确认告警。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查各节点进程状态和网络连通性，排除硬件和网络故障。然后登录主DN节点，尝试使用gsql连接数据库，发现连接被拒绝。检查数据库日志（pg_log/）和系统资源。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h 127.0.0.1 -p 26000 -d postgres -U omm -W '********' -c '\\q'",
+          "tail -100 /gaussdb/data/db1/pg_log/postgresql-2024-*.log",
+          "top -b -n 1 | head -20",
+          "netstat -anp | grep 26000"
+        ],
+        "findings": "1. cm_ctl 显示集群状态为“Unavailable”，主DN状态为“Down”。2. gsql连接失败，报错“FATAL: sorry, too many clients already”。3. 数据库日志中大量“could not accept new connection: Resource temporarily unavailable”及“thread pool queue is full”信息。4. CPU和内存使用率正常，无OOM迹象。5. 网络端口26000处于LISTEN状态。",
+        "observed_obs": [
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A1-RC-05",
+          "B4-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01: CN进程OOM崩溃。证据：主DN进程存在且内存使用稳定，无崩溃core文件。",
+          "A1-RC-05: DN进程内存泄漏累积。证据：通过top和gs_ssh查看，DN进程内存（RES）稳定，无持续增长趋势。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于连接数问题。查询当前连接数、线程池状态，并与应用配置的数据库连接池参数进行比对。",
+        "confirmed_rc": "B4-RC-04",
+        "evidence": "1. 查询线程池状态：`SELECT * FROM dbe_perf.threadpool_status;` 显示 `waiting_task_cnt`（等待任务数）持续为高值（如500+），`total_thread_num` 达到配置上限100。2. 查询当前连接数：`SELECT count(*) FROM pg_stat_activity WHERE state != 'idle';` 结果约为100（活跃线程数上限）。3. 与应用团队确认，其应用服务器连接池配置的最大连接数为1000，远高于数据库线程池的100个工作线程。业务高峰时，并发请求瞬间涌入，导致线程池队列迅速积压并满队列，后续所有连接请求被拒绝。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时扩容线程池以恢复服务，长期需协调应用与数据库配置。",
+        "actions_taken": [
+          "1. 紧急调整主DN线程池参数：`gs_guc reload -Z datanode -N all -I all -c 'thread_pool_attr=\\'200,20\\''`。",
+          "2. 重启主DN服务使参数生效：`gs_ctl restart -Z datanode -D /gaussdb/data/db1`。",
+          "3. 服务恢复后，与应用架构师协调，将应用端数据库连接池最大连接数下调至与数据库线程池容量匹配的范围（如150），并引入连接等待超时和熔断机制。",
+          "4. 建立数据库连接数监控告警，对 `dbe_perf.threadpool_status.waiting_task_cnt` 设置阈值。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,163 @@
+{
+  "case_id": "A3-RC-03_EP-REP_L3",
+  "rc_node": {
+    "id": "A3-RC-03",
+    "canonical_name": "CM配置错误致选主失败"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-03",
+        "type": "RC",
+        "canonical_name": "CM配置错误致选主失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-03",
+        "to": "OB-044",
+        "mechanism": "CM（Cluster Manager）配置文件中关于仲裁节点（arbiter）的IP地址配置错误，导致CM无法正确识别仲裁节点，从而无法完成选主流程所需的多数派判定。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "由于选主流程因配置错误而无法完成，集群中没有任何一个DN节点能够成功晋升为主节点，导致整个集群进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "在无主状态下，所有DN节点都处于非主（Standby）或异常状态，无法处理任何读写请求，导致集群整体不可用。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-042",
+        "mechanism": "集群不可用状态导致CN（Coordinator Node）无法连接到可用的主DN，因此CN会拒绝所有新的客户端连接请求。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-034",
+        "mechanism": "虽然主备复制链路在物理上可能仍然存在，但由于集群无主，备库的WAL接收进程（walreceiver）无法从有效的主库获取新的WAL日志，导致备库的replay_lsn停滞不前，监控系统检测到复制延迟持续升高并触发告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A3-RC-01",
+      "wrong_rc_name": "网络抖动致选主超时",
+      "supporting_obs": [
+        "OB-044",
+        "OB-045"
+      ],
+      "refutation_evidence": "DBA使用 `ping` 和 `cm_ctl query -Cv` 检查了集群内所有节点（包括CM节点和DN节点）之间的网络连通性和延迟，发现网络稳定，无丢包和高延迟现象。同时，检查 `/var/log/cm/cm_agent.log` 和 `/var/log/cm/cm_server.log` 日志，未发现网络超时或连接重置的错误信息，排除了网络问题导致选主超时的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "CM仲裁节点配置错误导致集群无主及复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_dcf": "on",
+        "cms_enable_arbitration": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示生产集群的备DN节点复制延迟持续升高，已超过阈值。同时，应用团队反馈部分业务查询超时。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录到告警的备DN节点，使用gsql连接本地实例，查询复制状态。发现 `sent_lsn` 和 `replay_lsn` 差距巨大且不再变化。尝试连接主DN失败。随即使用cm_ctl检查集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"select * from pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -p 26000 -c \"select * from pg_stat_get_wal_receiver();\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "1. 备库WAL接收进程状态为 `streaming`，但 `receiver_replay_location` 长时间未更新。2. `cm_ctl query` 显示集群状态为 `Unavailable`，所有DN的 `instance_role` 均为 `Unknown` 或 `Standby`，没有 `Primary`。这表明集群处于无主状态。",
+        "observed_obs": [
+          "OB-045",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (排查过程见red_herrings)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除了网络问题后，DBA开始检查CM的配置和日志。重点检查了与仲裁和选主相关的配置项。",
+        "confirmed_rc": "A3-RC-03",
+        "evidence": "DBA检查了CM主节点的配置文件 `/cluster/config/cm_server.ini`，发现 `arbitration_member` 配置项中指定的仲裁节点IP地址为 `192.168.10.100`。然而，通过 `ip addr` 命令核实，实际的仲裁节点IP是 `192.168.10.101`。CM日志 `/var/log/cm/cm_server.log` 中反复出现错误：`[FATAL] connect to arbitration member(192.168.10.100:xxxx) failed`。这个配置错误导致CM无法与仲裁节点建立连接，从而在触发选主时无法达成多数派共识，选主流程始终无法完成。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正CM配置并重启CM服务以恢复集群。",
+        "actions_taken": [
+          "1. 登录CM主节点，备份原配置文件。",
+          "2. 编辑 `/cluster/config/cm_server.ini`，将 `arbitration_member` 的IP地址更正为 `192.168.10.101`。",
+          "3. 使用 `cm_ctl stop` 停止CM集群。",
+          "4. 使用 `cm_ctl start` 启动CM集群。",
+          "5. 使用 `cm_ctl query -Cvid` 确认集群状态恢复为 `Normal`，并出现了 `Primary` DN。",
+          "6. 验证业务连接和复制延迟告警是否消除。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

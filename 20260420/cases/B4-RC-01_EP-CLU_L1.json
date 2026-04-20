@@ -1,0 +1,120 @@
+{
+  "case_id": "B4-RC-01_EP-CLU_L1",
+  "rc_node": {
+    "id": "B4-RC-01",
+    "canonical_name": "线程池大小配置不足"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-01",
+        "type": "RC",
+        "canonical_name": "线程池大小配置不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-01",
+        "to": "OB-015",
+        "mechanism": "线程池大小（thread_pool_size）配置过低，当业务并发连接数超过线程池容量时，所有可用线程被业务会话占用，无法再处理新的连接请求或内部管理任务。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-041",
+        "mechanism": "集群管理器（CM）Agent进程无法从已饱和的线程池中获取线程来执行心跳检测和状态上报任务，导致CM误判DN节点下线，触发集群状态切换，最终使整个集群进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置不足导致CM心跳超时触发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "16",
+        "max_connections": "200"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台收到集群状态告警，显示集群状态从“Normal”变为“Unavailable”。通过gs_om -t status --detail命令确认，集群中所有CN节点均无法连接，业务完全中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到其中一个CN节点，尝试使用gsql连接本地数据库，发现连接缓慢且部分连接超时。检查操作系统资源，发现CPU和内存使用率正常，但load average略高。检查CM日志（$GAUSSLOG/cm/cm_agent/），发现大量关于DN节点心跳超时的错误日志，CM认为DN已故障。然而，直接登录DN节点，发现数据库进程运行正常，可以本地连接。",
+        "commands_run": [
+          "gs_om -t status --detail",
+          "gsql -d postgres -p 25308 -c '\\l'",
+          "top -b -n 1",
+          "tail -100f $GAUSSLOG/cm/cm_agent/run.log"
+        ],
+        "findings": "CM Agent日志显示心跳检测超时，但DN进程本身存活。初步怀疑是网络或DN节点资源问题导致心跳无法响应。",
+        "observed_obs": [
+          "OB-041",
+          "OB-039",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-03",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-03：检查DN节点网络（ping, ss）无丢包和中断。C1-RC-02：DN节点CPU使用率低于50%，排除CPU瓶颈。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "在DN节点上，检查数据库内部状态。查询dbe_perf.session_stat视图，发现活跃会话数达到160+，远超thread_pool_size的配置。进一步查询发现大量会话状态为‘active’，且执行时间较长。CM Agent的心跳查询（简单的SELECT 1）因无法获取线程而一直处于等待队列中，导致超时。",
+        "confirmed_rc": "B4-RC-01",
+        "evidence": "1. 执行SQL `SELECT count(*) FROM dbe_perf.session_stat WHERE state='active';` 返回结果远大于 `show thread_pool_size;` 的返回值16。\n2. 执行SQL `SELECT query FROM dbe_perf.session_stat WHERE application_name LIKE '%CMAgent%' AND state='idle in transaction';` 发现CM Agent的查询会话在等待。\n3. 检查postgresql.conf，确认thread_pool_size=16，而业务高峰并发连接数接近max_connections(200)。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时重启CM服务无法解决问题，因为根本原因是DN线程池饱和。需先降低业务负载或动态调整线程池配置。",
+        "actions_taken": [
+          "1. 通过运维接口联系业务方，紧急停止部分非关键批处理任务，降低并发连接数。",
+          "2. 在DN节点上，使用gs_guc reload命令动态调整thread_pool_size参数至一个更合理的值（如64）：`gs_guc reload -Z datanode -N all -I all -c 'thread_pool_size=64'`。",
+          "3. 观察CM日志，心跳恢复，集群状态自动恢复为‘Normal’。",
+          "4. 后续规划：根据业务峰值压力重新评估并静态修改thread_pool_size和max_connections的配置。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

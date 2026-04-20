@@ -1,0 +1,131 @@
+{
+  "case_id": "E1-RC-02_EP-DSK_L2",
+  "rc_node": {
+    "id": "E1-RC-02",
+    "canonical_name": "备库I/O能力不足（apply lag）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-02",
+        "type": "RC",
+        "canonical_name": "备库I/O能力不足（apply lag）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-02",
+        "to": "OB-034",
+        "mechanism": "备库的磁盘I/O性能（如IOPS、吞吐量）低于主库WAL生成速率，导致WAL日志在备库回放（apply）速度慢，sent_lsn与replay_lsn之间的差距持续扩大，表现为复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-025",
+        "mechanism": "由于复制延迟持续存在，主库无法及时清理已发送但备库尚未回放完成的WAL日志（pg_xlog/pg_wal目录下的文件），这些文件会持续堆积在主库，导致WAL目录占用空间异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（pg_xlog/pg_wal）是数据库的关键数据目录，其空间占用是数据库总磁盘使用率的重要组成部分。WAL日志文件的异常且持续增长，最终导致数据库所在分区的磁盘使用率超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备库I/O瓶颈引发主库WAL堆积致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_size_for_xlog_prune": "0",
+        "replication_type": "1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主库（Primary）服务器 `/data` 分区磁盘使用率已达到 92%，超过 90% 的告警阈值。告警信息来自操作系统监控。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库节点，首先检查数据库目录占用情况。发现 `pg_xlog` 目录占用空间异常巨大。随后检查主备复制状态。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/gaussdb/data/db1/pg_xlog",
+          "gsql -p 26000 -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state FROM pg_stat_replication;\""
+        ],
+        "findings": "1. `/data` 分区总容量 500G，已使用 460G。其中 `/data/gaussdb/data/db1/pg_xlog` 目录独占 180G。2. 查询 `pg_stat_replication` 显示，备库（Standby）的 `replay_lsn` 严重落后于主库的 `sent_lsn`，延迟达数GB。备库状态为 `streaming`，但 `sync_state` 为 `async`。",
+        "observed_obs": [
+          "OB-025",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-03",
+          "E1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-03（大事务致WAL日志量突增）：检查 `pg_current_xlog_location()` 和 `pg_stat_activity`，未发现长时间运行的大事务，WAL生成速率平稳。",
+          "E1-RC-04（归档命令长期失败）：检查 `archive_mode` 为 `on`，查看 `pg_log` 中归档日志，近期归档命令执行成功，无失败记录。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA登录备库节点，检查备库的资源使用情况和回放进程状态。",
+        "confirmed_rc": "E1-RC-02",
+        "evidence": "1. 在备库执行 `iostat -x 1`，发现 `sdb` 磁盘（数据盘）的 `%util` 持续接近 100%，`await` 指标高达 200ms 以上，表明磁盘I/O存在严重瓶颈。2. 查询备库 `dbe_perf.session_stat_activity`，发现 `pg_wal_replay` 进程状态长时间为 `active`，但回放进度缓慢。3. 结合主库观察到的持续高复制延迟（OB-034）和备库极高的磁盘I/O等待时间，确认根因为备库磁盘I/O性能不足，无法及时消化主库发送的WAL日志，导致apply lag。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解磁盘空间压力，并着手解决备库I/O瓶颈。",
+        "actions_taken": [
+          "1. 在主库执行 `gs_ctl checkpoint` 强制创建检查点，但效果有限，因为延迟未消除WAL仍无法清理。",
+          "2. 紧急联系存储/系统团队，排查备库磁盘性能下降的根本原因（后发现是底层RAID卡缓存策略错误导致写性能劣化）。",
+          "3. 在修复备库I/O问题期间，为避免主库磁盘被撑满，临时调高 `wal_keep_segments` 并监控空间，同时考虑在业务低峰期手动清理部分早期WAL（需评估风险）。",
+          "4. 备库磁盘I/O问题修复后，复制延迟逐渐降低，主库 `pg_xlog` 目录空间开始释放，磁盘使用率恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

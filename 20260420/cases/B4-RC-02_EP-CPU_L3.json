@@ -1,0 +1,190 @@
+{
+  "case_id": "B4-RC-02_EP-CPU_L3",
+  "rc_node": {
+    "id": "B4-RC-02",
+    "canonical_name": "大量慢查询长期占用线程"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-02",
+        "type": "RC",
+        "canonical_name": "大量慢查询长期占用线程",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-02",
+        "to": "OB-005",
+        "mechanism": "多个复杂报表查询因缺少索引和统计信息滞后，执行计划不佳，导致查询执行时间极长，长时间处于running状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-015",
+        "mechanism": "这些长时间运行的慢查询持续占用数据库服务线程，导致活跃线程数长时间维持在配置的最大值，新连接无法立即获得服务线程。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "由于活跃线程数已达上限，新到达的客户端连接请求无法立即分配到服务线程，只能在操作系统层面的连接队列和数据库线程池队列中积压等待。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-017",
+        "mechanism": "大量积压的连接请求和等待调度的任务导致操作系统进程队列长度（load average）持续上升，超过了服务器的CPU核心数，表明系统资源严重过载。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-016",
+        "mechanism": "高负载的进程队列导致CPU调度器频繁进行上下文切换，同时那些正在执行的慢查询本身也在持续消耗CPU进行全表扫描和排序计算，最终使得整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-015",
+        "OB-014"
+      ],
+      "refutation_evidence": "通过查询系统视图 `dbe_perf.global_threadpool_status` 和配置文件，确认 `thread_pool_size` 配置为64，与当前业务高峰期的预期并发量（约50个活跃会话）匹配，且历史运行正常。问题出现时活跃线程数达到上限是结果而非原因，根本原因是线程被慢查询长期占用无法释放。"
+    }
+  ],
+  "narrative": {
+    "title": "报表查询性能退化致线程池耗尽引发CPU告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "64",
+        "max_connections": "1000",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率持续超过95%的告警，告警持续15分钟未恢复。通过操作系统 `top` 命令确认，`gaussdb` 进程的CPU占用率极高。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到告警的CN节点，首先检查系统负载和数据库连接状态。",
+        "commands_run": [
+          "uptime",
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session_statistics GROUP BY state;\""
+        ],
+        "findings": "系统 load average 达到 48（机器为32核）。数据库中有超过40个会话处于 `active` 状态。",
+        "observed_obs": [
+          "OB-017",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "C1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：虽然CPU高，但 `pg_stat_activity` 显示并非大量简单查询，而是少量复杂查询。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "深入检查线程池状态和具体运行的SQL。怀疑线程池配置不足或存在慢查询。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.global_threadpool_status;\"",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query, application_name FROM dbe_perf.session_statistics WHERE state = 'active' ORDER BY query_start LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT wait_status, count(*) FROM dbe_perf.wait_events GROUP BY wait_status;\""
+        ],
+        "findings": "`global_threadpool_status` 显示 `active_thread_count` 为64（等于 `thread_pool_size`），`waiting_task_count` 积压了20+。活跃的SQL均为来自BI系统的多表关联报表查询，已运行超过10分钟。等待事件主要为 `CPU` 和 `DataFileRead`，无明显锁等待。",
+        "observed_obs": [
+          "OB-015",
+          "OB-014",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-02",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01：配置检查后排除，见 red_herrings。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "分析慢查询的执行计划，确认性能退化根源。",
+        "commands_run": [
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) \\\"其中一个运行中的慢SQL\\\";\"",
+          "gsql -d postgres -c \"SELECT schemaname, tablename, last_analyze, n_mod_since_analyze FROM pg_stat_all_tables WHERE schemaname NOT LIKE 'pg_%' AND n_mod_since_analyze > 1000000;\""
+        ],
+        "confirmed_rc": "B4-RC-02",
+        "evidence": "执行计划显示关键大表发生了全表扫描（Seq Scan），且 `dbe_perf.statement` 中该SQL历史平均执行时间为2分钟，现在超过15分钟仍未完成。检查 `pg_stat_all_tables` 发现相关表自上次 `analyze` 后修改了大量数据（`n_mod_since_analyze` 数值巨大），导致优化器使用的统计信息严重过时，选择了错误的执行计划。大量此类慢查询并发执行，每个都长时间占用一个服务线程，导致线程池被耗尽，进而引发队列积压、负载飙升和CPU饱和。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施缓解并根治问题。",
+        "actions_taken": [
+          "1. 紧急终止部分最耗资源的慢查询会话：`SELECT pg_terminate_backend(pid) FROM ...`。",
+          "2. 对关键业务表立即执行手动分析更新统计信息：`ANALYZE VERBOSE schema_name.table_name;`。",
+          "3. 优化 `autovacuum` 和 `autoanalyze` 相关参数（`autovacuum_analyze_threshold`, `autovacuum_analyze_scale_factor`），针对大表设置更激进的阈值。",
+          "4. 与开发团队 review 报表SQL，对缺少索引的列创建合适索引。",
+          "5. 考虑为BI查询设置资源组（Resource Group）进行隔离和限制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

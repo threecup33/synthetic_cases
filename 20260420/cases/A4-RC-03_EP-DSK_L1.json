@@ -1,0 +1,124 @@
+{
+  "case_id": "A4-RC-03_EP-DSK_L1",
+  "rc_node": {
+    "id": "A4-RC-03",
+    "canonical_name": "CN与DN连接中断"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-03",
+        "type": "RC",
+        "canonical_name": "CN与DN连接中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-03",
+        "to": "OB-025",
+        "mechanism": "CN节点与所有DN节点的网络连接中断，导致CN无法向DN发送查询请求和接收结果。CN上的事务无法正常提交或回滚，大量事务处于挂起状态，持续产生WAL日志，但由于连接中断，这些WAL日志无法被正常清理或归档，导致WAL目录（pg_xlog）大小持续异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（pg_xlog）的异常增长持续消耗磁盘空间，最终导致该CN节点所在的数据盘使用率超过告警阈值（例如95%），触发磁盘空间告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点网络中断导致WAL堆积触发磁盘空间告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_connections": "1000",
+        "archive_mode": "on",
+        "archive_command": "gs_archive -a %p"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示生产环境GaussDB集群中一个CN节点的数据盘使用率达到97%，超过95%的告警阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录告警CN节点，首先检查磁盘空间占用详情，发现pg_xlog目录占用异常巨大。同时，通过gsql连接本地数据库检查集群状态和活动会话，发现大量查询处于‘idle in transaction’状态，且无法执行任何涉及DN的查询。",
+        "commands_run": [
+          "df -h /data/gaussdb",
+          "du -sh /data/gaussdb/data/pg_xlog",
+          "gsql -p 5432 -d postgres -c \"SELECT pid, state, query, application_name FROM dbe_perf.session_statistics WHERE state='idle in transaction' LIMIT 10;\"",
+          "gsql -p 5432 -d postgres -c \"SELECT * FROM pgxc_node;\"",
+          "gsql -p 5432 -d postgres -c \"SELECT count(*) FROM t1;\""
+        ],
+        "findings": "1. /data/gaussdb/data/pg_xlog目录占用超过200GB，远超正常范围（通常几十GB）。2. session_statistics视图显示有数百个会话处于‘idle in transaction’状态。3. 执行简单的跨DN查询（如SELECT count(*) FROM t1;）长时间无返回，最终报错‘connection to DN failed’。4. pgxc_node视图显示所有DN状态为‘Unknown’，而非‘Normal’。",
+        "observed_obs": [
+          "OB-025",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表膨胀）：检查主要业务表大小无异常突增。",
+          "C3-RC-05（日志无限增长）：检查pg_log目录大小正常，且日志轮转配置正确。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步排查网络连通性。在CN节点上尝试使用gsql直连各个DN的端口，均失败。检查CN节点网络配置和防火墙规则，发现因运维操作失误，误将CN节点业务网卡的防火墙规则设置为拒绝所有出站连接，导致CN与所有DN的TCP连接中断。",
+        "confirmed_rc": "A4-RC-03",
+        "evidence": "1. 在CN节点执行 `telnet <DN1_IP> <DN_PORT>` 命令全部超时。2. 执行 `iptables -L -n` 发现OUTPUT链存在一条错误的REJECT规则，阻止了所有到DN网段的出站连接。3. 由于连接中断，CN上的事务无法推进，持续持有快照并产生WAL，但WAL发送和清理流程依赖与DN的协调，因此WAL在CN本地不断累积。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络配置，恢复CN与DN的连接，并清理积压的WAL。",
+        "actions_taken": [
+          "在CN节点上，使用root权限执行 `iptables -D OUTPUT <规则编号>` 删除错误的防火墙规则。",
+          "重启CN的GaussDB进程以重建与所有DN的连接：`gs_ctl restart -D /data/gaussdb/data -Z coordinator`。",
+          "CN重启后，观察WAL目录（pg_xlog）大小开始下降，磁盘使用率恢复正常。",
+          "通知应用侧检查并重试因连接中断而失败的事务。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

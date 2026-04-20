@@ -1,0 +1,163 @@
+{
+  "case_id": "E1-RC-01_EP-QRY_L3",
+  "rc_node": {
+    "id": "E1-RC-01",
+    "canonical_name": "网络带宽不足致同步延迟"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-01",
+        "type": "RC",
+        "canonical_name": "网络带宽不足致同步延迟",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-01",
+        "to": "OB-034",
+        "mechanism": "主备节点间网络带宽不足，导致WAL日志传输速率受限，备库接收和回放WAL的速度远低于主库生成WAL的速度，复制延迟持续累积升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-025",
+        "mechanism": "由于复制延迟持续升高，主库需要保留更多的WAL日志文件以备备库追赶，无法及时清理pg_xlog目录下的旧WAL文件，导致WAL目录占用空间异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（pg_xlog）位于数据盘，其大小异常增长直接导致数据盘使用率快速上升，超过预设的告警阈值（如85%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-005",
+        "mechanism": "磁盘使用率过高，特别是WAL所在磁盘，可能导致新的WAL写入操作因空间紧张而变慢，进而阻塞所有需要写入WAL的事务提交，表现为事务长时间处于running状态无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量事务因等待WAL写入而长时间running，阻塞了后续的查询请求，导致应用端感知到的查询响应时间普遍异常升高，甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E1-RC-02",
+      "wrong_rc_name": "备库I/O能力不足（apply lag）",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "通过gsql连接备库，查询dbe_perf.replay_stat视图，发现replay_lag持续增长，但进一步检查备库系统监控（如iostat），显示磁盘I/O利用率（%util）和平均等待时间（await）均处于正常水平，且备库pg_xlog目录下的WAL文件积压不多，表明备库回放能力并非瓶颈。同时，在主库查询pg_stat_replication，发现sender_sent_location与sender_write_location的差距远大于sender_write_location与receiver_replay_location的差距，证明延迟主要产生在WAL的网络传输环节，而非备库的I/O回放环节。"
+    }
+  ],
+  "narrative": {
+    "title": "网络带宽瓶颈引发主备延迟，连锁反应导致业务查询超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_connections": "1000",
+        "synchronous_commit": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个核心业务接口响应时间从平均50ms飙升至5秒以上，大量请求超时。监控大盘显示数据库主节点活跃连接数激增。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，使用gsql检查当前活动会话。发现大量会话状态为‘active’，但执行时间（query_start）与当前时间差很大，SQL本身并不复杂。同时检查系统资源。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' ORDER BY query_start LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE pid = <某个长时间运行的PID>;\"",
+          "df -h /gaussdb/data"
+        ],
+        "findings": "1. 大量简单UPDATE/INSERT语句显示为长时间running。2. 数据盘使用率达到92%，远超平时的65%。其中pg_xlog目录大小异常，占用了大量空间。",
+        "observed_obs": [
+          "OB-005",
+          "OB-024",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-02",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01 (归档进程长期阻塞致WAL无法释放)：检查归档日志目录和归档命令状态，发现归档进程运行正常，归档目录空间充足，且pg_xlog目录下最早的WAL文件时间戳很近，说明不是归档问题导致WAL堆积。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "聚焦于WAL异常增长和复制延迟。首先怀疑备库回放慢，但排除了备库I/O问题。进而检查主备网络状态和复制流。",
+        "confirmed_rc": "E1-RC-01",
+        "evidence": "1. 在主库执行：`gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, replay_lsn, write_lag, replay_lag FROM pg_stat_replication;\"`。结果显示write_lag（sent_lsn与write_lsn之差）持续在数分钟级别，且不断增长，而replay_lag相对较小。这表明WAL在网络上传输到备库就产生了巨大延迟。2. 联系系统团队核查历史监控，发现故障时间段内，主备节点间的网络带宽使用率持续接近100%（由其他系统的大数据备份任务抢占带宽导致）。3. 临时限制备份任务带宽后，观察pg_stat_replication，write_lag开始下降。"
+      },
+      {
+        "phase": "resolution",
+        "description": "定位到根因是网络带宽被其他任务占满，导致数据库主备同步流量受阻。",
+        "actions_taken": [
+          "1. 立即与系统团队协调，将非关键的大数据备份任务调度至业务低峰期，或对其施加严格的带宽限制策略。",
+          "2. 临时增加主备同步流量的网络优先级（QoS）。",
+          "3. 监控主备复制延迟，确认write_lag和replay_lag恢复正常水平。",
+          "4. 观察数据盘pg_xlog目录大小，随着复制延迟消除，旧WAL文件被自动清理，磁盘使用率回落。",
+          "5. 业务查询响应时间随之恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,121 @@
+{
+  "case_id": "A1-RC-02_EP-QRY_L1",
+  "rc_node": {
+    "id": "A1-RC-02",
+    "canonical_name": "网络分区致多数派DN失联"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-02",
+        "type": "RC",
+        "canonical_name": "网络分区致多数派DN失联",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-02",
+        "to": "OB-041",
+        "mechanism": "网络分区导致集群中超过半数的DN节点（多数派）无法与CM及其他DN通信，心跳超时。CM根据多数派原则判定集群无法形成有效仲裁，将集群状态置为不可用，拒绝所有读写请求。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-004",
+        "mechanism": "集群状态为不可用后，所有发往数据库的查询请求（无论是通过CN还是直连DN）都会被数据库内核或连接代理直接拒绝或无限等待，导致应用端感知到的查询响应时间急剧升高直至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式GaussDB集群因网络分区导致多数派DN失联，引发集群不可用与查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_thread_pool": "on",
+        "replconninfo1": "localhost=192.168.1.10 localport=5432 localheartbeatport=5434 remotehost=192.168.1.11 remoteport=5432 remoteheartbeatport=5434",
+        "cmserver_ha_connect_timeout": "2s",
+        "cmserver_heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发大量告警，显示核心业务应用的数据库查询响应时间（P99）从正常的50ms内飙升至10秒以上，大量应用连接因等待数据库响应而超时，业务页面加载失败。DBA尝试通过gsql连接CN节点执行简单查询（如 SELECT 1;）也出现长时间无响应后连接超时。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先怀疑是CN节点负载过高或线程池满。通过SSH登录到其中一个CN节点所在服务器，尝试使用cm_ctl工具查询集群状态。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "cm_ctl check",
+          "ip addr show",
+          "ping -c 3 192.168.1.12"
+        ],
+        "findings": "执行 `cm_ctl query -Cvid` 命令返回失败，提示无法连接到CM服务器。执行 `cm_ctl check` 显示本地CM进程运行正常，但与其他节点的网络连通性检查失败。在CN节点上执行 `ip addr show` 发现业务网卡（eth0, 192.168.1.10）状态为UP，但尝试ping其他DN节点IP（如192.168.1.12）全部超时。同时，观察到服务器系统日志（/var/log/messages）中在故障时间点附近有大量‘Network is unreachable’相关记录。",
+        "observed_obs": [
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-03",
+          "A1-RC-01",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-03 (CN与DN连接中断)：虽然现象类似，但问题表现为所有CN均无法工作，且cm_ctl显示集群级问题，非单个CN连接问题。",
+          "A1-RC-01 (DN内存突增)：未观测到任何DN节点的内存使用率在故障前有异常飙升的监控数据，且故障是瞬间发生的。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA联系基础设施团队，确认在故障发生时，数据中心核心交换机发生了短暂的配置错误推送，导致业务网段（192.168.1.0/24）被错误地划分为多个不可互通的VLAN。这造成了网络分区（Network Partition）。集群中的3个DN节点（DN1, DN2, DN3）被隔离在一个分区，另外2个DN节点（DN4, DN5）和所有CN节点被隔离在另一个分区。由于多数派（3/5）的DN节点在一个分区内，它们能相互通信并形成多数派，但无法与CM及另一分区的节点通信。CM因无法与多数派DN建立心跳连接，根据集群一致性协议，将整个集群状态置为不可用（Unavailable），以阻止数据不一致。",
+        "confirmed_rc": "A1-RC-02",
+        "evidence": "1. 网络设备日志确认了错误配置变更时间点与故障发生时间完全吻合。2. 在DN1节点上执行 `cm_ctl query -Cvid` 可以正常显示状态，但显示集群中有两个节点（DN4, DN5）状态为‘Unknown’，且集群模式为‘Degraded’但不可写，这从分区内视角印证了网络分裂。3. 故障期间，CM日志（/var/log/cm/cm_server.log）中持续记录“heartbeat to node X timeout”告警，涉及多个DN节点。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急回滚网络交换机的错误配置，恢复业务网络的整体连通性。2. 网络恢复后，观察CM日志，等待各DN节点心跳恢复。3. 使用 `cm_ctl switchover` 或等待CM自动完成状态同步与恢复。4. 确认集群状态全部为Normal后，应用连接自动恢复，查询响应时间恢复正常。",
+        "actions_taken": [
+          "网络团队回滚交换机配置。",
+          "DBA持续监控 `cm_ctl query -Cvid` 输出，直到所有节点状态恢复为‘Normal’。",
+          "验证业务应用连接和简单查询性能。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

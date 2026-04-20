@@ -1,0 +1,167 @@
+{
+  "case_id": "A5-RC-04_EP-DAT_L3",
+  "rc_node": {
+    "id": "A5-RC-04",
+    "canonical_name": "倒换时主集群未完全停止"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-04",
+        "type": "RC",
+        "canonical_name": "倒换时主集群未完全停止",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-04",
+        "to": "OB-039",
+        "mechanism": "容灾倒换脚本执行时，主集群的DN进程未完全停止，仍间歇性响应CM心跳，但因网络隔离或进程异常导致心跳响应不稳定，造成CM连续收到心跳超时告警。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM（Cluster Manager）连续检测到多个DN心跳超时，超过故障检测阈值，判定这些DN节点已下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "由于多个DN被CM判定下线，导致集群中可用DN数量不足，无法满足多数派要求，集群整体进入不可用状态，无法提供读写服务。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-055",
+        "mechanism": "集群不可用触发自动故障切换流程，但备DN在尝试接管时，检测到与原主DN的网络连接并未完全断开，或收到异常状态信息，出于数据一致性保护，拒绝执行接管操作。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-048",
+        "mechanism": "备DN拒绝接管后，原主DN进程可能仍在运行并尝试写入数据，但由于集群状态混乱，部分数据页可能在异常状态下被写入，导致后续数据页checksum校验失败。或者，在混乱状态下，不同节点对同一数据块的并发写入导致了页面损坏，触发了checksum错误。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA检查了容灾网络链路监控，发现倒换期间网络带宽使用率和延迟均在正常范围内，无丢包。同时，查询备集群的`pg_stat_replication`视图（通过gsql连接备库），显示在倒换前`sent_lsn`和`replay_lsn`是同步的，且`sync_state`为'SYNC'，表明数据在倒换前已完全同步，排除了网络中断导致数据未同步的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换因主集群未完全停止导致数据页校验失败",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_data_replicate": "on",
+        "replication_type": "1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控告警，显示容灾演练后，新升主的备集群在数据一致性巡检中报告多个数据页checksum校验失败。同时，应用连接新主集群后，部分查询返回错误'invalid page in block'。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA首先登录新升主集群，使用gsql检查集群状态和日志。发现集群状态不稳定，部分DN显示为只读。检查CM日志（`/var/log/cm/cm_agent.log`）和数据库日志（`/gaussdb/data/dn1/pg_log/postgresql-*.log`），发现大量关于心跳超时、节点下线和拒绝接管的记录。同时，注意到在倒换时间点附近，原主集群的DN进程PID仍然存在于操作系统进程中。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pg_catalog.gs_total_nodegroup_detail;\"",
+          "cm_ctl query -Cvd",
+          "ssh primary_host \"ps aux | grep gaussdb | grep dn1\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.replication_stat;\"",
+          "tail -100 /var/log/cm/cm_agent.log"
+        ],
+        "findings": "CM状态显示集群曾进入不可用状态，且日志中有'备DN拒绝升主'的记录。原主集群服务器上仍存在gaussdb的DN进程。备集群复制状态显示倒换前同步正常。",
+        "observed_obs": [
+          "OB-039",
+          "OB-040",
+          "OB-041",
+          "OB-055",
+          "OB-034",
+          "OB-035"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过检查网络监控和复制状态，确认倒换前数据已同步，网络无中断)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA深入分析倒换脚本和系统日志。发现倒换脚本在停止原主集群服务时，使用了`cm_ctl stop`命令，但该命令在某个DN节点上因权限问题返回了非0错误码，脚本却忽略了此错误继续执行后续的备集群升主操作。导致原主集群的一个DN未停止，仍在运行并尝试提供服务。",
+        "confirmed_rc": "A5-RC-04",
+        "evidence": "1. 倒换脚本日志显示`cm_ctl stop -n dn1`命令执行后返回了错误码，但脚本未中止。2. 在原主集群主机上，通过`ps`命令和`netstat`确认dn1进程仍在监听端口，并存在少量的活跃连接。3. CM日志中，在备集群尝试升主期间，持续收到来自原主dn1的时断时续的心跳，导致了心跳超时和节点状态混乱。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即停止仍在运行的原主DN进程，清理集群状态，并从健康的备份中恢复数据。修复倒换脚本，增加命令执行结果的严格检查，确保主集群完全停止后再进行下一步操作。",
+        "actions_taken": [
+          "在原主集群主机执行强制终止命令：`kill -9 <dn1_pid>`",
+          "使用cm_ctl工具清理故障节点状态：`cm_ctl set --mode=single_node -D /gaussdb/data/dn1 --operation=clean`",
+          "从最近的物理备份中使用gs_restore恢复受影响的数据页。",
+          "修改容灾倒换脚本，在所有`cm_ctl`命令后添加`if [ $? -ne 0 ]; then exit 1; fi`以确保步骤严格串行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

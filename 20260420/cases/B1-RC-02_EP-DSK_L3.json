@@ -1,0 +1,164 @@
+{
+  "case_id": "B1-RC-02_EP-DSK_L3",
+  "rc_node": {
+    "id": "B1-RC-02",
+    "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-02",
+        "type": "RC",
+        "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-02",
+        "to": "OB-006",
+        "mechanism": "autoanalyze被禁用或触发阈值过高，导致表的统计信息（如行数、数据分布）长期未更新，无法反映真实数据状态。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-003",
+        "mechanism": "优化器基于过时、不准确的统计信息进行成本估算，导致其选择了错误的执行计划，例如本该走索引的查询选择了全表扫描。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "错误的执行计划导致大量本该使用索引的查询转为低效的全表扫描操作，大幅增加了对数据页的读取量。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-027",
+        "mechanism": "大量全表扫描操作需要读取并加载大量数据页到共享缓冲区，导致数据库进程的内存使用量（特别是进程私有内存）激增，进而使得数据库文件（数据文件、WAL日志等）的总体大小（pg_database_size）因活跃数据被频繁访问和WAL生成而异常增长。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库文件（数据文件、WAL日志）的持续异常增长，最终占满了数据目录所在磁盘分区的可用空间，触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-003"
+      ],
+      "refutation_evidence": "DBA通过 `gsql -d postgres -c \"\\di+ public.orders;\"` 检查了频繁出现全表扫描的表（orders），发现其主键和业务查询字段上均存在索引。进一步使用 `gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE order_date > '2024-01-01';\"` 发现，即使强制使用索引（如 `SET enable_seqscan=off;`），优化器估算的索引扫描成本仍然高于全表扫描，这表明问题根源在于成本估算错误，而非索引缺失。"
+    }
+  ],
+  "narrative": {
+    "title": "因autoanalyze配置不当导致统计信息滞后，引发全表扫描风暴及磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_max_workers": "3"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）数据目录所在磁盘使用率超过95%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主节点，首先检查磁盘空间占用详情，发现数据目录（`/gaussdb/data/dn1`）下数据文件（`base/`）和WAL日志（`pg_xlog/`）目录占用巨大。同时，业务方反馈核心订单查询接口响应时间从毫秒级骤升至数十秒。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "du -sh /gaussdb/data/dn1/* | sort -rh",
+          "gsql -d postgres -c \"SELECT pg_database_size('postgres');\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_stat_all_tables WHERE schemaname NOT LIKE 'pg_%' ORDER BY n_dead_tup DESC LIMIT 10;\""
+        ],
+        "findings": "1. 数据库总大小（pg_database_size）相比一周前增长超过200GB，远超业务数据增量预期。2. `pg_stat_all_tables` 显示核心业务表 `orders` 的 `last_autoanalyze` 时间戳是两周前，而该表每日有数十万次DML操作。3. 同时观察到大量活跃会话在执行 `SELECT` 查询。",
+        "observed_obs": [
+          "OB-027",
+          "OB-006",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (排除原因见 red_herrings)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "聚焦于统计信息滞后问题，深入检查autoanalyze相关配置。",
+        "confirmed_rc": "B1-RC-02",
+        "evidence": "执行 `gsql -d postgres -c \"SHOW autovacuum; SHOW autovacuum_analyze_threshold; SHOW autovacuum_analyze_scale_factor;\"` 发现 `autovacuum=on`，但 `autovacuum_analyze_threshold` 被设置为 `10000`，`autovacuum_analyze_scale_factor` 为 `0.5`。对于 `orders` 表（当前约5000万行），触发analyze需要变更的行数达到 `10000 + 0.5 * 50000000 = 2500万行`，这是一个极高的、不合理的阈值，导致该表自达到当前数据量后，analyze从未被自动触发。进一步检查 `pg_stat_all_tables` 确认，该表自上次analyze后，`n_mod_since_analyze`（GaussDB/openGauss中可通过计算获得）已远超阈值但未触发analyze。"
+      },
+      {
+        "phase": "resolution",
+        "description": "调整autoanalyze配置，手动更新统计信息，并清理临时空间。",
+        "actions_taken": [
+          "1. 紧急调整表级analyze阈值：`gsql -d postgres -c \"ALTER TABLE orders SET (autovacuum_analyze_threshold=50000, autovacuum_analyze_scale_factor=0.01);\"`",
+          "2. 立即对关键表手动执行analyze以快速纠正统计信息：`gsql -d postgres -c \"ANALYZE VERBOSE orders;\"`",
+          "3. 观察执行计划，确认核心查询恢复索引扫描。",
+          "4. 制定计划，在业务低峰期全局调整 `autovacuum_analyze_scale_factor` 至合理值（如0.05）。",
+          "5. 清理因异常查询产生的临时文件（如有）并扩容磁盘。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

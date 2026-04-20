@@ -1,0 +1,120 @@
+{
+  "case_id": "C3-RC-06_EP-BKP_L1",
+  "rc_node": {
+    "id": "C3-RC-06",
+    "canonical_name": "主备复制延迟致主库保留WAL无法回收"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-06",
+        "type": "RC",
+        "canonical_name": "主备复制延迟致主库保留WAL无法回收",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-06",
+        "to": "OB-024",
+        "mechanism": "主备复制延迟导致备库的replay_lsn持续落后于主库的sent_lsn。根据GaussDB的WAL保留机制，主库必须保留所有未被所有备库接收并持久化的WAL文件，以防止备库需要重连时数据丢失。这些被保留的WAL文件在pg_xlog目录下持续累积，占用了大量磁盘空间，最终导致数据盘使用率超过90%的告警阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-050",
+        "mechanism": "磁盘使用率超过95%后，文件系统剩余空间不足。当使用gs_basebackup进行物理备份时，该工具需要创建临时文件并写入备份数据。由于目标数据盘空间不足，gs_basebackup进程在尝试写入文件时遭遇“No space left on device”错误，导致进程异常退出，返回非0的退出码。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备延迟导致WAL堆积，磁盘满引发物理备份失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "0",
+        "max_size_for_xlog_prune": "0",
+        "enable_xlog_prune": "on",
+        "replication_type": "1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "夜间定时物理备份任务失败告警。监控系统显示备份作业退出码为1，日志中提示“gs_basebackup: could not write to file \"./base.tar.gz\": No space left on device”。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库节点，首先检查磁盘空间使用情况。发现数据库数据目录所在分区使用率已达96%。随后检查占用空间最大的目录。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "du -sh /gaussdb/data/* | sort -rh | head -10"
+        ],
+        "findings": "/gaussdb/data目录总大小为500GB，其中pg_xlog目录占用了超过300GB空间，远超正常水平（通常应小于几十GB）。",
+        "observed_obs": [
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05",
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表/索引膨胀）：通过查询`pg_relation_size`估算用户表总大小，远小于磁盘占用总量，排除。",
+          "C3-RC-05（日志文件无限增长）：检查pg_log目录大小正常，且日志轮转策略生效，排除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于WAL目录异常增长的原因。检查主备复制状态和WAL保留情况。",
+        "confirmed_rc": "C3-RC-06",
+        "evidence": "1. 在主库执行 `SELECT * FROM pg_stat_replication;` 发现备库状态为`streaming`，但`replay_lag`字段显示延迟高达数小时。`sent_lsn`与`replay_lsn`差值巨大。\n2. 查询WAL保留情况：`SELECT * FROM pg_get_wal_replay_pause_info();` 显示由于备库延迟，大量WAL文件因`replication`原因被标记为不可删除。\n3. 检查备库`pg_log`，发现大量`WARNING: replication apply delay...`日志，结合网络监控，确认在备份任务开始前数小时，主备间网络带宽曾出现持续波动，导致备库应用WAL的速度远低于主库产生WAL的速度。主库为等待备库追平，必须保留所有未应用的WAL文件，最终撑满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "解决磁盘空间问题并修复复制延迟。",
+        "actions_taken": [
+          "1. 紧急清理：在确认备库在线后，手动切换归档模式并执行`pg_switch_xlog()`，促使部分已归档的WAL被清理。同时，临时扩大磁盘空间。",
+          "2. 修复复制延迟：排查并解决主备间网络瓶颈。在备库使用`gs_ctl querybuild -D /gaussdb/data`确认追赶进度。",
+          "3. 预防措施：调整`wal_keep_segments`为一个合理的非零值，并设置`max_size_for_xlog_prune`，避免因极端延迟无限保留WAL。加强主备网络监控和告警。",
+          "4. 重试备份：磁盘空间释放后，重新执行`gs_basebackup`备份任务，成功完成。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

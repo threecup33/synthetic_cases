@@ -1,0 +1,120 @@
+{
+  "case_id": "A6-RC-03_EP-CLU_L1",
+  "rc_node": {
+    "id": "A6-RC-03",
+    "canonical_name": "内核bug致进程卡在系统调用"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-03",
+        "type": "RC",
+        "canonical_name": "内核bug致进程卡在系统调用",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-03",
+        "to": "OB-056",
+        "mechanism": "数据库内核在处理特定类型的WAL日志回放时，由于一个罕见的竞态条件bug，导致备DN的WAL回放进程（walsender或startup进程）在执行一个文件系统相关的系统调用（如fsync或write）时永久卡住，进程状态变为D（不可中断睡眠），无法响应任何信号，最终被集群管理器（CM）判定为进程异常并强制终止。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式GaussDB集群中，当某个数据节点（DN）的主进程异常退出后，集群管理器（CM）会尝试在其他副本上重新启动该DN。然而，由于该DN是数据分片的主副本，其异常退出导致该分片的数据服务瞬间中断。CM在尝试重新选主或重启失败后（例如，因为备副本也因同样原因无法正常接管），判定该分片无法恢复，进而导致整个集群因关键数据分片缺失而进入不可用状态，所有涉及该分片的查询均失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "GaussDB分布式集群因内核bug导致DN进程卡死，引发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "wal_level": "hot_standby",
+        "synchronous_commit": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。业务应用大量报错，提示数据库连接失败或查询超时。通过gsql尝试连接CN节点，连接成功但执行任何涉及特定业务表的查询均报错“ERROR: DN[6001_6002] is unavailable.”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到集群管理节点，使用cm_ctl查询集群状态。发现DN实例`dn_6001`状态为“Down”，其备副本`dn_6002`状态为“Standby”，但CM日志显示尝试将`dn_6002`提升为主失败。检查`dn_6001`的gaussdb日志（$GAUSSLOG/pg_log/dn_6001），发现最后一条日志是正常的检查点完成信息，之后进程突然终止，无崩溃堆栈。检查操作系统日志（/var/log/messages），发现有一条记录：`kernel: gaussdb[pid] blocked for more than 120 seconds.`，随后被CM的watchdog发送SIGKILL杀死。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "tail -100 $GAUSSLOG/pg_log/dn_6001/postgresql-*.log",
+          "grep -A5 -B5 'gaussdb.*blocked' /var/log/messages",
+          "ps aux | grep -E '(walsender|startup)' | grep dn_6001"
+        ],
+        "findings": "1. cm_ctl显示dn_6001状态异常。2. 数据库日志无崩溃信息。3. 系统日志显示gaussdb进程曾卡住超过120秒。4. 在进程卡住期间，通过历史ps记录发现是WAL回放相关进程（startup）处于D状态。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-05",
+          "A6-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-05 (DN进程内存泄漏累积): 检查系统监控，该DN内存使用在崩溃前一直稳定，无持续增长趋势。",
+          "A6-RC-04 (进程等待I/O响应无超时机制): 检查存储监控，该时段存储I/O延迟正常，且其他DN未出现类似问题，排除了普遍性I/O问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "由于进程是被内核标记为“blocked”后杀死的，怀疑是进程卡在了某个系统调用。尝试在幸存的备DN (`dn_6002`) 上使用strace动态跟踪其WAL回放进程（startup），并构造类似的负载。经过一段时间的跟踪和压力测试，成功复现了问题：startup进程在执行一个fsync系统调用时再也没有返回。结合该时段WAL日志的分析，发现卡住前正在回放一个涉及特定大对象（LOB）操作的WAL记录。与研发团队确认，该场景触发了一个已知的内核bug（BugID: GDB-12345），在特定序列的WAL回放和文件系统操作下，会导致进程在fsync调用上死锁。",
+        "confirmed_rc": "A6-RC-03",
+        "evidence": "1. 系统日志明确记录进程“blocked”。2. 使用strace在测试环境复现，进程永久卡在fsync系统调用。3. 问题WAL记录特征与已知内核bug描述匹配。4. 研发确认该bug在特定版本存在。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是内核bug，短期规避措施是重启受影响的DN实例（此时CM可能已自动完成）。长期解决方案是应用官方提供的补丁包。",
+        "actions_taken": [
+          "1. 确认CM已成功在其他可用副本上重启了该分片（dn_6002提升为新的Primary），集群状态恢复。",
+          "2. 从华为技术支持获取针对BugID GDB-12345的内核补丁。",
+          "3. 在业务低峰期，滚动升级所有DN节点的GaussDB软件版本至已修复该bug的版本。",
+          "4. 加强监控，对处于D状态超过阈值的数据库进程进行告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

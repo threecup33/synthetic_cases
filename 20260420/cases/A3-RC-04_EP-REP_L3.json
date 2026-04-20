@@ -1,0 +1,164 @@
+{
+  "case_id": "A3-RC-04_EP-REP_L3",
+  "rc_node": {
+    "id": "A3-RC-04",
+    "canonical_name": "脑裂致多节点同时竞选"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-04",
+        "type": "RC",
+        "canonical_name": "脑裂致多节点同时竞选",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-04",
+        "to": "OB-039",
+        "mechanism": "网络分区导致集群分裂为两个或多个子集群，子集群内部节点间心跳正常，但跨子集群的节点间心跳无法送达，表现为多个DN心跳连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）监控到DN节点间心跳连续超时，超过故障检测阈值，判定这些节点下线，并触发故障切换流程。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "CM检测到节点下线后，启动选主流程以重新选举主DN。但由于网络分区，两个子集群的CM都认为对方节点下线，各自独立启动选主流程，导致选主流程无法在全局达成共识，始终未完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程长时间无法完成，导致集群中没有一个DN被成功选举为主节点，集群进入无主状态，所有DN均无法提供读写服务。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-034",
+        "mechanism": "集群进入无主状态后，原有的主备复制链路（WAL sender/receiver）因主节点角色丢失而中断。监控系统持续探测原有的复制连接，发现WAL LSN不再推进，误报为主备复制延迟持续升高。实际上此时已无有效的主备关系。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A3-RC-01",
+      "wrong_rc_name": "网络抖动致选主超时",
+      "supporting_obs": [
+        "OB-039",
+        "OB-040",
+        "OB-044"
+      ],
+      "refutation_evidence": "排查发现，网络监控显示节点间物理链路正常，无丢包或延迟突增。使用 `cm_ctl query -Cv` 查看CM状态，发现CM进程本身运行正常，但集群视图分裂为两个独立的‘多数派’，各自报告自己为有效集群。这表明不是临时网络抖动导致的选主超时，而是持续的网络分区导致了脑裂，使得两个分区都试图完成选主。"
+    }
+  ],
+  "narrative": {
+    "title": "网络分区引发脑裂致集群无主，误报复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "replconninfo1": "'localhost=192.168.1.10 localport=5433 localheartbeatport=5434 remotehost=192.168.1.11 remoteport=5433 remoteheartbeatport=5434'",
+        "cmserver_ha_connect_timeout": "6s",
+        "cmserver_heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：DN组 group1 的主备复制延迟持续升高，超过阈值5分钟。告警显示 sent_lsn 与 replay_lsn 差值不断拉大。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录其中一个CN节点，尝试检查复制状态和集群健康度。首先使用 gsql 连接数据库，发现连接缓慢，部分查询超时。检查集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT * FROM pg_stat_replication;\"",
+          "cm_ctl query -Cvid",
+          "cm_ctl check"
+        ],
+        "findings": "1. `pg_stat_replication` 查询无结果或显示状态异常（如 state 不为 'streaming'）。2. `cm_ctl query -Cvid` 显示集群状态为 `Unavailable`，且详细视图显示三个DN节点中，有两个显示为 `Primary`（矛盾），一个为 `Unknown`。3. `cm_ctl check` 报告集群健康检查失败。",
+        "observed_obs": [
+          "OB-041",
+          "OB-045",
+          "OB-044"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01：通过检查操作系统网络监控（如 `ping`、`netstat`）及CM日志，未发现间歇性大规模丢包。CM日志显示心跳超时是持续性的，且两个分区内的节点互相认为对方下线，这符合脑裂特征，而非短暂抖动。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析CM日志和DN日志，定位问题根源。",
+        "confirmed_rc": "A3-RC-04",
+        "evidence": "1. 分别登录三个DN节点所在主机，查看 `/var/log/gaussdb/CM-*` 日志。发现日志时间线分裂：节点1和节点2的CM日志显示它们彼此心跳正常，但认为节点3失联；节点3的CM日志显示它无法与节点1、2通信，但自身进程正常。2. 检查网络配置和交换机日志，确认在告警发生时间点，由于核心交换机ACL策略误配置，导致节点3与节点1、2之间的特定心跳端口流量被丢弃，形成了稳定的网络分区。3. 分区形成后，节点1、2构成一个‘多数派’（2/3），节点3自成一体。两个分区内的CM都满足‘多数派’条件，各自启动选主流程，并成功在各自分区内选举出‘主DN’（即脑裂），导致全局出现两个‘主节点’，集群状态矛盾，最终CM仲裁进入无主状态。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络分区，并恢复集群一致状态。",
+        "actions_taken": [
+          "1. 联系网络团队，修复核心交换机上错误的ACL策略，恢复节点3与节点1、2之间的网络连通性。",
+          "2. 网络恢复后，使用 `cm_ctl switchover` 或 `cm_ctl restart` 命令（在确认数据一致性的前提下）重启CM服务，促使CM重新进行健康检测和集群视图同步。",
+          "3. 观察 `cm_ctl query -Cvid` 输出，确认集群状态恢复为 `Normal`，且只有一个主DN。",
+          "4. 验证业务连接和主备复制状态恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

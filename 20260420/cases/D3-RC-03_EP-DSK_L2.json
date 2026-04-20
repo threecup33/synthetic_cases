@@ -1,0 +1,133 @@
+{
+  "case_id": "D3-RC-03_EP-DSK_L2",
+  "rc_node": {
+    "id": "D3-RC-03",
+    "canonical_name": "数据类型不匹配"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-03",
+        "type": "RC",
+        "canonical_name": "数据类型不匹配",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-03",
+        "to": "OB-005",
+        "mechanism": "应用层程序错误地将一个包含大量文本数据的VARCHAR字段与一个INTEGER字段进行比较，导致查询执行计划选择了错误的嵌套循环连接，并触发了隐式类型转换。由于数据量巨大且转换效率低下，该查询陷入长时间运行状态，无法完成。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-025",
+        "mechanism": "该长时间运行的查询是一个大事务的一部分，它持续产生WAL日志。由于事务未提交，其产生的WAL日志无法被回收或归档，导致pg_xlog（或pg_wal）目录下的WAL文件持续堆积，目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录位于数据库数据盘上。由于WAL文件无法被清理，其占用的磁盘空间持续增加，最终触发了磁盘使用率超过预设阈值（如90%）的告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "隐式类型转换导致查询Hang与WAL堆积引发的磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "logical",
+        "max_wal_size": "64GB",
+        "checkpoint_timeout": "15min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点数据盘使用率超过90%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查磁盘空间占用明细，发现pg_xlog目录异常巨大。随后检查当前活动会话和WAL生成情况。",
+        "commands_run": [
+          "df -h /data/gaussdb/data",
+          "du -sh /data/gaussdb/data/pg_xlog",
+          "gsql -p 26000 -d postgres -c \"SELECT pid, state, query, xact_start, now()-xact_start AS duration FROM pg_stat_activity WHERE state='active' AND xact_start IS NOT NULL ORDER BY duration DESC;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT pg_current_xlog_location(), pg_xlogfile_name(pg_current_xlog_location());\"",
+          "gsql -p 26000 -d postgres -c \"SELECT slot_name, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;\""
+        ],
+        "findings": "1. /data/gaussdb/data/pg_xlog目录占用超过50GB，远超正常范围。2. 发现一个会话（pid=12345）已运行超过2小时，状态为‘active’，其执行的SQL是一个涉及大表连接的复杂查询。3. 逻辑复制槽状态正常，无积压。4. 备库复制延迟正常。",
+        "observed_obs": [
+          "OB-025",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-06",
+          "E1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-06（主备复制延迟致主库保留WAL无法回收）：检查备库replay_lsn与主库sent_lsn，差距很小，复制延迟正常，排除。",
+          "E1-RC-04（归档命令长期失败）：检查归档目录和日志，近期归档命令执行成功，且max_wal_size未触发，排除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA深入分析长时间运行的查询语句，并检查其执行计划。",
+        "confirmed_rc": "D3-RC-03",
+        "evidence": "使用gsql的\\d+命令检查相关表结构，发现查询语句 `SELECT ... FROM large_table_a JOIN large_table_b ON a.varchar_field = b.int_field ...` 中，连接条件 `a.varchar_field = b.int_field` 存在数据类型不匹配（VARCHAR与INTEGER）。通过 `EXPLAIN (VERBOSE, COSTS OFF) ` 分析该查询，执行计划显示优化器选择了Nested Loop连接，并对`large_table_a`的每一行尝试将`varchar_field`转换为INTEGER以与`b.int_field`比较，产生了巨大的隐式转换开销，导致查询无法完成。同时，该查询位于一个未提交的事务中，持续产生WAL。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止问题会话，清理WAL空间，修正应用SQL。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(12345);` 终止长时间运行的会话。",
+          "会话终止后，检查点完成，过期的WAL文件被自动清理，磁盘使用率下降。",
+          "联系应用开发团队，修正SQL语句中的连接条件，确保数据类型一致，例如使用 `a.varchar_field = b.int_field::text` 或修改表结构。",
+          "建议在测试环境增加SQL审核，避免隐式类型转换在连接条件中出现。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

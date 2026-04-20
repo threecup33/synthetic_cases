@@ -1,0 +1,119 @@
+{
+  "case_id": "A4-RC-02_EP-QRY_L1",
+  "rc_node": {
+    "id": "A4-RC-02",
+    "canonical_name": "CN磁盘满致WAL写入失败"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-02",
+        "type": "RC",
+        "canonical_name": "CN磁盘满致WAL写入失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-02",
+        "to": "OB-024",
+        "mechanism": "CN节点数据盘被大量临时文件或日志占满，导致磁盘使用率监控告警触发。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-004",
+        "mechanism": "CN节点磁盘满导致其无法写入新的WAL日志，所有需要写WAL的事务（包括部分查询的内部操作）均被阻塞，等待磁盘空间释放，表现为所有查询响应时间急剧升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点磁盘满导致集群查询响应时间异常升高",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "wal_level": "logical",
+        "max_connections": "1000",
+        "shared_buffers": "16GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统显示业务应用大量SQL查询超时告警，用户投诉系统响应缓慢。通过gsql连接CN节点执行简单查询，发现响应时间从正常的毫秒级上升到数十秒甚至超时。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先怀疑是集群负载或网络问题。登录CN节点，检查集群状态和活跃会话。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, state, query FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events ORDER BY total_wait_time DESC LIMIT 10;\""
+        ],
+        "findings": "cm_ctl显示所有DN节点状态正常。pg_stat_activity显示大量会话状态为'active'，但查询语句本身并不复杂。wait_events视图显示排名第一的等待事件为'DataFileWrite'和'WalWrite'，等待时间异常高。这指向存储I/O问题。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01 (随机读负载突增)：检查系统监控，未发现业务有突发的随机读负载。",
+          "C4-RC-05 (存储硬件性能退化)：检查同一存储池的其他节点（如DN），I/O延迟正常，排除了共享存储硬件整体退化。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于CN节点本地存储。检查CN节点的磁盘空间和WAL目录。",
+        "confirmed_rc": "A4-RC-02",
+        "evidence": "执行命令 `df -h /gaussdb/data` 发现CN数据盘使用率为100%。进一步定位大文件，发现pg_xlog（WAL）目录大小异常，但并非唯一原因。检查pg_log目录发现大量未轮转的日志文件。根本原因是日志清理策略失效，导致日志文件无限增长占满磁盘。磁盘满后，CN进程尝试写入WAL时失败，所有需要保证持久化的事务均被挂起，表现为查询无响应。通过 `gsql -d postgres -c 'SELECT * FROM pg_stat_archiver;'` 发现last_failed_wal和last_failed_time有记录，归档因磁盘满失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘空间并修复日志配置。",
+        "actions_taken": [
+          "1. 临时清理CN节点上过期的日志文件（如pg_log下7天前的日志），释放部分磁盘空间。",
+          "2. 磁盘空间释放后，CN节点的WAL写入恢复，阻塞的查询陆续完成。",
+          "3. 修改CN节点的日志管理配置（如log_filename，log_rotation_age，log_rotation_size），确保日志自动轮转和清理。",
+          "4. 设置磁盘空间监控告警，阈值调整至90%。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

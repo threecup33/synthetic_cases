@@ -1,0 +1,232 @@
+{
+  "case_id": "A2-RC-02_EP-REP_L4",
+  "rc_node": {
+    "id": "A2-RC-02",
+    "canonical_name": "少数派DN磁盘故障"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A2-RC-02",
+        "type": "RC",
+        "canonical_name": "少数派DN磁盘故障",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-06",
+        "type": "RC",
+        "canonical_name": "autovacuum清理速率追不上写入产生死元组速率",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-009",
+        "type": "OB",
+        "canonical_name": "autovacuum进程等待锁",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A2-RC-02",
+        "to": "OB-056",
+        "mechanism": "DN所在节点的磁盘出现坏道，导致数据库进程在尝试读写特定数据文件时遭遇I/O错误，进程崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "DN进程异常退出后，集群管理器（CM）通过心跳检测机制发现该DN节点无响应，将其标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "集群检测到少数派DN（一个或多个，但未达到多数派）下线，为保证数据一致性，集群自动进入降级运行状态，停止向故障DN分发数据。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-034",
+        "mechanism": "集群降级后，主DN需要等待所有存活的备DN完成WAL日志同步才能提交事务。由于集群整体处理能力下降和网络/磁盘负载重新分布，同步流程变慢，导致主备复制延迟持续升高。"
+      },
+      {
+        "from": "B1-RC-06",
+        "to": "OB-007",
+        "mechanism": "业务存在大量UPDATE/DELETE操作，产生了大量死元组，而autovacuum的清理速度（受`autovacuum_vacuum_cost_limit`等参数限制）跟不上死元组的产生速度。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-009",
+        "mechanism": "表上死元组过多，触发了autovacuum进程进行清理。但该表上存在长时间运行的查询或事务持有AccessShareLock，导致autovacuum进程需要获取的ShareUpdateExclusiveLock被阻塞，进入锁等待。"
+      },
+      {
+        "from": "OB-009",
+        "to": "OB-010",
+        "mechanism": "autovacuum进程等待锁的事件被记录在`pg_locks`和`pg_stat_activity`视图中，表现为锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-034",
+        "mechanism": "autovacuum进程被长事务阻塞，无法及时清理WAL日志中对应的旧版本元组信息，导致备库在应用这些WAL日志时需要处理更多的数据版本，回放速度变慢，加剧了主备复制延迟。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A2-RC-03",
+      "wrong_rc_name": "少数派DN网络中断",
+      "supporting_obs": [
+        "OB-034",
+        "OB-040"
+      ],
+      "refutation_evidence": "使用`cm_ctl query`查看集群状态，发现故障DN的`peer_state`为`Down`，但通过OS命令`ping`和`ssh`测试，该节点的网络连通性正常。进一步检查`/var/log/messages`和DN的`pg_log`，未发现网络超时或连接重置的错误，而是发现了磁盘I/O错误日志。"
+    },
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "检查故障DN崩溃前的监控记录（如`dbe_perf.session_memory`、`dbe_perf.session_stat`），未发现内存使用率有异常尖峰。同时，检查OS日志`/var/log/messages`，未发现OOM Killer相关的记录。故障DN的`postgresql.conf`中`max_process_memory`配置远小于物理内存总量，排除了配置超限。崩溃日志指向具体的文件读写错误，而非内存分配失败。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式集群因DN磁盘故障及长事务阻塞autovacuum导致复制延迟飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "autovacuum": "on",
+        "autovacuum_vacuum_cost_limit": "200"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：集群主备复制延迟持续升高，且超过阈值10分钟未恢复。同时收到少量业务方反馈查询响应变慢。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录集群，首先检查集群整体状态和复制延迟详情。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -p 25308 -d postgres -c \"SELECT * FROM pg_stat_replication;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT now() - pg_last_xact_replay_timestamp() AS replication_lag FROM pg_stat_get_wal_receiver();\""
+        ],
+        "findings": "`cm_ctl query`显示集群状态为`Degraded`，有一个DN（假设为dn_6002）状态为`Down`。`pg_stat_replication`显示其他存活备DN的`replay_lag`正在持续增长。",
+        "observed_obs": [
+          "OB-043",
+          "OB-040",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-03 (通过后续网络排查排除)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于故障DN（dn_6002）。首先怀疑网络问题，进行排查；然后检查该DN的日志。同时，为了解释延迟持续增长（而不仅仅是阶跃上升），检查主库是否存在可能影响WAL生成或清理的瓶颈。",
+        "commands_run": [
+          "ping -c 5 <dn_6002_ip>",
+          "ssh <dn_6002_ip> 'tail -100 /var/log/messages'",
+          "ssh <dn_6002_ip> 'find /gaussdb/data/dn_6002/pg_log -name \"*.log\" -mmin -30 | xargs tail -50'",
+          "gsql -p 25308 -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, n_dead_tup/n_live_tup::float as dead_ratio FROM pg_stat_user_tables WHERE n_dead_tup > 1000 ORDER BY dead_ratio DESC LIMIT 5;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT pid, usename, query, wait_event_type, wait_event, state FROM dbe_perf.session_stat WHERE wait_event_type = 'Lock';\"",
+          "gsql -p 25308 -d postgres -c \"SELECT relation::regclass, mode, granted, pid, query FROM pg_locks l JOIN dbe_perf.session_stat s ON l.pid = s.pid WHERE NOT granted AND mode LIKE '%Exclusive%';\"",
+          "gsql -p 25308 -d postgres -c \"SELECT datname, pid, usename, application_name, state, xact_start, now() - xact_start AS duration, query FROM dbe_perf.session_stat WHERE state = 'active' AND now() - xact_start > interval '1 hour';\""
+        ],
+        "findings": "1. 网络连通性正常，`/var/log/messages`无网络丢包记录。2. DN日志`pg_log`中发现大量\"could not read block XXX in file 'base/XXX/XXX': Input/output error\"错误，随后进程终止。确认为磁盘I/O错误。3. 主库上发现某核心业务表的死元组比例高达40%。4. 发现一个autovacuum进程在等待`ShareUpdateExclusiveLock`，阻塞它的是一个已运行超过2小时的长查询（持`AccessShareLock`）。",
+        "observed_obs": [
+          "OB-056",
+          "OB-007",
+          "OB-009",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "B1-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (通过内存监控和日志排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "综合所有证据，确认根本原因有两个，并汇聚导致复制延迟持续升高。",
+        "confirmed_rc": "A2-RC-02, B1-RC-06",
+        "evidence": "1. **直接原因(A2-RC-02)**：故障DN（dn_6002）的OS磁盘出现物理坏道，导致数据库进程读写数据文件时发生I/O错误而崩溃（OB-056）。CM检测到后将其下线（OB-040），集群进入降级状态（OB-043）。这直接导致了数据分片处理能力下降和同步路径变化，引发初始的复制延迟。2. **加剧原因(B1-RC-06)**：主库上存在高死元组表，且autovacuum清理进程被长事务阻塞（OB-009, OB-010）。这导致WAL日志中旧版本元组信息无法被及时清理，备库回放时需要处理更多数据，回放效率降低，使得在集群降级的基础上，复制延迟持续恶化（OB-034）。磁盘错误日志和锁等待查询结果互为印证。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急恢复和后续优化措施。",
+        "actions_taken": [
+          "1. **紧急恢复**：联系基础设施团队更换故障DN节点的磁盘。使用`gs_ctl build`从其他正常副本重建该DN数据目录，并`cm_ctl start`将其重新加入集群。",
+          "2. **解除阻塞**：与业务方协调后，终止阻塞autovacuum的长查询事务（`SELECT pg_terminate_backend(pid)`）。",
+          "3. **空间回收**：手动对高死元组比例的表执行`VACUUM ANALYZE`。",
+          "4. **配置优化**：评估并调整`autovacuum_vacuum_cost_limit`和`autovacuum_naptime`，加快高负载表的清理速度。",
+          "5. **监控加强**：将磁盘SMART健康状态纳入监控，并设置死元组比例告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

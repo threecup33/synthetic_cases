@@ -1,0 +1,133 @@
+{
+  "case_id": "A3-RC-04_EP-CLU_L2",
+  "rc_node": {
+    "id": "A3-RC-04",
+    "canonical_name": "脑裂致多节点同时竞选"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-04",
+        "type": "RC",
+        "canonical_name": "脑裂致多节点同时竞选",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-04",
+        "to": "OB-039",
+        "mechanism": "由于网络分区（脑裂），集群分裂为两个或多个无法通信的组。每个组内的节点可以互相通信，但组间通信中断。这导致不同组的节点无法收到对方的心跳包，从而在各自的CM（Cluster Manager）视角下，对方组的节点心跳连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-044",
+        "mechanism": "CM检测到多个DN心跳超时，判断原主DN可能故障或失联。根据高可用协议，CM会触发选主流程，尝试从存活的备DN中选举新的主DN。然而，由于脑裂导致存在两个独立的网络分区，每个分区内的CM都会独立触发选主流程，试图选举自己分区内的节点为主。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-041",
+        "mechanism": "两个网络分区同时进行选主，且都无法获得整个集群的多数派投票（因为节点被分割）。选主流程因无法达成共识而无法完成，集群无法产生一个被所有存活节点公认的主DN。没有有效的主DN，客户端无法执行读写操作，导致集群整体服务不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络分区引发脑裂，导致GaussDB主备集群选主僵局",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(node1,node2)",
+        "replconninfo1": "localhost=192.168.1.10 localport=5432 localheartbeatport=5434 remotehost=192.168.1.11 remoteport=5432 remoteheartbeatport=5434"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警。DBA尝试通过gsql连接数据库，均返回“FATAL: no valid replication connection available”或连接超时错误。集群管理页面显示集群状态为“不可用”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录其中一个节点（node1），首先检查集群管理器（CM）状态和数据库进程。",
+        "commands_run": [
+          "cm_ctl query",
+          "cm_ctl status",
+          "ps -ef | grep gaussdb",
+          "gsql -p 5432 -c \"select * from pg_stat_replication;\""
+        ],
+        "findings": "1. `cm_ctl query` 显示集群状态为“Unavailable”。CM进程运行正常。2. `cm_ctl status` 详细输出显示，三个DN实例进程均存在，但CM认为node2和node3的心跳状态异常。3. gsql命令无法连接到本地数据库实例，提示无法找到有效的主DN连接。",
+        "observed_obs": [
+          "OB-039",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-02",
+          "A3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01：网络抖动通常短暂，不会导致所有节点间心跳持续超时并触发不可恢复的选主僵局。检查系统日志未发现网络接口频繁up/down记录。",
+          "A3-RC-02：备DN拒绝接管通常发生在单个备库落后时，不会导致所有节点间心跳同时超时和集群完全不可用。且当前状态显示无主，而非有主但备库拒绝。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "为了查明心跳超时的根本原因，DBA登录到另外两个节点（node2, node3）检查CM日志和网络连通性。关键发现网络分区导致了脑裂。",
+        "confirmed_rc": "A3-RC-04",
+        "evidence": "1. 分别查看三个节点的CM日志（`/var/log/cm/cm_agent.log`）。发现node1的日志显示与node2、node3的心跳超时。node2的日志显示与node1心跳超时，但与node3通信正常。node3的日志显示与node1心跳超时，但与node2通信正常。这表明网络分裂为两个分区：{node1} 和 {node2, node3}。2. 在node1上执行 `ping 192.168.1.11` (node2) 和 `ping 192.168.1.12` (node3) 均超时。在node2上执行 `ping 192.168.1.10` (node1) 超时，但 `ping 192.168.1.12` (node3) 正常。证实了node1与node2、node3之间的网络链路中断，而node2与node3之间网络正常。3. 检查交换机日志，确认连接node1的物理端口在故障时间点因误配置被隔离（STP blocking），导致node1从集群网络中被分割出去。分区{node2, node3}内的CM检测到node1失联，触发选主。分区{node1}内的CM检测到node2和node3失联，也触发选主。双方都无法获得2个节点的投票（总节点数3），选主流程无法完成，集群陷入无主不可用状态。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络分区，恢复集群统一视图，并完成主DN选举。",
+        "actions_taken": [
+          "1. 联系网络管理员，修复交换机端口配置，恢复node1与node2、node3的网络连通性。",
+          "2. 网络恢复后，在任意节点（如node2）上执行 `cm_ctl switchover -n node2`，指定一个节点作为新的主DN，强制完成角色切换。",
+          "3. 使用 `cm_ctl query` 和 `cm_ctl status` 确认集群状态恢复为“Normal”，主备复制关系建立。",
+          "4. 验证业务连接和读写操作恢复正常。",
+          "5. 复盘网络变更流程，增加前置检查和后置验证，避免误操作导致网络分区。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

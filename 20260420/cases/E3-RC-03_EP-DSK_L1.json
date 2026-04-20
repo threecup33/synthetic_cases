@@ -1,0 +1,120 @@
+{
+  "case_id": "E3-RC-03_EP-DSK_L1",
+  "rc_node": {
+    "id": "E3-RC-03",
+    "canonical_name": "目标节点资源不足（磁盘/内存）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-03",
+        "type": "RC",
+        "canonical_name": "目标节点资源不足（磁盘/内存）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-03",
+        "to": "OB-025",
+        "mechanism": "目标备节点磁盘空间不足，导致主节点产生的WAL日志无法在备节点及时归档和清理，WAL日志在备节点的pg_xlog目录下持续累积，目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（pg_xlog）的异常增长直接占用了大量磁盘空间，导致备节点的整体磁盘使用率迅速超过告警阈值（如90%）。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备节点磁盘空间不足导致WAL积压及磁盘告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive_path/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出告警，显示备节点（Standby）的磁盘使用率已达到95%，超过预设的90%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录备节点，首先检查磁盘空间占用情况，发现pg_xlog目录占用异常。随后检查主备复制状态和归档状态。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/gaussdb/data/pg_xlog",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_get_wal_senders();\"",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_archiver;\""
+        ],
+        "findings": "1. 备节点/data分区使用率95%。2. pg_xlog目录大小超过200GB，远超正常范围。3. 主备复制连接正常，但备节点pg_stat_archiver视图显示last_failed_wal和last_failed_time有近期记录，表明归档命令近期执行失败。4. 检查归档目标路径（/archive_path）发现该路径所在磁盘已满。",
+        "observed_obs": [
+          "OB-024",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "E3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01：归档进程长期阻塞致WAL无法释放。虽然现象符合，但进一步检查发现归档命令配置的路径（/archive_path）是备节点本地路径，其磁盘满直接导致归档失败，这属于运维操作（归档）执行时目标节点资源不足的问题，而非单纯的数据库内部进程阻塞。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "确认根因为备节点（目标节点）用于归档的本地磁盘空间耗尽，导致归档命令持续失败，WAL日志无法被及时清理，在pg_xlog目录下堆积，最终触发磁盘使用率告警。",
+        "confirmed_rc": "E3-RC-03",
+        "evidence": "1. 归档命令配置为复制到备节点本地路径（archive_command = 'cp %p /archive_path/%f'）。2. 命令执行失败日志（last_failed_wal）。3. 目标路径/archive_path所在磁盘使用率为100%。4. 清理/archive_path部分文件后，观察到归档恢复，pg_xlog目录增长停止。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理归档目录过期文件，并修改归档策略。",
+        "actions_taken": [
+          "1. 登录备节点，清理/archive_path下的历史归档文件，释放磁盘空间。",
+          "2. 检查并调整归档清理策略（如使用归档工具定期清理），确保目标路径有足够空间。",
+          "3. 监控归档目标路径的磁盘使用率，并设置告警。",
+          "4. 考虑将归档路径配置到具有更大容量或独立存储的设备上。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

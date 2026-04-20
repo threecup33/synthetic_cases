@@ -1,0 +1,206 @@
+{
+  "case_id": "C5-RC-02_EP-CLU_L4",
+  "rc_node": {
+    "id": "C5-RC-02",
+    "canonical_name": "主备同步数据量突增"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-02",
+        "type": "RC",
+        "canonical_name": "主备同步数据量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-04",
+        "type": "RC",
+        "canonical_name": "work_mem不足致磁盘排序",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-04",
+        "to": "OB-002",
+        "mechanism": "work_mem配置过低，导致大量排序和Hash操作无法在内存中完成，必须将中间结果写入磁盘临时文件。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-025",
+        "mechanism": "大量临时文件的生成会产生大量WAL日志，因为临时文件的操作（如创建、写入、删除）在GaussDB中也会记录WAL，以确保事务的原子性和持久性，导致WAL日志量激增。"
+      },
+      {
+        "from": "C5-RC-02",
+        "to": "OB-032",
+        "mechanism": "主备同步的数据量（主要是WAL日志）突然大幅增加，导致主备节点间的网络传输流量急剧上升，接近物理带宽上限。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-032",
+        "mechanism": "WAL日志量的异常增长直接导致主库向备库同步的WAL数据量激增，从而推高了网络带宽使用率。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络带宽持续饱和，导致网络设备（如交换机）的缓冲区溢出，进而引发数据包丢失，丢包率上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-034",
+        "mechanism": "网络丢包导致WAL传输失败和重传，严重影响了主备数据同步的效率，使得备库的replay_lsn持续落后于主库的sent_lsn，复制延迟不断升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-039",
+        "mechanism": "持续的高复制延迟和网络不稳定，影响了DN节点间通过心跳机制进行的健康状态检测，导致多个DN节点的心跳包因网络拥塞和丢包而连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "集群管理器（CM）检测到多个DN心跳超时，认为这些节点已故障，触发了集群保护机制，将集群状态置为不可用，以防止数据不一致。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-01",
+      "wrong_rc_name": "大量数据复制/迁移占用带宽",
+      "supporting_obs": [
+        "OB-032"
+      ],
+      "refutation_evidence": "通过 `gsql` 连接数据库，查询 `pg_stat_replication` 和 `dbe_perf.session_stat`，未发现任何活跃的 `gs_basebackup`、逻辑复制或大规模 `COPY` 操作。同时检查后台进程 `ps aux | grep -E '(gs_basebackup|gs_dump)'` 也未发现相关进程。网络流量监控显示流量主要发生在主备DN之间，而非与外部备份服务器之间。"
+    },
+    {
+      "wrong_rc_id": "C5-RC-03",
+      "wrong_rc_name": "业务查询返回超大结果集",
+      "supporting_obs": [
+        "OB-032",
+        "OB-004"
+      ],
+      "refutation_evidence": "分析 `dbe_perf.statement` 视图，排查故障时间点附近执行时间长的SQL。发现确实有查询响应时间升高（OB-004），但这些查询返回的结果集行数均在千级，数据量不大（通过 `EXPLAIN ANALYZE` 查看实际返回行数）。网络抓包分析（`tcpdump` 采样）显示，主备间同步数据包的大小和频率远高于应用连接返回结果的数据包，表明带宽主要被同步流量消耗。"
+    }
+  ],
+  "narrative": {
+    "title": "work_mem不足引发WAL激增与网络拥塞致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "1MB",
+        "wal_level": "logical",
+        "max_connections": "1000",
+        "replconninfo1": "localhost:xxxx localhost=xxxx"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警。DBA通过CM管理界面和命令 `cm_ctl query -Cvid` 确认，集群状态显示为“Unavailable”，所有业务连接中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群组件状态。使用 `cm_ctl query` 发现两个DN实例状态为“Unknown”，心跳超时。检查DN日志（`pg_log/postgresql-*.log`），发现大量“WAL sender process”连接超时和复制的警告信息。同时，操作系统监控显示，主备节点间的网络带宽利用率在故障前30分钟内持续超过95%。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "cat /proc/net/dev | grep eth0"
+        ],
+        "findings": "DN心跳超时，主备网络带宽饱和，WAL发送进程报错。",
+        "observed_obs": [
+          "OB-039",
+          "OB-032",
+          "OB-035"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01",
+          "C5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-01 (无备份/迁移任务)",
+          "C5-RC-03 (业务结果集非主因)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除外部数据复制和业务大查询后，聚焦于数据库内部产生的同步流量。检查WAL生成情况：`SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')/1024/1024 AS wal_size_mb;` 并对比历史，发现WAL生成速率异常高。进一步分析 `dbe_perf.statement`，定位到几条在故障前开始运行的、涉及大表排序和聚合的报表SQL。使用 `EXPLAIN (ANALYZE, BUFFERS) ` 分析这些SQL，发现执行计划中出现了大量的“Disk: xxxkB”的临时文件使用。检查 `work_mem` 参数，发现配置仅为1MB，对于当前的查询负载严重不足。同时，网络设备监控显示丢包率在带宽饱和后显著上升。",
+        "confirmed_rc": "C5-RC-02, B1-RC-04",
+        "evidence": "1. SQL执行计划显示大量磁盘排序（`Sort Method: external merge Disk: ...`），对应OB-002。2. `pg_stat_wal` 或WAL目录大小监控显示，在相关SQL运行期间WAL写入速率飙升数倍，对应OB-025。3. 网络监控图表清晰显示，WAL激增时间点与网络带宽利用率达到100%、丢包率上升的时间点完全吻合，形成C5-RC-02 -> OB-032 -> OB-033的因果链。4. `work_mem=1MB`的配置过低，是导致磁盘排序的根本原因（B1-RC-04）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急扩容：临时调整 `work_mem` 到适当值（如16MB），仅对当前会话生效，优先让关键查询完成。2. 优化查询：与开发团队评审问题SQL，增加合适的索引，避免不必要的排序。3. 参数调优：在业务低峰期，全局调整 `work_mem` 参数至合理范围，并考虑设置会话级覆盖。4. 网络与监控：建议扩容主备间网络带宽，并增强对WAL生成速率、临时文件数量、网络丢包率的监控告警。",
+        "actions_taken": [
+          "gsql -c \"SET work_mem TO '16MB';\" (对特定会话)",
+          "创建优化索引",
+          "修改 postgresql.conf 中 work_mem=8MB 并重启",
+          "配置网络QoS策略"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

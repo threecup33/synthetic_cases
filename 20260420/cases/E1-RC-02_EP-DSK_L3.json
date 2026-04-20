@@ -1,0 +1,164 @@
+{
+  "case_id": "E1-RC-02_EP-DSK_L3",
+  "rc_node": {
+    "id": "E1-RC-02",
+    "canonical_name": "备库I/O能力不足（apply lag）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-02",
+        "type": "RC",
+        "canonical_name": "备库I/O能力不足（apply lag）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-02",
+        "to": "OB-034",
+        "mechanism": "备库磁盘I/O性能差，导致WAL日志回放速度远低于主库发送速度，sent_lsn与replay_lsn差距持续拉大，复制延迟升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-025",
+        "mechanism": "由于备库回放慢，主库需要保留更多的WAL日志文件以备备库同步，无法及时清理pg_xlog目录下的旧WAL文件，导致WAL目录占用空间持续增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-037",
+        "mechanism": "WAL目录空间持续增长，最终占满归档目标目录所在的同一块磁盘，导致归档进程执行归档命令时因目标磁盘无可用空间而失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-006",
+        "mechanism": "归档失败后，主库的autovacuum进程无法清理旧的WAL段，进而阻塞了部分需要清理死元组以更新统计信息的autovacuum操作，导致部分表的统计信息无法及时更新，严重滞后。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-024",
+        "mechanism": "统计信息滞后导致优化器对表大小的估算严重偏差，一个本应使用索引的批量更新查询错误地选择了全表扫描，产生了远超预期的临时文件和WAL日志，瞬间写满数据盘剩余空间，触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E1-RC-01",
+      "wrong_rc_name": "网络带宽不足致同步延迟",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA使用 `gsql -d postgres -p 5432 -c \"SELECT sender_sent_location, receiver_replay_location, sync_percent FROM pg_stat_get_wal_senders();\"` 在主库查询，发现sent_lsn增长正常，且备库replay_lsn也在缓慢增长，说明WAL日志已成功传输到备库。同时，使用 `sar -n DEV 1 5` 监控主备间网络流量，发现带宽利用率仅为30%，远未达到瓶颈，排除了网络带宽不足导致延迟的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "备库磁盘I/O瓶颈引发连锁反应致主库磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "archive_mode": "on",
+        "archive_command": "'cp %p /archive/%f'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发主库（Primary）数据目录所在磁盘使用率超过95%的告警。DBA登录主库节点确认，`df -h` 显示 `/gaussdb/data` 挂载点使用率已达98%。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先检查空间占用最大的目录。使用 `du -sh /gaussdb/data/* | sort -rh | head -10` 发现 `pg_xlog` 目录异常巨大，超过200GB。同时，检查 `pg_log` 发现大量归档失败的日志。使用 `gsql` 连接数据库，查询复制状态和归档状态。",
+        "commands_run": [
+          "du -sh /gaussdb/data/* | sort -rh | head -10",
+          "tail -100 /gaussdb/data/pg_log/postgresql-*.log",
+          "gsql -d postgres -p 5432 -c \"SELECT sender_sent_location, receiver_replay_location, sync_percent FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -p 5432 -c \"SELECT * FROM pg_stat_archiver WHERE last_failed_time > now() - interval '1 hour';\"",
+          "sar -n DEV 1 5"
+        ],
+        "findings": "1. `pg_xlog` 目录异常膨胀。2. `pg_stat_get_wal_senders` 显示备库replay_lsn严重落后于主库sent_lsn，延迟达数GB。3. `pg_stat_archiver` 显示最近1小时归档频繁失败，失败原因为“No space left on device”。4. 主备间网络带宽充足。",
+        "observed_obs": [
+          "OB-025",
+          "OB-034",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01 — 网络带宽测试显示充足，排除。",
+          "C3-RC-01 — 归档失败是结果，不是WAL积压的初始原因，且检查发现归档目标盘与数据盘是同一块盘，空间已满。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA登录备库进行深入排查。检查备库的I/O状况和回放进程。发现一个关键现象：在备库执行大量I/O密集型查询时，回放延迟会急剧增加。",
+        "confirmed_rc": "E1-RC-02",
+        "evidence": "在备库执行 `iostat -x 1`，发现 `sdb` 磁盘（数据盘）的 `%util` 持续接近100%，`await` 高达数百毫秒。同时，使用 `gsql` 在备库查询 `SELECT pg_current_xlog_replay_location(), pg_last_xlog_replay_location();` 并观察一段时间，发现回放位置增长极其缓慢。结合主库WAL发送正常，确认根本原因是备库磁盘I/O性能严重不足，无法及时消化主库发送的WAL日志，导致主库WAL堆积并最终引发空间问题。进一步调查发现，该备库虚拟机被分配了低性能的云盘，且与其它非数据库应用共享，在业务高峰时段I/O争抢严重。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时和长期措施解决。",
+        "actions_taken": [
+          "临时措施：1. 紧急清理主库 `/archive/` 目录下的部分历史备份文件，释放磁盘空间。2. 在备库暂时停止一个非关键的批处理任务，减轻I/O压力。3. 手动执行 `gs_basebackup` 从主库拉取一个新的基础备份到新磁盘，准备重建备库。",
+          "长期措施：1. 为备库申请并挂载高性能的独立云盘，将数据目录迁移至此盘。2. 调整主库 `wal_keep_segments` 为一个更合理的值。3. 将归档目录配置到与数据盘独立的存储上。4. 优化备库上的非数据库负载，确保数据库回放进程的I/O优先级。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

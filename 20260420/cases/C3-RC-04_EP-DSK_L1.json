@@ -1,0 +1,121 @@
+{
+  "case_id": "C3-RC-04_EP-DSK_L1",
+  "rc_node": {
+    "id": "C3-RC-04",
+    "canonical_name": "备份文件未定期清理"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-04",
+        "type": "RC",
+        "canonical_name": "备份文件未定期清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-04",
+        "to": "OB-051",
+        "mechanism": "备份策略配置了每日全量备份，但未配置备份文件清理策略（如保留天数或数量），导致备份目录下的历史备份文件持续累积，占用了大量磁盘空间，最终使得备份目标路径的剩余空间低于安全阈值。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-024",
+        "mechanism": "备份目标路径位于数据库主DN的数据盘上，该路径剩余空间不足导致整个数据盘的使用率持续攀升，最终触发磁盘使用率超过90%的告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因备份文件未清理导致数据库主节点磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /data/backup/wal_archive/%f",
+        "backup_dir": "/data/backup/full_backup"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，提示数据库主节点（Primary）的 `/data` 分区磁盘使用率超过90%阈值。告警显示使用率在24小时内从75%快速上升至92%。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主节点，首先检查数据库数据目录大小，排除数据表膨胀或WAL日志堆积的可能性。",
+        "commands_run": [
+          "df -h /data",
+          "gsql -d postgres -c \"SELECT pg_database.datname, pg_size_pretty(pg_database_size(pg_database.datname)) AS size FROM pg_database;\"",
+          "du -sh /data/gaussdb/data/pg_xlog/",
+          "du -sh /data/gaussdb/data/pg_tblspc/"
+        ],
+        "findings": "`/data` 分区总容量为1TB，已使用920GB。数据库总大小约为300GB，WAL目录（pg_xlog）大小正常（约20GB），表空间无异常。发现 `/data/backup/full_backup` 目录占用空间巨大，超过500GB。",
+        "observed_obs": [
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-01",
+          "C3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03：表/索引膨胀致空间持续增长。排除原因：数据库总大小稳定，与告警前相比无明显增长。",
+          "C3-RC-01：归档进程长期阻塞致WAL无法释放。排除原因：WAL目录大小正常，归档命令执行日志无失败记录。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "深入检查备份目录，确认根因为备份文件累积。",
+        "confirmed_rc": "C3-RC-04",
+        "evidence": "执行 `ls -lh /data/backup/full_backup/ | wc -l` 发现目录下有超过60个以日期命名的全量备份文件（如 `backup_2024-12-01.tar.gz`），最早的备份文件可追溯到两个月前。检查备份脚本和定时任务（crontab），发现备份任务（使用 `gs_basebackup`）配置了每日执行，但脚本中或任务配置里均未包含删除过期备份文件的逻辑。同时，模拟执行备份命令 `gs_basebackup -D /data/backup/full_backup/test_backup -h 127.0.0.1 -p 5432` 失败，报错信息明确提示“磁盘空间不足”，这直接对应了 OB-051 现象。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理过期备份文件并优化备份策略。",
+        "actions_taken": [
+          "1. 根据备份保留策略（例如保留最近30天），手动清理 `/data/backup/full_backup/` 目录下30天前的历史备份文件。",
+          "2. 修改备份脚本，在生成新备份前，增加删除旧备份的逻辑，例如 `find /data/backup/full_backup -name 'backup_*.tar.gz' -mtime +30 -delete`。",
+          "3. 验证清理后磁盘空间释放，`/data` 分区使用率下降至约45%。",
+          "4. 重新执行 `gs_basebackup` 命令，备份成功完成。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

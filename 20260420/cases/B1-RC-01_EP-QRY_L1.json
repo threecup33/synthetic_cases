@@ -1,0 +1,123 @@
+{
+  "case_id": "B1-RC-01_EP-QRY_L1",
+  "rc_node": {
+    "id": "B1-RC-01",
+    "canonical_name": "缺少必要索引"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-01",
+        "type": "RC",
+        "canonical_name": "缺少必要索引",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-01",
+        "to": "OB-001",
+        "mechanism": "由于表`t_order`缺少对`customer_id`和`order_date`字段的复合索引，当查询条件包含这两个字段时，优化器无法选择索引扫描，只能退而求其次选择全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "对包含数千万行数据的`t_order`表进行全表扫描，需要顺序读取大量数据页，导致I/O开销巨大，查询执行时间从毫秒级飙升至分钟级，响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "核心业务订单查询因缺少复合索引导致全表扫描，响应时间从毫秒级恶化至分钟级",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "maintenance_work_mem": "2GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，核心业务‘订单历史查询’接口平均响应时间从平日的50ms左右飙升至超过2分钟，大量请求超时，用户投诉激增。通过gsql连接到数据库，在`pg_stat_activity`中观察到大量状态为‘active’的该类型查询语句。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查数据库整体负载和资源使用情况，排除系统级瓶颈。然后聚焦于问题SQL语句本身，分析其执行计划。",
+        "commands_run": [
+          "gsql -d mydb -c \"SELECT pid, query, state, now() - xact_start AS duration FROM pg_stat_activity WHERE query LIKE '%t_order%customer_id%order_date%' AND state = 'active';\"",
+          "gsql -d mydb -c \"SELECT datname, usename, application_name, client_addr FROM pg_stat_activity WHERE query LIKE '%t_order%customer_id%order_date%' AND state = 'active';\"",
+          "gsql -d mydb -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM t_order WHERE customer_id = 12345 AND order_date >= '2024-01-01' ORDER BY order_date DESC LIMIT 100;\"",
+          "gsql -d mydb -c \"SELECT schemaname, tablename, indexname FROM pg_indexes WHERE tablename = 't_order';\"",
+          "gsql -d mydb -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_stat_user_tables WHERE relname = 't_order';\""
+        ],
+        "findings": "1. 系统级CPU、内存、I/O使用率均正常，未发现瓶颈。2. 问题SQL的执行计划显示为`Seq Scan on t_order`，扫描了全表约5000万行数据，执行时间超过120秒。3. 检查`t_order`表的索引，发现仅有主键索引`order_id_pk`，缺少针对`customer_id`和`order_date`的复合索引。4. 表的统计信息近期已更新，`last_autoanalyze`为几小时前。",
+        "observed_obs": [
+          "OB-001",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02",
+          "B1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-02：统计信息`last_autoanalyze`时间很近，采样率默认，判断统计信息未过时。",
+          "B1-RC-04：执行计划中未出现`temp files`或`Disk`字样，且`work_mem`配置足够处理LIMIT 100的排序，排除内存不足导致磁盘排序。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "结合执行计划和索引现状，确认性能问题的根本原因。",
+        "confirmed_rc": "B1-RC-01",
+        "evidence": "1. `EXPLAIN`输出明确显示执行计划为`Seq Scan`。2. `pg_indexes`查询结果证实`t_order`表上不存在`(customer_id, order_date)`或类似组合的索引。3. 业务查询模式（按客户和时间范围筛选并排序）与缺失的索引列高度匹配。综合判断，缺少必要的复合索引是导致优化器被迫选择全表扫描，进而引发查询响应时间异常升高的根本原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "为问题表创建合适的复合索引，并验证效果。",
+        "actions_taken": [
+          "在业务低峰期，使用gsql执行创建索引命令：`CREATE INDEX CONCURRENTLY idx_t_order_customer_date ON t_order(customer_id, order_date DESC);`",
+          "索引创建完成后，再次执行`EXPLAIN (ANALYZE)`验证，确认执行计划已变为`Index Scan using idx_t_order_customer_date`，执行时间恢复至毫秒级。",
+          "通知应用团队验证接口性能，确认响应时间恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

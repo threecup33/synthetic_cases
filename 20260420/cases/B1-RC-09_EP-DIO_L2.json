@@ -1,0 +1,132 @@
+{
+  "case_id": "B1-RC-09_EP-DIO_L2",
+  "rc_node": {
+    "id": "B1-RC-09",
+    "canonical_name": "并行查询配置不当"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-09",
+        "type": "RC",
+        "canonical_name": "并行查询配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-09",
+        "to": "OB-001",
+        "mechanism": "并行查询配置不当（max_parallel_workers_per_gather设置过高），导致优化器为大量中等规模查询生成并行全表扫描计划，每个并行工作进程都会发起独立的顺序扫描，显著增加了对基表的I/O读取总量。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-002",
+        "mechanism": "大量并发执行的并行全表扫描，每个扫描都可能涉及排序或哈希聚合操作。由于work_mem配置未相应调整，每个并行工作进程分配到的内存不足以在内存中完成排序或哈希，导致大量临时文件（temp files）被写入磁盘的临时目录。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-028",
+        "mechanism": "大量临时文件的并发写入操作，与并行全表扫描产生的数据页读取I/O叠加，超出了底层存储设备的I/O处理能力，导致磁盘I/O队列深度增加，平均等待时间（await）持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "并行查询配置过高引发磁盘I/O风暴",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_worker_processes": "64",
+        "max_parallel_workers": "32",
+        "max_parallel_workers_per_gather": "8",
+        "work_mem": "4MB",
+        "temp_file_limit": "-1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘I/O延迟告警。DBA观察到数据库主节点所在服务器的磁盘平均等待时间（await）持续超过100ms，远高于正常基线（<10ms）。同时，业务侧反馈多个报表查询响应时间显著变慢。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录数据库主节点，检查当前活跃会话和I/O相关系统视图，以定位高I/O负载的来源。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state='active' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT datname, temp_files, temp_bytes FROM dbe_perf.stat_database WHERE datname NOT LIKE 'template%';\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, seq_scan, seq_tup_read FROM dbe_perf.stat_all_tables ORDER BY seq_tup_read DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT query, plan FROM dbe_perf.statement_history WHERE query_start > now() - interval '10 minutes' AND query LIKE '%SELECT%' ORDER BY total_time DESC LIMIT 5;\""
+        ],
+        "findings": "1. 发现大量活跃会话正在执行相似的报表查询，状态为‘active’。2. stat_database显示temp_files和temp_bytes在短时间内激增。3. stat_all_tables显示几个大表的seq_scan和seq_tup_read计数快速上升。4. statement_history中捕获到的执行计划显示，这些报表查询都使用了并行计划，并行度为8，且计划中包含‘Gather’节点和多个‘Seq Scan’工作进程。",
+        "observed_obs": [
+          "OB-001",
+          "OB-002",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": "C4-RC-01（随机读负载突增）：检查pg_stat_statements发现高负载查询均为报表类分析查询，模式固定，非随机点查。B1-RC-01（缺少必要索引）：检查相关表的索引情况，发现已有针对查询条件的B-tree索引，但执行计划显示优化器选择了并行全表扫描而非索引扫描。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA深入分析执行计划选择的原因，并检查并行查询相关配置。",
+        "confirmed_rc": "B1-RC-09",
+        "evidence": "1. 执行 `gsql -d postgres -c 'SHOW max_parallel_workers_per_gather;'` 显示参数值为8。2. 结合之前捕获的执行计划，确认优化器为这些中等数据量（单表数千万行）的报表查询分配了最大并行度（8个worker）。3. 每个并行worker独立进行全表扫描和后续的排序/聚合，由于work_mem（4MB）配置较低，每个worker的排序操作都溢出到磁盘，产生了8倍的临时文件写入压力。4. 临时文件目录（`/data/gaussdb/tmp`）的I/O监控与系统级高await完全吻合。根本原因是max_parallel_workers_per_gather全局设置过高，未考虑具体查询的数据量和集群并发场景，导致大量并发查询触发高并行度，引发I/O资源争抢。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低并行度以缓解I/O压力，并制定长期优化策略。",
+        "actions_taken": [
+          "在业务低峰期，通过gsql连接数据库，执行 `ALTER SYSTEM SET max_parallel_workers_per_gather TO 2;` 并 `SELECT pg_reload_conf();` 动态降低全局并行度。",
+          "观察磁盘I/O await指标和业务查询响应时间，确认已恢复正常。",
+          "建议开发团队对特定超大型表查询在语句级使用 `SET max_parallel_workers_per_gather = N;` 进行精细控制。",
+          "规划后续调整：根据服务器CPU核数和存储I/O能力，重新评估并设置合理的max_parallel_workers、max_parallel_workers_per_gather全局值，并适当增加work_mem以减少临时文件产生。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

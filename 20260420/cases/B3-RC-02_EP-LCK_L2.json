@@ -1,0 +1,128 @@
+{
+  "case_id": "B3-RC-02_EP-LCK_L2",
+  "rc_node": {
+    "id": "B3-RC-02",
+    "canonical_name": "DDL操作与DML争AccessExclusiveLock"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-02",
+        "type": "RC",
+        "canonical_name": "DDL操作与DML争AccessExclusiveLock",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-02",
+        "to": "OB-010",
+        "mechanism": "业务应用在事务中执行UPDATE操作，对目标行获取了RowExclusiveLock。同时，运维脚本在另一个会话中执行ALTER TABLE ADD COLUMN DDL，该操作需要获取目标表的AccessExclusiveLock。由于UPDATE持有的RowExclusiveLock与DDL需要的AccessExclusiveLock冲突，DDL操作进入等待队列，形成锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-005",
+        "mechanism": "DDL操作因等待AccessExclusiveLock而阻塞，在pg_stat_activity中显示为‘active’但长时间无进展。同时，后续新的业务DML（如SELECT）尝试访问同一张表，由于DDL请求的AccessExclusiveLock会阻塞后续所有其他锁的获取，这些新的DML查询也进入等待状态，表现为语句长时间running。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-011",
+        "mechanism": "在DDL等待锁期间，最初持有RowExclusiveLock的UPDATE事务，由于其业务逻辑复杂，又尝试去访问另一张正在被第三个会话中的事务以ShareLock锁定的表。而第三个会话的事务，又因业务需要尝试去获取被DDL阻塞的那张表的锁。三个会话（UPDATE事务、DDL会话、第三个事务）形成了循环等待资源（锁）的依赖关系，触发了数据库的死锁检测机制，在日志中生成死锁报告。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务高峰时段ALTER TABLE DDL与并发DML争锁引发死锁",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "deadlock_timeout": "1s",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台收到应用侧大量‘Deadlock detected’错误日志告警，同时业务反馈部分订单查询和更新操作超时。登录数据库主节点，在$GAUSSLOG/pg_log/目录下的最新日志文件中确认存在死锁记录。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先查询当前活动会话和锁等待情况，以定位死锁涉及的对象和会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, query, xact_start, query_start FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() ORDER BY xact_start;\"",
+          "gsql -d postgres -c \"SELECT w.locktype, w.relation::regclass, w.pid AS waiting_pid, w.mode AS wait_mode, w.granted, l.pid AS holding_pid, l.mode AS hold_mode FROM pg_locks w JOIN pg_locks l ON w.database = l.database AND w.relation = l.relation AND w.page = l.page AND w.tuple = l.tuple AND w.virtualxid = l.virtualxid AND w.transactionid = l.transactionid AND w.classid = l.classid AND w.objid = l.objid AND w.objsubid = l.objsubid WHERE NOT w.granted AND l.granted;\"",
+          "gsql -d postgres -c \"SELECT relname, n_dead_tup, last_autovacuum FROM pg_stat_user_tables WHERE relname = 'orders';\""
+        ],
+        "findings": "1. 发现一个pid为5001的会话，其query字段显示为‘ALTER TABLE orders ADD COLUMN new_flag int DEFAULT 0;’，状态为‘active’，但已持续数分钟。2. 锁查询显示，pid 5001正在等待‘orders’表上的AccessExclusiveLock。同时，pid 4001持有‘orders’表上某些行的RowExclusiveLock，并正在等待另一张‘customer’表上的锁。pid 3001则持有‘customer’表上的锁，并试图获取‘orders’表上的锁。3. ‘orders’表的死元组比例正常，近期有过autovacuum。",
+        "observed_obs": [
+          "OB-010",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-03",
+          "B3-RC-02"
+        ],
+        "hypotheses_eliminated": "B3-RC-01（长事务未及时提交持锁）：检查发现持有RowExclusiveLock的会话（pid 4001）事务开始时间并不长（约30秒），非典型长事务。B3-RC-03（锁获取顺序不一致致死锁）：此假设部分成立，是死锁形成的直接机制。但需要探究为何会出现这种锁序，核心诱因是DDL操作引入了高等级的AccessExclusiveLock请求，打破了正常的DML锁竞争模式。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合日志和现场查询，还原死锁发生序列。联系运维团队确认，在业务高峰时段（T-5m）执行了在线表结构变更脚本。",
+        "confirmed_rc": "B3-RC-02",
+        "evidence": "1. 死锁日志详细显示了三个会话的等待关系，明确指出pid 5001（ALTER TABLE DDL）在等待AccessExclusiveLock。2. 现场查询pg_stat_activity和pg_locks，直接观测到DDL会话因等待AccessExclusiveLock而阻塞（OB-010），并导致相关DML语句hung（OB-005）。3. 与运维团队核对，确认在业务高峰（高并发DML时段）执行了ALTER TABLE ADD COLUMN操作，这是触发整个锁竞争链条的起点。根因为DDL操作与业务高峰期的并发DML竞争表级AccessExclusiveLock，进而引发复杂的锁等待循环，最终被死锁检测器捕获。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即终止引发死锁链的DDL操作会话，恢复业务。制定DDL操作规范。",
+        "actions_taken": [
+          "使用gsql执行‘SELECT pg_terminate_backend(5001);’终止正在执行ALTER TABLE的会话，解除AccessExclusiveLock等待。",
+          "业务立即恢复。通知运维团队，严格禁止在业务高峰时段执行需要AccessExclusiveLock的DDL操作（如ALTER TABLE、CREATE INDEX CONCURRENTLY除外、DROP TABLE等）。",
+          "建立数据库变更窗口制度，此类DDL需在业务低峰期执行，并提前评估锁等待风险。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

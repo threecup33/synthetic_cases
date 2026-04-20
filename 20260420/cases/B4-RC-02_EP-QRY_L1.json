@@ -1,0 +1,121 @@
+{
+  "case_id": "B4-RC-02_EP-QRY_L1",
+  "rc_node": {
+    "id": "B4-RC-02",
+    "canonical_name": "大量慢查询长期占用线程"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-02",
+        "type": "RC",
+        "canonical_name": "大量慢查询长期占用线程",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-02",
+        "to": "OB-015",
+        "mechanism": "多个并发执行的复杂报表查询（涉及多张大表关联和聚合）执行时间长达数分钟，这些查询持续占用数据库线程池中的工作线程，导致活跃线程数迅速达到线程池配置的最大值。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "当活跃线程数达到配置上限后，线程池无法分配新的线程来处理新到达的查询请求。新查询必须排队等待，直到有线程被释放。这种排队等待直接导致了应用端感知的查询响应时间（RT）从正常的毫秒级飙升至数秒甚至数十秒。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "报表查询并发激增致线程池耗尽，引发业务查询大面积超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "16, 2, (nobind)",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午10:05，监控系统触发大量业务查询超时告警，应用日志显示多个核心服务的数据库查询响应时间（P99）从平时的50ms内异常升高至5秒以上，部分接口完全超时失败。DBA收到应用团队紧急投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录到协调节点（CN），使用gsql连接数据库，检查当前活动会话和系统负载。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT count(*), state FROM dbe_perf.session group by state;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT datname, pid, usename, application_name, client_addr, state, query FROM dbe_perf.session WHERE state = 'active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT name, setting FROM pg_settings WHERE name LIKE '%thread%';\"",
+          "top -H -p `head -1 /proc/`pidof gaussdb`/task | awk '{print $1}'`"
+        ],
+        "findings": "1. `session`视图显示大量会话状态为'active'。2. 活跃的查询多为来自报表系统的复杂SELECT语句，涉及多张大表的JOIN和GROUP BY。3. 参数`thread_pool_attr`配置为'16,2'，意味着线程池总大小为16。4. 操作系统层面观察到与`thread_pool_attr`配置数量接近的数据库进程线程处于高CPU运行状态。",
+        "observed_obs": [
+          "OB-015",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "C1-RC-01",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (缺少必要索引): 通过`EXPLAIN`分析几个慢查询，发现执行计划中已使用了索引，并非全表扫描。",
+          "C1-RC-01 (大量并发全表扫描): 系统整体CPU使用率约为70%，未持续超过90%，且`pg_stat_activity`中未观察到大量Seq Scan。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析线程池状态和查询排队情况，确认根因。",
+        "confirmed_rc": "B4-RC-02",
+        "evidence": "执行命令 `gsql -d postgres -p 25308 -c \\\"SELECT count(*) FROM dbe_perf.thread_wait_status WHERE tid NOT IN (SELECT tid FROM dbe_perf.session);\\\"` 发现有查询在排队等待线程。结合之前观察到的16个活跃线程都在执行来自同一报表应用的复杂长查询（执行时间均超过3分钟），而业务应用的简单查询（原本应在毫秒内返回）在`session`视图中显示为`idle in transaction`或`idle`，但应用端却报告超时。这证实了线程池所有工作线程被少数几个长耗时报表查询长期独占，导致后续大量快速业务查询无法获取执行资源而排队，整体响应时间恶化。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和长期优化策略。",
+        "actions_taken": [
+          "1. 紧急联系报表系统负责人，临时停止部分并发报表任务，释放线程池资源。",
+          "2. 在CN上为报表用户创建资源池（Resource Pool），限制其最大并发数：`CREATE RESOURCE POOL report_pool WITH (max_dop=4);` 并关联用户。",
+          "3. 优化问题报表查询的SQL，例如增加更有效的过滤条件、优化JOIN顺序、审查索引有效性。",
+          "4. 评估业务峰值，规划调整`thread_pool_attr`参数或使用`CREATE RESOURCE POOL`进行更精细化的负载隔离。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

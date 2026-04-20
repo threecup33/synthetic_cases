@@ -1,0 +1,169 @@
+{
+  "case_id": "C2-RC-02_EP-MEM_L3",
+  "rc_node": {
+    "id": "C2-RC-02",
+    "canonical_name": "work_mem过大致并发内存消耗"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-02",
+        "type": "RC",
+        "canonical_name": "work_mem过大致并发内存消耗",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-02",
+        "to": "OB-002",
+        "mechanism": "work_mem参数设置过高（如1GB），当多个会话并发执行包含排序或Hash操作的复杂查询时，每个会话都会尝试分配接近work_mem大小的内存用于排序/哈希表。并发数较高时，总的内存需求迅速超过物理内存，导致部分查询无法在内存中完成操作，被迫使用磁盘临时文件。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-004",
+        "mechanism": "查询执行计划从内存排序/Hash退化为磁盘排序/Hash，磁盘I/O操作（读写temp files）的时延远高于内存操作，导致单个查询的响应时间显著增加。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "响应时间升高的查询长时间占用数据库连接和计算资源，在应用端表现为语句长时间处于‘running’状态，无法返回结果，阻塞后续业务请求。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-020",
+        "mechanism": "大量并发查询因内存不足而使用磁盘临时文件，同时内存中仍持有部分工作集，导致物理内存压力剧增。操作系统开始将部分内存页换出（swap out）到磁盘以腾出空间，引发swap使用率持续快速上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-019",
+        "mechanism": "随着swap使用率持续攀升，系统可用内存耗尽。当新的内存分配请求（如新的数据库连接或查询需要内存）无法得到满足时，Linux内核的OOM Killer被触发，选择并终止占用大量内存的进程（通常是数据库后端进程），以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C2-RC-01",
+      "wrong_rc_name": "shared_buffers配置过高挤占OS cache",
+      "supporting_obs": [
+        "OB-019",
+        "OB-020"
+      ],
+      "refutation_evidence": "通过gsql连接数据库，查询关键内存配置：`SHOW shared_buffers;` 结果显示 shared_buffers 配置为 16GB，而服务器总物理内存为 64GB，占比25%，处于GaussDB推荐范围（25%-40%）内。同时，检查操作系统内存使用 `free -h`，发现 `buff/cache` 列仍有约30GB，表明操作系统缓存并未被严重挤占。因此，shared_buffers配置过高不是本次内存危机的主因。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发复杂查询因work_mem配置过高触发OOM Killer",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "1GB",
+        "shared_buffers": "16GB",
+        "max_connections": "500"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警：数据库主节点所在服务器的可用内存低于5%，swap使用率在10分钟内从5%飙升至60%，并紧接着出现OOM Killer事件，多个名为‘gaussdb’的进程被终止。应用侧反馈大量查询超时。",
+        "observed_obs": [
+          "OB-019",
+          "OB-020"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录告警服务器，首先检查系统资源。确认OOM Killer日志（/var/log/messages）确实记录了终止gaussdb进程。使用gsql连接仍存活的主库，检查当前活动会话和资源等待。",
+        "commands_run": [
+          "free -h",
+          "grep -i 'oom' /var/log/messages",
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat_activity WHERE state='active' ORDER BY query_start LIMIT 20;\""
+        ],
+        "findings": "1. 系统free内存几乎为0，swap使用率70%且仍在增长。2. OOM日志显示多个后端进程因内存不足被kill。3. 活动会话中有大量查询处于‘active’状态，等待事件多为‘DataFileRead’和‘DataFileWrite’，且查询文本多包含ORDER BY、GROUP BY或DISTINCT子句。",
+        "observed_obs": [
+          "OB-005",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-01",
+          "C2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01 (排除原因见red_herrings部分)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析慢查询和内存配置。检查数据库参数，并统计临时文件使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SHOW work_mem;\"",
+          "gsql -d postgres -c \"SELECT datname, pid, query_start, query FROM dbe_perf.session_stat_activity WHERE query LIKE '%temp%' OR query LIKE '%sort%' OR query LIKE '%hash%';\"",
+          "gsql -d postgres -c \"SELECT count(*) as active_sessions FROM dbe_perf.session_stat_activity WHERE state='active';\"",
+          "find /var/lib/opengauss/data/base/pgsql_tmp -name \"pgsql_tmp*\" -type f | wc -l"
+        ],
+        "confirmed_rc": "C2-RC-02",
+        "evidence": "1. `work_mem`参数被设置为1GB，这是一个非常高的值。2. 当前有超过80个活跃会话，且大部分都在执行包含排序或聚合的报表类查询。3. 临时文件目录（pgsql_tmp）中存在大量临时文件。计算潜在内存需求：80个会话 * 1GB (work_mem) = 80GB，远超服务器64GB物理内存。这证实了高并发下，过高的work_mem配置导致每个查询都试图分配大量内存，总和远超物理内存上限，引发内存竞争、大量换页（swap），最终触发OOM Killer。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低work_mem参数，并优化问题查询。长期需进行容量评估和应用改造。",
+        "actions_taken": [
+          "1. 紧急调整work_mem参数至合理值（如64MB）：`gsql -d postgres -c \\\"ALTER SYSTEM SET work_mem TO '64MB';\\\"` 并执行 `gs_ctl reload` 使配置生效。",
+          "2. 重启因OOM被杀死的数据库服务（备库自动接管或手动启动主库）。",
+          "3. 与应用开发团队沟通，对消耗大量内存的复杂查询进行优化，考虑增加索引、分页查询或调整业务逻辑。",
+          "4. 建立监控，对work_mem使用情况和临时文件生成进行持续观察。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

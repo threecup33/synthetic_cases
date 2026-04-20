@@ -1,0 +1,126 @@
+{
+  "case_id": "A5-RC-01_EP-CLU_L1",
+  "rc_node": {
+    "id": "A5-RC-01",
+    "canonical_name": "容灾网络中断致数据未同步"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-01",
+        "type": "RC",
+        "canonical_name": "容灾网络中断致数据未同步",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-01",
+        "to": "OB-034",
+        "mechanism": "容灾网络中断导致主集群与备集群之间的WAL日志传输完全停止，备集群无法接收到新的数据变更，主备复制延迟（replay_lsn与sent_lsn的差值）开始持续累积并升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-041",
+        "mechanism": "当主备复制延迟超过集群配置的最大容忍阈值（如`recovery_max_retry_time`或CM的仲裁超时时间）后，集群管理器（CM）判定备集群已无法作为有效副本，导致多数派DN（主集群DN）因无法满足法定副本数而进入不可用状态，整个集群服务中断。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾网络中断导致主备数据同步停滞，最终触发集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_standby1)",
+        "recovery_max_retry_time": "120s",
+        "wal_sender_timeout": "60s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群状态变更告警，显示生产集群状态为“不可用”。业务应用反馈所有数据库连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录集群管理节点，使用cm_ctl检查集群状态，发现主DN状态为“Primary”，但备DN状态为“Unknown”，集群仲裁状态异常。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl check"
+        ],
+        "findings": "cm_ctl query显示集群状态为“Unavailable”。主DN日志显示大量“WAL sender to standby timed out”警告。备DN进程存在但无法连接主DN。",
+        "observed_obs": [
+          "OB-035",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-03",
+          "A5-RC-01",
+          "A2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-03（备集群数据未追齐主集群）：检查备DN的pg_stat_replication视图（通过历史监控快照）发现，在故障发生前，sent_lsn与replay_lsn差值极小，同步状态健康，排除历史积压。",
+          "A2-RC-03（少数派DN网络中断）：当前是主备双节点架构，备DN故障等同于多数派故障，与‘少数派’场景不符。且故障表现为同步中断而非节点失联。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入排查网络层和复制状态。在主DN上查询历史复制状态，并检查操作系统网络连接和路由。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, replay_lsn, sync_state, sync_priority FROM pg_stat_replication;\"",
+          "ping -c 5 <standby_ip>",
+          "traceroute <standby_ip>",
+          "netstat -anp | grep :<port> | grep ESTABLISHED"
+        ],
+        "confirmed_rc": "A5-RC-01",
+        "evidence": "1. `pg_stat_replication`查询结果为空，确认WAL sender进程已断开。2. 从主节点ping备节点IP完全不通，traceroute在到达核心交换机后中断。3. 与网络团队确认，在告警时间点，连接主备数据中心的光纤线路因施工被意外切断，导致容灾网络完全中断。这直接导致主备复制停止，延迟(OB-034)无限增长直至触发集群保护机制，使集群不可用(OB-041)。"
+      },
+      {
+        "phase": "resolution",
+        "description": "优先恢复业务，然后修复网络。",
+        "actions_taken": [
+          "1. 鉴于容灾网络短期内无法恢复，执行紧急预案：通过cm_ctl手动将集群模式修改为单节点模式（`cm_ctl set --param --server -k cluster_mode -v single_node`），并重启CM服务，使主DN恢复服务。",
+          "2. 协调网络团队紧急抢通光纤线路。",
+          "3. 网络恢复后，使用gs_basebackup从主DN重建备DN，重新建立主备同步关系。",
+          "4. 将集群模式改回主备模式，并验证数据同步状态。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

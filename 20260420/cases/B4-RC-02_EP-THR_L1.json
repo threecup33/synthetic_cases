@@ -1,0 +1,119 @@
+{
+  "case_id": "B4-RC-02_EP-THR_L1",
+  "rc_node": {
+    "id": "B4-RC-02",
+    "canonical_name": "大量慢查询长期占用线程"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-02",
+        "type": "RC",
+        "canonical_name": "大量慢查询长期占用线程",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-02",
+        "to": "OB-015",
+        "mechanism": "多个并发执行的复杂查询（如涉及大表关联、排序、聚合）执行时间过长，每个查询都占用一个线程池工作线程。由于线程执行时间远超预期，导致活跃线程数迅速达到线程池配置的最大值（thread_pool_attr），新的工作线程无法被创建。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当所有工作线程都被慢查询占用后，新到达的客户端连接请求无法立即获得线程资源进行处理。这些请求被放入线程池的等待队列中，导致队列长度（thread_pool_waiting）持续增长，形成积压。应用端表现为连接建立缓慢或超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务高峰期间大量复杂报表查询导致线程池饱和与连接排队",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "16,2",
+        "max_connections": "1000",
+        "statement_timeout": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示应用连接数据库的平均耗时从平时的<10ms飙升到>5s，大量连接请求超时。告警信息提示线程池队列积压。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到其中一个CN节点，首先检查线程池状态和当前活跃会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status;\"",
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT datname, usename, application_name, state, query FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 10;\""
+        ],
+        "findings": "1. `thread_wait_status` 视图显示 `thread_pool_busy` 为16（等于配置的线程数），`thread_pool_waiting` 队列长度超过50。2. `pg_stat_activity` 显示大量会话状态为 'active'。3. 查看活跃查询，发现多个会话正在执行来自BI系统的复杂报表SQL，涉及多张大表的JOIN和GROUP BY，执行时间都已超过10分钟。",
+        "observed_obs": [
+          "OB-015",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-04",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01 (线程池大小配置不足): 检查配置 `thread_pool_attr` 为'16,2'，对于日常负载是足够的，且历史监控显示在非报表时段线程使用率正常。",
+          "B4-RC-04 (连接数超过线程池容量): 检查 `pg_stat_activity` 总连接数约为200，远小于 `max_connections` 的1000，也小于线程池总容量（线程数*分组数）。问题在于活跃线程被长时间占用，而非连接总数超限。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步分析长时间运行的SQL，确认其执行计划并评估资源消耗。",
+        "confirmed_rc": "B4-RC-02",
+        "evidence": "1. 对几个长时间运行的SQL执行 `EXPLAIN (ANALYZE, BUFFERS)`，发现它们均产生了巨大的中间结果集（GB级别），并在 `work_mem` 不足时生成了大量临时文件（`temp files`），I/O成为瓶颈，导致单个查询执行时间异常长（>30分钟）。2. 统计显示，同时有超过15个此类慢查询在运行，正好占满了全部16个工作线程。3. 与应用团队确认，当前正值月末报表生成高峰，BI系统并发提交了数十个此类重型查询。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和长期优化结合的措施。",
+        "actions_taken": [
+          "【临时】通过CN的负载管理功能，对来自BI系统IP的会话设置资源池和并发限制，暂时阻止新的重型查询提交，并Kill部分已运行过久的查询以释放线程。命令示例：`gsql -d postgres -c \\\"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name LIKE '%BI%' AND state = 'active' AND now() - query_start > interval '30 minutes';\\\"`",
+          "【长期】1. 与开发团队优化报表SQL，增加有效索引，避免全表扫描和低效关联。2. 调整BI系统调度策略，错峰执行重型报表。3. 评估并适当增大 `work_mem` 以减少临时文件I/O。4. 考虑为报表业务设立专用的逻辑集群或资源池。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

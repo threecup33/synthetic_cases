@@ -1,0 +1,135 @@
+{
+  "case_id": "C4-RC-01_EP-DIO_L2",
+  "rc_node": {
+    "id": "C4-RC-01",
+    "canonical_name": "随机读负载突增"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C4-RC-01",
+        "type": "RC",
+        "canonical_name": "随机读负载突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-01",
+        "to": "OB-001",
+        "mechanism": "业务应用发布新版本，其核心查询语句缺少必要的索引，导致大量并发查询从索引扫描退化为全表扫描，产生大量随机I/O请求。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-031",
+        "mechanism": "大量并发全表扫描操作，需要从磁盘的不同位置随机读取大量数据页，远超存储设备的随机I/O处理能力（IOPS），导致平均读写延迟（await）显著上升。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-028",
+        "mechanism": "存储读写延迟的持续升高，直接反映在操作系统层面为磁盘I/O等待时间（await）持续处于高位，表明I/O子系统已成为瓶颈，进程大量时间在等待I/O完成。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "新版本发布引发全表扫描，导致磁盘I/O等待率飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘I/O等待率（await）告警，显示主库数据盘await持续超过100ms（正常<10ms）。同时，业务侧反馈多个核心应用查询响应时间变慢。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "登录主库节点，首先使用iostat命令确认I/O等待情况，发现磁盘util接近100%，await高达150ms。初步怀疑是数据库内部大量I/O操作导致。",
+        "commands_run": [
+          "iostat -x 1 5",
+          "gsql -d postgres -c \"SELECT pid, query, state FROM dbe_perf.session_statistics WHERE state='active';\""
+        ],
+        "findings": "iostat显示磁盘util 99%，await 150ms。gsql查询显示大量活跃会话在执行相似的SELECT语句。",
+        "observed_obs": [
+          "OB-028",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-02",
+          "C4-RC-03",
+          "C4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-02: 检查pg_stat_bgwriter和最近checkpoint时间，未发现异常频繁的checkpoint。",
+          "C4-RC-03: 检查shared_buffers命中率（pg_stat_database），发现buffer命中率从平时的99%骤降至85%，但这是结果而非原因，需进一步定位低命中率的源头。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析活跃会话的执行计划，发现大量查询在进行全表扫描（Seq Scan）。进一步与业务研发沟通，确认半小时前刚发布了一个新版本。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, query_start, query FROM dbe_perf.session_statistics WHERE state='active' AND query LIKE '%target_table%';\"",
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM target_table WHERE biz_code = 'xxx';\"",
+          "gsql -d postgres -c \"\\d+ target_table\""
+        ],
+        "confirmed_rc": "C4-RC-01",
+        "evidence": "1. 执行计划显示关键查询`SELECT * FROM target_table WHERE biz_code = ?`未使用索引，而是对超过1亿行的大表进行全表扫描。2. 表结构检查发现，新版本查询条件`biz_code`列上确实没有索引。3. 业务确认该查询在新版本中调用频率激增。这导致大量并发随机读I/O，压垮磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即在`biz_code`列上创建索引以缓解I/O压力，并优化应用查询逻辑。",
+        "actions_taken": [
+          "在业务低峰期，使用gsql执行`CREATE INDEX CONCURRENTLY idx_target_table_biz_code ON target_table(biz_code);`",
+          "通知业务研发团队回滚有问题的版本或修复查询代码。",
+          "将索引创建规范加入发布检查清单，避免类似问题。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

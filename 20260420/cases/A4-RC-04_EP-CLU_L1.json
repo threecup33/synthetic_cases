@@ -1,0 +1,116 @@
+{
+  "case_id": "A4-RC-04_EP-CLU_L1",
+  "rc_node": {
+    "id": "A4-RC-04",
+    "canonical_name": "CN配置参数错误"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-04",
+        "type": "RC",
+        "canonical_name": "CN配置参数错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-04",
+        "to": "OB-042",
+        "mechanism": "CN节点上的`pg_hba.conf`文件被错误配置，仅允许来自特定IP段的连接，导致来自业务应用IP的连接请求全部被拒绝，客户端无法建立任何新连接。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "由于所有业务应用都无法连接到CN节点，无法执行任何读写操作，从业务视角看，整个数据库集群服务完全中断，进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点pg_hba.conf误配致集群服务中断",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "listen_addresses": "*",
+        "port": "25308"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群不可用告警，显示所有业务应用的数据库连接池均报告连接失败，业务服务大面积中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试从运维终端使用gsql连接CN节点，发现连接也被拒绝。使用cm_ctl工具检查集群状态，发现所有DN节点状态正常，但CN节点进程存活。初步怀疑是CN节点网络或认证问题。",
+        "commands_run": [
+          "gsql -h cn1 -p 25308 -U omm postgres",
+          "cm_ctl query -Cvid",
+          "ssh cn1 'ps aux | grep gaussdb'"
+        ],
+        "findings": "1. gsql连接失败，报错'FATAL: no pg_hba.conf entry for host \"10.0.1.100\", user \"omm\", database \"postgres\", SSL off'。2. cm_ctl显示集群状态为Normal，所有DN在线。3. CN进程gaussdb运行正常。",
+        "observed_obs": [
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-03",
+          "A4-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-03 (CN与DN连接中断)：因为cm_ctl显示集群状态正常，且DN日志无异常连接断开记录，表明CN与DN间的内部通信正常，问题在于外部客户端到CN的连接。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "登录CN节点，检查pg_hba.conf配置文件，发现文件内容被意外修改，仅保留了运维网段的配置，删除了业务网段的配置规则。",
+        "confirmed_rc": "A4-RC-04",
+        "evidence": "在CN节点上执行`cat /gaussdb/data/db1/pg_hba.conf`，发现文件内容中只有类似`host all all 10.0.0.0/24 md5`的规则（运维网段），而原本存在的业务网段规则`host all all 10.0.2.0/24 md5`已被删除。结合之前gsql报错中客户端的IP（10.0.1.100）不在允许列表中，确认是配置错误导致。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即修复pg_hba.conf文件，添加正确的业务网段访问规则，并重载配置使更改生效。",
+        "actions_taken": [
+          "在CN节点上，编辑`/gaussdb/data/db1/pg_hba.conf`文件，添加行：`host all all 10.0.1.0/24 md5`和`host all all 10.0.2.0/24 md5`。",
+          "使用gsql以本地socket方式连接CN，执行`SELECT pg_reload_conf();`重载配置。",
+          "验证业务应用连接恢复，监控告警清除。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

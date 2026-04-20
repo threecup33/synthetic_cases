@@ -1,0 +1,191 @@
+{
+  "case_id": "B1-RC-09_EP-DIO_L3",
+  "rc_node": {
+    "id": "B1-RC-09",
+    "canonical_name": "并行查询配置不当"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-09",
+        "type": "RC",
+        "canonical_name": "并行查询配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-09",
+        "to": "OB-001",
+        "mechanism": "并行查询配置不当（max_parallel_workers_per_gather 设置过高），导致优化器为大量中等规模表选择了并行全表扫描计划，而非更高效的索引扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-002",
+        "mechanism": "大量并发执行的并行全表扫描操作，其子进程在排序或Hash连接阶段，由于每个进程分配的 work_mem 有限，导致大量中间结果溢出到磁盘，生成大量临时文件（temp files）。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-004",
+        "mechanism": "磁盘排序和Hash溢出导致查询执行时间显著增加，因为磁盘I/O速度远慢于内存操作，使得原本应较快的查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-016",
+        "mechanism": "大量并行查询进程同时运行，每个进程都消耗CPU资源进行数据扫描和计算，导致系统整体CPU使用率持续超过90%。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-028",
+        "mechanism": "高CPU使用率导致系统处理I/O中断和调度I/O请求的能力下降，同时大量并发查询产生的磁盘I/O请求（包括临时文件读写和数据页读取）在存储队列中堆积，使得磁盘I/O等待时间（await）持续升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-028",
+        "mechanism": "查询响应时间升高是I/O等待时间长的直接表现，慢查询持续运行，不断产生新的I/O请求，加剧了磁盘I/O队列的拥塞和等待时间。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001"
+      ],
+      "refutation_evidence": "DBA通过 gsql 连接到数据库，使用 `\\d+` 检查了慢查询涉及的核心业务表，确认相关查询字段上已存在合适的B-tree索引。进一步使用 `EXPLAIN (ANALYZE, BUFFERS)` 分析慢查询语句，发现执行计划中确实显示了索引扫描（Index Scan）选项，但优化器最终选择了并行全表扫描（Parallel Seq Scan），这表明问题并非缺少索引，而是优化器在并行计划成本估算上出现了偏差。"
+    }
+  ],
+  "narrative": {
+    "title": "并行查询配置过高引发全表扫描风暴，导致磁盘I/O饱和",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_worker_processes": "128",
+        "max_parallel_workers": "96",
+        "max_parallel_workers_per_gather": "16",
+        "work_mem": "16MB",
+        "shared_buffers": "32GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库服务器磁盘I/O等待时间（await）持续超过200ms（阈值50ms），同时业务侧反馈多个关键查询响应缓慢。",
+        "observed_obs": [
+          "OB-028",
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录服务器，首先使用 `iostat -x 1` 确认磁盘 await 指标持续高位。随后连接到数据库，检查当前活跃会话。",
+        "commands_run": [
+          "iostat -x 1",
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state='active';\""
+        ],
+        "findings": "发现大量会话状态为 'active'，执行着类似的业务报表查询，等待事件多为 'DataFileRead'。同时 `top` 命令显示数据库进程CPU使用率超过95%。",
+        "observed_obs": [
+          "OB-018",
+          "OB-016"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "针对一个典型的慢查询进行深入分析，怀疑是否因缺少索引导致全表扫描。",
+        "commands_run": [
+          "gsql -d mydb -c \"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) SELECT /* 具体报表查询 */ FROM large_table WHERE create_date > '2024-01-01' GROUP BY ... ORDER BY ... LIMIT 100;\""
+        ],
+        "findings": "执行计划显示优化器选择了 `Gather Motion` 下带 `Parallel Seq Scan`，扫描了数千万行。检查表结构确认 `create_date` 字段有索引。但计划中并行度为8，每个工作进程的 work_mem 不足，导致有 `Sort Method: external merge Disk: xxxkB` 的提示，表明发生了磁盘排序。同时，`df` 检查发现 `$GAUSSLOG/pg_tmp` 目录空间使用率快速增长。",
+        "observed_obs": [
+          "OB-001",
+          "OB-002",
+          "OB-026"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (理由见 red_herrings)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "进一步分析为何优化器放弃索引扫描而选择并行全表扫描。检查数据库参数配置，并与正常时期的执行计划历史对比。",
+        "commands_run": [
+          "gsql -d postgres -c \"SHOW max_parallel_workers_per_gather;\"",
+          "gsql -d postgres -c \"SHOW parallel_tuple_cost;\"",
+          "gsql -d postgres -c \"SHOW parallel_setup_cost;\""
+        ],
+        "confirmed_rc": "B1-RC-09",
+        "evidence": "发现 `max_parallel_workers_per_gather` 被设置为16，而该集群每个DN的CPU核数为8。过高的并行度设置，加上默认的 `parallel_tuple_cost` 和 `parallel_setup_cost` 参数，使得优化器低估了并行全表扫描的成本，高估了其收益，从而为大量本应使用索引扫描的中等规模查询生成了并行全表扫描计划。大量并发查询同时执行此类计划，瞬间耗尽了CPU和I/O资源，并产生大量临时文件，最终导致磁盘I/O等待队列饱和。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低并行度配置，并优化相关查询。",
+        "actions_taken": [
+          "在业务低峰期，使用 gsql 执行 `ALTER SYSTEM SET max_parallel_workers_per_gather TO 4;` 并 `SELECT pg_reload_conf();` 动态调整参数。",
+          "对于关键报表查询，在应用层使用 `SET max_parallel_workers_per_gather = 0;` 在会话级强制禁用并行，或使用 `/*+ no_parallel(t) */` 提示（如果版本支持）。",
+          "根据业务负载和硬件资源（CPU核数、磁盘IOPS），重新评估并制定合理的 `max_parallel_workers_per_gather`、`work_mem` 等参数值。",
+          "清理临时文件目录：`rm -f $GAUSSLOG/pg_tmp/*`（确认无活动查询后）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

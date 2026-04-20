@@ -1,0 +1,169 @@
+{
+  "case_id": "A1-RC-07_EP-CLU_L3",
+  "rc_node": {
+    "id": "A1-RC-07",
+    "canonical_name": "文件系统损坏未完成fsck"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-07",
+        "type": "RC",
+        "canonical_name": "文件系统损坏未完成fsck",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-07",
+        "to": "OB-056",
+        "mechanism": "文件系统损坏导致数据库进程（DN）在尝试读取或写入关键数据文件（如pg_control、数据页）时遭遇I/O错误，进程因无法继续运行而异常崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-039",
+        "mechanism": "多个DN进程相继因文件系统I/O错误而异常退出，导致这些节点无法响应集群管理器（CM）发送的心跳检测请求，CM连续多次收不到心跳响应，判定为心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM根据连续心跳超时的检测结果，更新集群状态，将对应DN节点的状态标记为下线（Down）。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-045",
+        "mechanism": "当超过半数的DN被CM检测为下线时，集群无法满足多数派存活的要求，导致当前主DN（Primary）自动降级，且剩余的存活节点因无法形成新的多数派而无法完成选主流程，集群进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "集群处于无主状态，所有数据节点（DN）均无法提供读写服务，客户端发起的任何数据库连接或查询请求都无法得到有效处理，集群整体对外表现为不可用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "通过检查操作系统日志（/var/log/messages）和数据库日志（pg_log），未发现OOM Killer记录或数据库进程因内存不足（\"out of memory\"）而退出的相关日志。同时，使用gsql连接尚存活的CN节点，查询dbe_perf.session_memory_detail视图，未发现异常高内存占用的会话。在故障发生前，监控系统显示各节点内存使用率平稳，未出现突增现象，排除了内存突增导致进程退出的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "文件系统损坏导致GaussDB分布式集群多数派DN异常退出引发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控告警，提示GaussDB集群状态为不可用。通过CM管理界面查看，集群状态显示为\"Unavailable\"，所有业务应用均报告数据库连接失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试使用gsql连接集群的CN节点，连接被拒绝。随后使用cm_ctl工具检查集群状态。发现三个DN节点中，有两个状态为\"Down\"，一个状态为\"Unknown\"。CM日志显示选主流程反复启动但均失败。初步怀疑是多数派DN故障。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "tail -100 /var/chroot/cm/cm_server/log/cm_server.log"
+        ],
+        "findings": "cm_ctl query显示DN1、DN2状态为Down，DN3状态为Unknown。CM日志频繁打印\"Failed to elect a new primary, because the number of available nodes is less than majority\"。",
+        "observed_obs": [
+          "OB-040",
+          "OB-044",
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-02",
+          "A1-RC-07"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01：检查内存监控和日志后排除；A1-RC-02：检查网络设备日志和节点间ping/telnet测试，网络连通性正常，排除网络分区。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA登录到状态为Down的DN1和DN2节点，检查数据库进程和日志。发现gaussdb进程已不存在。查看数据库日志（$GAUSSLOG/pg_log/dn_6001/postgresql-*.log），发现大量\"could not read block XXX in file \\\"base/XXX/XXX\\\": Input/output error\"和\"PANIC: could not locate a valid checkpoint record\"错误，随后进程终止。检查操作系统日志（/var/log/messages），发现更早时间有内核报错\"EXT4-fs error (device sdb1): ext4_find_entry: reading directory #XXXXXX block\"。尝试手动启动DN进程（gs_ctl start -D /data/dn1），启动失败，报错无法读取控制文件。执行文件系统检查命令fsck时，提示文件系统存在严重错误，需要修复。",
+        "commands_run": [
+          "ps -ef | grep gaussdb",
+          "tail -50 $GAUSSLOG/pg_log/dn_6001/postgresql-*.log",
+          "grep -i error /var/log/messages",
+          "gs_ctl start -D /data/dn1",
+          "fsck -y /dev/sdb1"
+        ],
+        "confirmed_rc": "A1-RC-07",
+        "evidence": "1. 数据库日志明确显示因I/O错误导致读取数据块和检查点记录失败，引发PANIC。2. 操作系统内核日志显示EXT4文件系统错误。3. 手动启动数据库失败。4. fsck检查确认文件系统损坏，且故障前未完成修复。这直接导致两个DN的数据目录不可读，进程异常退出(OB-056)。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急申请维护窗口。2. 从健康的第三个节点（DN3）使用gs_basebackup进行全量备份。3. 对损坏的文件系统（/dev/sdb1）执行完整的离线fsck修复。4. 格式化并重建损坏的文件系统（根据损坏程度选择）。5. 将备份数据恢复到修复后的存储上。6. 重新配置并启动DN1和DN2节点，将其以备机方式加入集群。7. 使用cm_ctl切换或重建集群，恢复服务。8. 后续加强存储硬件监控和定期文件系统健康检查。",
+        "actions_taken": [
+          "执行fsck修复文件系统",
+          "从DN3执行gs_basebackup",
+          "重建数据目录并恢复数据",
+          "cm_ctl restart -n all 重启集群"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

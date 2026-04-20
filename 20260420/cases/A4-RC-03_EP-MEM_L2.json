@@ -1,0 +1,131 @@
+{
+  "case_id": "A4-RC-03_EP-MEM_L2",
+  "rc_node": {
+    "id": "A4-RC-03",
+    "canonical_name": "CN与DN连接中断"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-03",
+        "type": "RC",
+        "canonical_name": "CN与DN连接中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-022",
+        "type": "OB",
+        "canonical_name": "进程other内存使用率高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-03",
+        "to": "OB-018",
+        "mechanism": "CN节点与后端DN的连接中断，导致所有发往该DN的查询无法完成，在CN的pg_stat_activity视图中，这些查询会一直处于‘active’状态，等待网络恢复或超时。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-022",
+        "mechanism": "大量处于‘active’状态的查询会话会持续占用其分配的内存（如work_mem、维护结果集的内存等），并且由于查询未完成，这些内存无法被释放。随着此类会话的累积，CN进程的‘other’内存（即非shared_buffers的部分）使用率会持续攀升。"
+      },
+      {
+        "from": "OB-022",
+        "to": "OB-019",
+        "mechanism": "CN进程的‘other’内存使用率持续增长，最终耗尽节点的物理内存并开始使用swap。当系统整体内存压力达到内核阈值时，OOM Killer被触发，选择并终止占用内存大的进程以释放内存，CN进程（gaussdb）是主要的内存消耗者，因此成为目标。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN因网络分区与DN失联致查询堆积触发OOM",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "work_mem": "64MB",
+        "shared_buffers": "32GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示，集群中一个CN节点的内存使用率在5分钟内从70%飙升至99%，随后触发OOM Killer告警。通过节点操作系统日志（/var/log/messages）确认，内核OOM Killer确实终止了该CN节点的gaussdb主进程，导致该CN暂时不可用。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录故障CN节点所在服务器，首先检查系统资源。使用`free -h`和`dmesg | grep -i oom`确认了OOM事件。重启CN进程后，立即通过gsql连接并检查数据库状态。",
+        "commands_run": [
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid != pg_backend_pid() GROUP BY state;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT datname, usename, application_name, client_addr, state, query FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 10;\"",
+          "top -p `pidof gaussdb` -H",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "1. pg_stat_activity显示有超过300个会话处于‘active’状态，且查询语句多为涉及特定业务表的SELECT/UPDATE。2. 这些‘active’查询的等待事件大多为‘CN wait for response from DNs’。3. top命令显示gaussdb进程的RES内存仍在快速上涨。4. cm_ctl查询显示集群中一个DN（DN_003）状态为‘Unknown’，其他节点正常。",
+        "observed_obs": [
+          "OB-018",
+          "OB-022"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01: CN进程OOM崩溃。虽然表象是OOM，但这是结果而非初始原因。重启后内存再次快速上涨，表明有持续的压力源，而非单次查询的内存泄漏。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "聚焦于大量查询等待DN响应的现象，进一步排查CN与DN_003的网络连通性。",
+        "confirmed_rc": "A4-RC-03",
+        "evidence": "1. 在CN节点上执行`ping <DN_003_IP>`和`telnet <DN_003_IP> <PORT>`均失败，存在网络分区。2. 查询`dbe_perf.wait_events`历史，发现在故障发生前，CN上开始大量出现‘CN wait for response from DNs’事件，时间点与网络设备日志中记录的CN与DN_003之间交换机端口异常的时间点吻合。3. 由于CN无法连接DN_003，所有涉及该DN上分片数据的业务查询（占比很高）在CN端被挂起，会话和关联内存无法释放，最终导致内存耗尽触发OOM。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络连接，并设置查询超时以防止类似情况发生。",
+        "actions_taken": [
+          "协调网络团队修复CN节点与DN_003节点之间的网络链路。",
+          "网络恢复后，使用`cm_ctl start -n DN_003`启动该DN节点，并观察其同步状态。",
+          "在CN的postgresql.conf中设置`statement_timeout = '5min'`，避免未来因网络问题导致查询无限期等待、内存无限累积。",
+          "优化应用连接池配置，添加对后端DN健康状态的快速失败机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

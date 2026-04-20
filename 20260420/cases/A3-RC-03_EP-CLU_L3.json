@@ -1,0 +1,168 @@
+{
+  "case_id": "A3-RC-03_EP-CLU_L3",
+  "rc_node": {
+    "id": "A3-RC-03",
+    "canonical_name": "CM配置错误致选主失败"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-03",
+        "type": "RC",
+        "canonical_name": "CM配置错误致选主失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-03",
+        "to": "OB-044",
+        "mechanism": "CM（Cluster Manager）的配置文件中，`cms_enable_failover`参数被错误地设置为`off`，导致主DN故障后，CM无法自动触发选主流程。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "由于选主流程无法完成，集群中没有任何一个DN节点能够成功晋升为主DN，导致整个集群处于没有主节点的状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-042",
+        "mechanism": "在无主状态下，CN节点无法找到可用的主DN来路由写请求和强一致性读请求，因此CN会拒绝所有新的客户端连接请求。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-004",
+        "mechanism": "部分已建立的连接，其查询请求因无法找到主DN而长时间等待或重试，导致应用端感知的查询响应时间急剧升高。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "客户端连接被全部拒绝，意味着数据库服务对外完全中断，从业务视角看，集群已进入不可用状态。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-041",
+        "mechanism": "所有查询请求要么被拒绝，要么响应时间极长，无法完成业务操作，综合表现为集群服务不可用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A3-RC-01",
+      "wrong_rc_name": "网络抖动致选主超时",
+      "supporting_obs": [
+        "OB-039",
+        "OB-044"
+      ],
+      "refutation_evidence": "通过`cm_ctl query -Cv`检查CM状态，发现CM进程本身运行正常，且通过`ping`和`cm_ctl check -B`命令检查DN节点间网络连通性，延迟和丢包率均在正常范围内，排除了网络问题导致心跳超时和选主失败的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "CM配置错误导致主备切换失败，集群陷入无主不可用状态",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "cms_enable_failover": "off",
+        "replconninfo1": "localhost:26001 localport=26002 localheartbeatport=26005"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发“集群状态异常”告警。DBA尝试通过gsql连接数据库，发现连接被拒绝。业务系统报告所有数据库操作超时或失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录到其中一个CN节点，尝试检查集群状态。发现gsql连接本地端口被拒绝。转而使用cm_ctl工具检查集群管理状态。初步怀疑是网络问题或DN进程异常导致选主失败。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -U omm",
+          "cm_ctl query -Cv",
+          "cm_ctl check -B",
+          "ping -c 5 DN_IP"
+        ],
+        "findings": "1. gsql连接CN失败，报错“Connection refused”。2. `cm_ctl query -Cv`显示CM进程状态为“Normal”，但集群状态显示为“Unavailable”。3. `cm_ctl check -B`显示所有DN节点基础通信正常。4. 网络ping测试无丢包，延迟正常。",
+        "observed_obs": [
+          "OB-042",
+          "OB-041",
+          "OB-044"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (网络检查正常，排除网络抖动)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "排除了网络问题后，DBA深入检查CM的配置和日志。重点查看CM的配置文件以及选主相关的日志记录，以确定选主流程为何没有完成。",
+        "confirmed_rc": "A3-RC-03",
+        "evidence": "1. 查看CM日志`/var/log/gaussdb/cm/cm_agent-xxx.log`，发现大量日志显示“Failover is disabled, skip failover process”。2. 检查CM配置文件`/gaussdb/app/bin/cluster_static_config`，发现参数`cms_enable_failover`的值为`off`。3. 与标准配置模板对比，确认该参数在生产环境中应设置为`on`以启用自动故障切换功能。此错误配置导致主DN故障后，CM未启动选主流程。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正CM配置，并手动恢复集群服务。",
+        "actions_taken": [
+          "1. 使用`cm_ctl set --param --paramfile --agent`命令，在线将`cms_enable_failover`参数修改为`on`。",
+          "2. 执行`cm_ctl switchover -n <备DN节点名>`，手动指定一个健康的备DN提升为主DN。",
+          "3. 使用`cm_ctl query -Cv`和`gsql`验证集群状态恢复为“Normal”且可正常连接。",
+          "4. 更新配置管理流程，将`cms_enable_failover`纳入关键配置检查清单。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

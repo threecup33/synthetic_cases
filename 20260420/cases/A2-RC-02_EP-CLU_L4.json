@@ -1,0 +1,209 @@
+{
+  "case_id": "A2-RC-02_EP-CLU_L4",
+  "rc_node": {
+    "id": "A2-RC-02",
+    "canonical_name": "少数派DN磁盘故障"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A2-RC-02",
+        "type": "RC",
+        "canonical_name": "少数派DN磁盘故障",
+        "role": "root_cause"
+      },
+      {
+        "id": "A2-RC-03",
+        "type": "RC",
+        "canonical_name": "少数派DN网络中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A2-RC-02",
+        "to": "OB-056",
+        "mechanism": "DN数据目录所在磁盘发生物理故障（如坏道），导致数据库进程无法读写关键数据文件（如pg_control、数据页），进程因I/O错误而崩溃退出。"
+      },
+      {
+        "from": "A2-RC-03",
+        "to": "OB-039",
+        "mechanism": "DN节点与集群管理节点（CM）之间的网络链路中断，导致CM无法收到该DN的心跳包，连续多个心跳周期超时。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "CM通过健康检查机制（如进程探活）发现DN进程已不存在，判定该DN节点下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM在连续多个心跳周期内未收到DN的响应，根据配置的故障检测阈值，判定该DN节点已失联并标记为下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-055",
+        "mechanism": "CM检测到主DN下线后，触发备DN接管流程。但备DN在启动恢复时，发现自身WAL回放位置严重落后或数据文件存在不一致，出于数据安全考虑拒绝提升为主。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "CM检测到主DN下线后，发起选主流程。但由于备DN拒绝接管，导致没有合适的候选节点可以成为新的主DN，选主流程无法完成。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-043",
+        "mechanism": "主DN故障且备DN拒绝接管，导致该分片（shard）无法提供读写服务，集群进入降级运行状态（部分数据不可用）。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-043",
+        "mechanism": "选主流程长时间无法完成，导致该分片处于无主状态，业务对该分片的访问请求全部失败，集群进入降级运行状态。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-041",
+        "mechanism": "由于是分布式集群，业务的关键事务可能涉及多个分片。当关键分片（如包含核心用户表的分片）进入降级状态后，依赖这些分片的全局事务无法完成，导致整个集群对外表现为不可用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A2-RC-03",
+      "wrong_rc_name": "少数派DN网络中断",
+      "supporting_obs": [
+        "OB-039",
+        "OB-040"
+      ],
+      "refutation_evidence": "通过登录故障DN所在物理机，使用 `ping` 和 `ss -tlnp` 命令检查，发现网络连通性正常，CM和DN的监听端口均存在。进一步检查DN日志（`/var/log/gaussdb/pg_log/dn_6001/postgresql-*.log`），未发现网络连接错误，而是大量磁盘I/O错误日志（如 'could not read block XXX in file \"base/XXX/XXX\": Input/output error'）。这排除了网络问题，指向存储故障。"
+    },
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "检查故障前该DN的监控指标（通过 `dbe_perf.session_memory` 视图历史快照或监控系统），未发现内存使用率有异常尖峰。检查OS日志（`/var/log/messages`）和数据库日志，均无OOM Killer记录或 'out of memory' 错误。故障发生时，系统整体内存使用率平稳。结合磁盘I/O错误日志，确认进程退出原因是I/O失败而非内存耗尽。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因DN磁盘故障与备库拒绝接管导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "2000",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发\"集群状态异常\"告警。DBA通过运维平台查看，发现集群状态显示为\"不可用\"。业务侧反馈核心交易链路全部报错，连接被拒绝或事务超时。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过cm_ctl工具检查集群整体状态。发现其中一个分片（shard）的状态异常。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "cm_ctl query -z"
+        ],
+        "findings": "命令 `cm_ctl query -Cvid` 显示集群状态为 `Unavailable`。`cm_ctl query -z` 显示分片 `group_1` 的主DN（`dn_6001`）状态为 `Down`，其备DN（`dn_6002`）状态为 `Standby` 但未接管。集群处于降级状态。",
+        "observed_obs": [
+          "OB-040",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-03",
+          "A1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-03 (通过检查网络和日志排除)",
+          "A1-RC-01 (通过检查内存监控和日志排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "在排除网络和内存问题后，DBA登录故障主DN（dn_6001）所在服务器进行深入排查。检查操作系统日志和数据库日志，并尝试手动启动DN进程以观察错误。",
+        "confirmed_rc": "A2-RC-02",
+        "evidence": "1. 操作系统日志（`dmesg -T`）显示关于 `/dev/sdb`（数据盘）的I/O错误和S.M.A.R.T.预警。\n2. 数据库日志（`/var/log/gaussdb/pg_log/dn_6001/postgresql-*.log`）在故障时间点附近记录了大量 'could not read block ... Input/output error' 和 'PANIC: could not locate a valid checkpoint record' 错误，随后进程终止。\n3. 尝试使用 `gs_ctl start -D /gaussdb/data/dn1` 启动，进程快速崩溃，日志显示无法读取控制文件。\n4. 检查备DN（dn_6002）日志，发现其在主DN下线后收到了CM的升主请求，但在恢复过程中日志显示 'requested WAL segment ... has already been removed'，表明其WAL日志不连续，因此拒绝接管。这构成了第二个根因（备库状态不健康），与主DN磁盘故障共同导致集群不可用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是物理磁盘故障，且备库数据不完整，采取以下措施：\n1. 紧急隔离故障节点，防止影响集群其他部分。\n2. 由于备库数据不完整，无法直接切换。从最近的物理备份（gs_basebackup创建）中恢复数据到新磁盘。\n3. 配置该新节点为备库，从当前集群中一个健康的主DN（其他分片）通过增量恢复同步数据（需根据备份时间点使用PITR）。\n4. 数据同步完成后，通过CM将其加入原分片组作为新的备DN。\n5. 修复完成后，验证集群状态和业务功能。",
+        "actions_taken": [
+          "使用cm_ctl隔离故障节点：`cm_ctl set --mode=fault --node-id=X --dn-id=6001`",
+          "在新磁盘上使用备份恢复：`gs_basebackup -D /new_data/dn1 -h <healthy_primary> -p XXXX -U replica`",
+          "配置恢复后实例为备库，启动并追赶数据",
+          "使用cm_ctl将新节点加入集群：`cm_ctl set --mode=normal --node-id=Y --dn-id=6001_new`",
+          "验证集群状态：`cm_ctl query -Cvid`"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

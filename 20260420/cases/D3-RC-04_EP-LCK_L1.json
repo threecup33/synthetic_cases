@@ -1,0 +1,116 @@
+{
+  "case_id": "D3-RC-04_EP-LCK_L1",
+  "rc_node": {
+    "id": "D3-RC-04",
+    "canonical_name": "约束冲突（唯一键/外键）"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-04",
+        "type": "RC",
+        "canonical_name": "约束冲突（唯一键/外键）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-04",
+        "to": "OB-010",
+        "mechanism": "应用并发执行违反唯一键约束的INSERT语句，导致多个事务同时尝试插入相同键值。第一个成功的事务持有该行的行级排他锁（RowExclusiveLock），后续事务因等待该锁而被阻塞，形成锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-011",
+        "mechanism": "当两个或多个被阻塞的事务，其等待的锁资源形成循环依赖时（例如，事务A持有行R1的锁并等待行R2的锁，事务B持有行R2的锁并等待行R1的锁），GaussDB的死锁检测器（deadlock_timeout后触发）会检测到死锁，并选择其中一个事务回滚以打破循环，同时在pg_log中记录死锁日志。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "并发插入违反唯一键约束引发的死锁",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "deadlock_timeout": "1s",
+        "log_lock_waits": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控告警显示，多个业务请求因数据库死锁而失败。DBA登录数据库主节点，检查pg_log目录下的最新日志，发现存在死锁记录。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过系统视图查看当前的锁等待和活动会话情况，以定位涉及死锁的具体对象和会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query FROM dbe_perf.session_stat WHERE state = 'active' AND query LIKE '%INSERT%';\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, pid, mode, granted FROM dbe_perf.locks WHERE pid IN (SELECT pid FROM dbe_perf.session_stat WHERE state = 'active') AND mode LIKE '%Exclusive%' ORDER BY relation;\"",
+          "gsql -d postgres -c \"SELECT w.pid AS waiting_pid, w.query AS waiting_query, b.pid AS blocking_pid, b.query AS blocking_query FROM dbe_perf.waiting w JOIN dbe_perf.threads b ON w.block_sessionid = b.sessionid;\""
+        ],
+        "findings": "发现多个活跃会话正在执行向同一张表（`orders`）的INSERT操作，且存在明显的锁等待链。等待的锁模式为`RowExclusiveLock`。阻塞查询和被阻塞查询的SQL文本高度相似，都包含`ON CONFLICT DO NOTHING`子句。",
+        "observed_obs": [
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01（长事务未及时提交持锁）：检查发现所有涉及的事务都是短事务，执行时间很短。B3-RC-04（大批量更新未分批执行）：涉及的操作为INSERT，且单次插入数据量很小。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA进一步分析死锁日志的详细内容和表结构，以确定死锁的根本原因。",
+        "confirmed_rc": "D3-RC-04",
+        "evidence": "1. 分析死锁日志文件（`/gaussdb/data/db1/pg_log/postgresql-2024-*.log`），日志明确显示死锁涉及`orders`表的唯一键约束`orders_order_no_key`。等待图显示事务T1持有`orders`表某行的锁并等待另一行的锁，事务T2持有T1等待的那行的锁并等待T1持有的那行的锁。\n2. 检查`orders`表结构：`CREATE TABLE orders (id SERIAL PRIMARY KEY, order_no VARCHAR(50) UNIQUE NOT NULL, ...);`。\n3. 与应用开发人员确认，业务逻辑是在高并发场景下，多个请求可能同时尝试插入`order_no`相同的订单记录（例如，因前端重复提交或消息队列重复消费）。应用使用`INSERT ... ON CONFLICT DO NOTHING`来处理潜在的冲突。然而，当两个事务并发插入同一个不存在的`order_no`时，它们都会通过唯一性检查（因为此时该键值在索引中尚不存在），然后尝试获取目标数据页上的排他锁以插入行。如果两个事务尝试插入的`order_no`哈希到不同的数据页，就可能形成交叉等待，触发死锁检测。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施包括应用层防重和调整数据库处理策略。",
+        "actions_taken": [
+          "1. 应用层修复：在业务逻辑入口增加分布式锁或幂等性校验，确保同一`order_no`在短时间内只有一个处理线程。",
+          "2. 数据库层调整：评估将`INSERT ... ON CONFLICT DO NOTHING`改为先使用`SELECT FOR UPDATE SKIP LOCKED`在应用层序列化尝试的可行性，或在极端情况下对`orders`表的相关插入操作进行应用层串行化。",
+          "3. 监控：加强对`dbe_perf.locks`和死锁日志的监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

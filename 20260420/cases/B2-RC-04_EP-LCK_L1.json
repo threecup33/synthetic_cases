@@ -1,0 +1,120 @@
+{
+  "case_id": "B2-RC-04_EP-LCK_L1",
+  "rc_node": {
+    "id": "B2-RC-04",
+    "canonical_name": "函数/存储过程内部死循环"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-04",
+        "type": "RC",
+        "canonical_name": "函数/存储过程内部死循环",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-04",
+        "to": "OB-005",
+        "mechanism": "一个包含逻辑错误的存储过程在执行时进入死循环，导致其对应的数据库会话（backend）持续占用CPU和内存资源，SQL语句状态长期处于‘active’且无任何进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-011",
+        "mechanism": "该陷入死循环的会话持有了某些表或行的锁。其他并发事务尝试更新被其锁定的数据时，会进入锁等待。由于死循环会话永不提交或回滚，锁等待最终超时（lock_timeout），触发死锁检测机制，数据库在日志中记录死锁信息并回滚其中一个等待事务。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "存储过程死循环引发应用死锁告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "deadlock_timeout": "1s",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警，显示应用日志中出现大量数据库死锁错误（Deadlock detected）。同时，数据库的pg_log目录下死锁日志条目激增。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查当前活动会话和锁等待情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query, query_start FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT locktype, database, relation::regclass, pid, mode, granted, fastpath FROM pg_locks WHERE NOT granted ORDER BY pid;\"",
+          "gsql -d postgres -c \"SELECT waiting_pid, waiting_query, blocking_pid, blocking_query FROM dbe_perf.waiting_views WHERE waiting_pid IS NOT NULL;\""
+        ],
+        "findings": "发现一个特定的会话（pid=7890）状态为‘active’，其执行的SQL是一个存储过程调用 `CALL proc_batch_calculate()`，开始时间已超过30分钟。多个其他会话（pid=7891, 7892...）正在等待 `AccessExclusiveLock` 或 `RowExclusiveLock`，且阻塞者均为pid=7890。被阻塞的查询都是对同一组业务表的UPDATE操作。",
+        "observed_obs": [
+          "OB-005",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01（等待行锁被其他事务阻塞）：虽然现象是锁等待，但根本阻塞源（pid=7890）并非普通的‘长事务’，而是一个长时间运行无进展的语句，不符合典型的行锁竞争场景。",
+          "B3-RC-01（长事务未及时提交持锁）：检查了所有事务的xact_start时间，pid=7890所在事务并非异常早开始，而是其语句执行时间异常长。重点转向分析该语句本身为何‘卡住’。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "为了分析pid=7890会话卡住的原因，DBA尝试获取其更详细的状态并分析存储过程逻辑。",
+        "confirmed_rc": "B2-RC-04",
+        "evidence": "1. 使用 `top -Hp <gaussdb_pid>` 观察线程级CPU，发现对应7890会话的backend线程CPU使用率持续接近100%，表明它在进行密集计算而非等待I/O或锁。\n2. 连接数据库查询该存储过程的定义：`gsql -d mydb -c \"\\sf proc_batch_calculate\"`。\n3. 检查发现存储过程中包含一个基于游标的循环处理逻辑，但循环退出条件存在边界错误：`WHILE v_counter > 0 LOOP ... v_counter := v_counter - 1; ... END LOOP;`，而 `v_counter` 的初始值可能为负数，导致循环条件永真，进入死循环。应用日志也证实，在死锁发生前，该存储过程被调用时传入了一个异常的负值参数。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止故障会话并修复存储过程逻辑。",
+        "actions_taken": [
+          "在确认可以中断后，使用 `SELECT pg_terminate_backend(7890);` 终止陷入死循环的会话，立即释放其持有的所有锁。",
+          "应用层面的死锁告警随即消失。",
+          "联系开发团队修复存储过程 `proc_batch_calculate` 的边界检查逻辑，确保循环变量初始值为正数，并增加参数校验。",
+          "建议对类似批处理存储过程增加执行超时控制，例如在过程内部使用 `statement_timeout` 或应用层设置超时。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

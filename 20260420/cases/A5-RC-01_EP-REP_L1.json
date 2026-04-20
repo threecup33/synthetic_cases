@@ -1,0 +1,119 @@
+{
+  "case_id": "A5-RC-01_EP-REP_L1",
+  "rc_node": {
+    "id": "A5-RC-01",
+    "canonical_name": "容灾网络中断致数据未同步"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-01",
+        "type": "RC",
+        "canonical_name": "容灾网络中断致数据未同步",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-01",
+        "to": "OB-035",
+        "mechanism": "容灾网络链路中断，导致主库的WAL sender进程无法与备库的WAL receiver进程建立或维持TCP连接，连接状态变为断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-034",
+        "mechanism": "WAL sender进程断开后，主库产生的WAL日志无法通过网络发送到备库，备库的replay_lsn停滞不前，而主库的sent_lsn持续增长，导致复制延迟（sent_lsn - replay_lsn）持续线性升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾网络中断导致主备复制延迟持续升高",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1 (standby1)",
+        "wal_sender_timeout": "60s",
+        "replication_type": "sync"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示生产主库与同城容灾备库之间的复制延迟持续升高，已超过设定的5分钟阈值，且延迟曲线呈线性增长趋势。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库，检查复制状态。首先确认备库状态，发现备库状态异常。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication WHERE application_name = 'standby1';\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_get_wal_senders();\""
+        ],
+        "findings": "pg_stat_replication视图查询结果为空，pg_stat_get_wal_senders视图显示对应备库的state为'disconnected'，且sent_lsn远大于备库最后报告的flush_lsn。这表明WAL发送进程已断开。",
+        "observed_obs": [
+          "OB-035"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "E1-RC-01",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01 (网络带宽不足致同步延迟)：检查主备节点网络监控，发现当前网络带宽利用率极低，但存在大量TCP重传和连接超时，不符合带宽满的特征。",
+          "E1-RC-03 (大事务致WAL日志量突增)：检查主库当前活动事务和WAL生成速率（`SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')/1024/1024 as wal_size_mb;`），发现WAL生成速率平稳，无异常大事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步排查网络连通性。登录操作系统，尝试从主库节点直接连接备库节点的数据库端口和SSH端口。同时联系网络团队检查专线状态。",
+        "confirmed_rc": "A5-RC-01",
+        "evidence": "1. 在主库节点执行 `nc -zv <备库IP> <数据库端口>` 和 `ssh <备库IP> echo test` 均失败，出现连接超时。2. 网络团队确认，连接主备数据中心的专用光纤因市政施工被意外挖断，导致网络完全中断。此网络中断直接导致了WAL sender进程无法维持连接，进而引发复制延迟无限增长。"
+      },
+      {
+        "phase": "resolution",
+        "description": "启动应急预案，切换至备用网络链路，并恢复数据同步。",
+        "actions_taken": [
+          "1. 联系网络团队紧急启用备份的MPLS VPN线路，并修改主备库的`replconninfo`配置中的IP地址指向新链路。",
+          "2. 在主库执行 `gs_ctl reload` 使新的复制连接配置生效。",
+          "3. 观察`pg_stat_replication`视图，确认WAL sender进程重新建立连接，状态变为`streaming`。",
+          "4. 监控复制延迟，确认延迟开始下降并最终归零。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

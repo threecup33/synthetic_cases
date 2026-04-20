@@ -1,0 +1,129 @@
+{
+  "case_id": "E2-RC-03_EP-DSK_L2",
+  "rc_node": {
+    "id": "E2-RC-03",
+    "canonical_name": "备份工具配置错误（路径/权限/参数）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-03",
+        "type": "RC",
+        "canonical_name": "备份工具配置错误（路径/权限/参数）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-03",
+        "to": "OB-050",
+        "mechanism": "gs_basebackup 命令中指定的备份目标路径（--target-dir）指向了一个不存在的目录，且进程没有权限创建该目录，导致备份进程在初始化阶段就因权限错误而失败退出，返回非零退出码。"
+      },
+      {
+        "from": "OB-050",
+        "to": "OB-053",
+        "mechanism": "由于备份进程因权限错误提前退出，备份流程未能正常执行数据文件拷贝，导致在预期的备份路径下只生成了一个空的目录结构或一个极小的元数据文件，备份文件大小远小于正常预期。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-024",
+        "mechanism": "备份脚本逻辑错误地将备份失败后的空/小文件视为成功，未触发告警和清理。后续的定时备份任务（如每日全备）持续执行，每次都因相同配置错误而失败，但每次都生成新的空备份目录和文件。这些无用的目录和文件在磁盘上累积，最终导致备份目标分区的磁盘使用率超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因gs_basebackup路径配置错误导致备份失败并引发磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库服务器 `/backup` 分区磁盘使用率达到 95%，超过 90% 的告警阈值。DBA 登录服务器确认。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先检查 `/backup` 目录，发现大量以日期命名的子目录（如 `backup_20241001`, `backup_20241002`...），每个目录大小仅为几KB到几十KB，与预期的数十GB全量备份大小严重不符。检查最近的备份日志 `/var/log/gaussdb/backup.log`，发现大量 `gs_basebackup` 命令执行失败的记录，退出码为 1。",
+        "commands_run": [
+          "df -h /backup",
+          "du -sh /backup/* | sort -rh | head -20",
+          "tail -50 /var/log/gaussdb/backup.log"
+        ],
+        "findings": "备份目录下存在大量极小的、以日期命名的目录。备份日志显示 `gs_basebackup` 命令反复失败，错误信息包含 `\"could not create directory\"` 和 `\"Permission denied\"`。",
+        "observed_obs": [
+          "OB-053",
+          "OB-050"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01：备份目标路径磁盘空间不足。但调查初期 `/backup` 分区使用率虽高，是由大量小文件导致，并非单个大备份文件。且日志错误是创建目录权限问题，而非空间不足。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA 手动执行失败的备份命令进行复现，并检查备份脚本配置。",
+        "confirmed_rc": "E2-RC-03",
+        "evidence": "执行命令 `sudo -u omm gs_basebackup -D /backup/test_backup -h 127.0.0.1 -p 15400` 成功。但检查自动化备份脚本发现，脚本中使用的命令为 `gs_basebackup -D /backup/daily_backup/$(date +%Y%m%d) ...`，且脚本由 `root` 用户通过 crontab 调用。而 `/backup/daily_backup/` 目录的所有者为 `omm`，权限为 `750`。`root` 用户运行的进程无权在 `omm` 拥有的目录下创建子目录，导致每次备份都失败。备份脚本未对命令返回值做判断，无论成功失败都记录日志并结束，导致空目录持续累积。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正备份配置和流程。",
+        "actions_taken": [
+          "1. 清理无用的历史空备份目录：`rm -rf /backup/backup_*`。",
+          "2. 修改备份脚本，将备份命令改为使用 `omm` 用户执行，例如通过 `sudo -u omm` 或调整 crontab 属主。",
+          "3. 在备份脚本中增加对 `gs_basebackup` 命令退出码的检查，若失败则发送告警并清理本次生成的无效目录。",
+          "4. 在备份脚本中增加对目标目录存在性和权限的预检查。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

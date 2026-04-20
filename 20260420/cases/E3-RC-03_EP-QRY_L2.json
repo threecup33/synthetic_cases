@@ -1,0 +1,132 @@
+{
+  "case_id": "E3-RC-03_EP-QRY_L2",
+  "rc_node": {
+    "id": "E3-RC-03",
+    "canonical_name": "目标节点资源不足（磁盘/内存）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-03",
+        "type": "RC",
+        "canonical_name": "目标节点资源不足（磁盘/内存）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-03",
+        "to": "OB-024",
+        "mechanism": "运维操作（如gs_basebackup创建备库）需要将主库数据文件复制到目标节点。目标节点磁盘空间不足，导致数据文件写入缓慢，磁盘I/O队列积压，系统监控显示磁盘使用率（尤其是I/O等待）持续超过阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-005",
+        "mechanism": "磁盘I/O队列积压导致所有依赖磁盘读写的数据库操作（包括查询）的I/O请求被阻塞。在pg_stat_activity中，这些查询的状态保持为‘active’，但等待事件显示为‘IO’或‘DataFileRead’，长时间无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量查询因等待I/O而长时间处于running状态，无法返回结果。从应用视角看，这些查询的端到端响应时间（从发送到收到结果）异常升高，最终触发应用侧超时或用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备库扩容操作引发主库查询性能雪崩",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，核心业务多个查询响应时间从毫秒级飙升至数十秒，大量请求超时。通过监控大盘初步观察，数据库主节点负载异常。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，使用gsql连接数据库，检查当前活动会话和系统状态。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, usename, application_name, state, query, wait_event_type, wait_event FROM pg_stat_activity WHERE state='active' AND backend_type='client backend' ORDER BY query_start;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT * FROM dbe_perf.session_stat WHERE pid IN (SELECT pid FROM pg_stat_activity WHERE state='active');\"",
+          "top -c -u omm",
+          "iostat -x 1 5"
+        ],
+        "findings": "1. pg_stat_activity显示大量活跃查询状态为‘active’，等待事件多为‘IO’和‘DataFileRead’。2. 操作系统层面，iostat显示磁盘设备（/dev/sdb）的util持续在95%以上，await指标高达数百毫秒。3. 通过‘df -h’检查，发现数据盘使用率已达98%。",
+        "observed_obs": [
+          "OB-005",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B2-RC-02",
+          "C4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01：检查慢查询执行计划，未发现全表扫描突变。B2-RC-02：存储子系统I/O高是现象，非初始根因。C4-RC-01：硬件性能退化可能性低，因之前性能正常，且iostat显示写流量异常高。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA进一步排查高磁盘I/O的源头。发现有一个异常的gs_basebackup进程正在运行，占用了大量磁盘写带宽。",
+        "confirmed_rc": "E3-RC-03",
+        "evidence": "1. 执行 `ps aux | grep gaussdb` 和 `ps aux | grep basebackup`，发现一个由运维发起的 `gs_basebackup -D /gaussdb/data_bak -h 主库IP -p 26000 -U replication` 进程正在运行，其目标路径 `/gaussdb` 与主库数据目录 `/gaussdb/data` 在同一物理磁盘上。2. 该备份操作旨在为新增备节点准备数据目录，但未预先检查目标磁盘的剩余空间和I/O负载能力。3. 目标磁盘（/dev/sdb）剩余空间仅2%，且gs_basebackup的持续全量写操作与业务查询的读操作产生严重I/O争抢，导致所有I/O密集型操作性能雪崩。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即停止占用资源的运维操作，并规划在业务低峰期使用独立存储进行备库搭建。",
+        "actions_taken": [
+          "使用 `kill -TERM <gs_basebackup_pid>` 终止正在进行的gs_basebackup进程。",
+          "清理 `/gaussdb/data_bak` 目录下的临时备份文件，释放磁盘空间。",
+          "监控磁盘I/O等待和查询响应时间，确认指标恢复正常。",
+          "制定运维规范：执行gs_basebackup等重I/O操作前，必须检查目标节点磁盘空间、I/O负载，并安排在维护窗口进行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

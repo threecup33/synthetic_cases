@@ -1,0 +1,138 @@
+{
+  "case_id": "E2-RC-05_EP-REP_L2",
+  "rc_node": {
+    "id": "E2-RC-05",
+    "canonical_name": "WAL归档失败致备份不完整"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-05",
+        "type": "RC",
+        "canonical_name": "WAL归档失败致备份不完整",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-05",
+        "to": "OB-037",
+        "mechanism": "由于归档命令配置的远程存储挂载点失效（NFS服务端故障），导致归档进程（archiver）在执行归档脚本时持续失败，无法将已写满的WAL段文件（segment）移动到归档目录。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档进程持续失败，使得pg_xlog（或pg_wal）目录下的旧WAL文件无法被清理。同时，主库持续产生新的WAL日志，导致WAL目录占用的磁盘空间持续快速增长，目录大小远超正常水平。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-034",
+        "mechanism": "WAL目录空间不足触发了数据库内部的保护机制，为了防止WAL目录被完全填满导致数据库宕机，主库会主动降低或暂停向备库发送WAL日志（wal sender进程），优先保证本地事务的持久性，从而导致备库的replay_lsn严重落后于主库的sent_lsn，复制延迟持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因归档存储故障导致WAL积压并引发主备延迟的备份失败案例",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "'scp %p backup_server:/archive_path/%f'",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示备库的复制延迟（replay lag）持续升高，已超过10分钟，且延迟曲线无收敛趋势。同时收到备份任务失败的告警，提示备份进程异常退出。",
+        "observed_obs": [
+          "OB-034",
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录备库，通过gsql连接数据库，查询复制状态。发现sent_lsn与replay_lsn差距巨大且持续扩大。检查主库的WAL发送进程状态。随后检查主库的WAL目录和归档状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, sent_location, write_location, replay_location FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\"",
+          "du -sh /gaussdb/data/db1/pg_xlog",
+          "ls -lh /gaussdb/data/db1/pg_xlog | head -20",
+          "tail -50 /gaussdb/data/db1/pg_log/postgresql-*.log | grep -E \"archive|ERROR\""
+        ],
+        "findings": "1. pg_stat_archiver视图显示last_failed_time为当前时间，last_failed_wal文件有记录，表明归档最近一次执行失败。2. pg_xlog目录大小已超过200GB，远超wal_keep_segments配置应保留的大小，且目录中存在大量早应被归档清理的旧WAL文件（如0000000100000001000000F0）。3. 数据库日志中存在大量类似'archive command failed with exit code 1'和'could not archive file \\\"pg_xlog/...\\\": No such file or directory'的错误。4. 备份日志显示，gs_basebackup进程在尝试收集必要的WAL文件时超时失败。",
+        "observed_obs": [
+          "OB-037",
+          "OB-025",
+          "OB-050"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-04",
+          "E1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-04: 怀疑网络中断导致备份失败和复制延迟。但检查发现主备间网络连通性正常，备库的wal receiver进程状态为streaming，排除主备网络中断。",
+          "E1-RC-01: 怀疑网络带宽不足导致同步延迟。但检查网络监控，主备间带宽使用率正常，且延迟是突然飙升而非缓慢增长，不符合带宽持续不足的特征。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步测试归档命令，并检查归档目标存储。",
+        "confirmed_rc": "E2-RC-05",
+        "evidence": "手动在操作系统层面执行归档命令（如 `scp /gaussdb/data/db1/pg_xlog/0000000100000001000000F0 backup_server:/archive_path/`），命令失败，提示'Connection refused'。检查备份服务器，发现NFS服务异常停止，导致挂载到主库的归档目录不可用。这正是archive_command配置的远程存储路径。由于归档长期失败，WAL文件无法清理，最终因磁盘空间压力影响了主备复制，并导致依赖完整WAL链的gs_basebackup备份失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "恢复归档存储，清理积压WAL，重启归档进程。",
+        "actions_taken": [
+          "在备份服务器上恢复NFS服务，确保归档目录可访问。",
+          "在主库上，手动执行归档命令测试：`archive_command` 中的命令。",
+          "观察pg_stat_archiver视图，确认last_archived_wal开始推进，last_failed_time不再更新。",
+          "数据库会自动清理已归档的旧WAL文件，pg_xlog目录大小逐渐恢复正常。",
+          "主备复制延迟开始下降并最终恢复正常。",
+          "重新执行gs_basebackup备份任务，成功完成。",
+          "优化监控，增加对归档成功率和WAL目录大小的监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

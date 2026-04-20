@@ -1,0 +1,133 @@
+{
+  "case_id": "C3-RC-02_EP-BKP_L2",
+  "rc_node": {
+    "id": "C3-RC-02",
+    "canonical_name": "大量临时文件未清理"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-02",
+        "type": "RC",
+        "canonical_name": "大量临时文件未清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-02",
+        "to": "OB-024",
+        "mechanism": "数据库服务器上未清理的临时文件（如排序、hash溢出产生的temp files）持续占用磁盘空间，导致数据盘整体使用率超过告警阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-051",
+        "mechanism": "由于整个数据盘空间已接近耗尽，备份工具（如gs_basebackup）在尝试创建备份文件时，其指定的目标路径（位于同一数据盘）剩余空间不足，无法写入完整的备份数据。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-050",
+        "mechanism": "备份进程（如gs_basebackup）在写入备份文件时因磁盘空间不足而遭遇I/O错误，进程异常终止，并返回非0的退出码，导致备份任务失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "磁盘临时文件堆积导致gs_basebackup物理备份失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "temp_file_limit": "-1",
+        "work_mem": "4MB",
+        "data_directory": "/gaussdb/data"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到备份系统告警，显示凌晨的例行物理备份任务失败。告警信息显示备份进程（gs_basebackup）以非0退出码（错误码28）退出，备份日志中提示“No space left on device”。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主数据库节点，检查备份目标路径的磁盘空间。发现备份目录所在的`/gaussdb`分区使用率已达99%。初步怀疑是备份文件本身过大或WAL日志堆积。",
+        "commands_run": [
+          "df -h /gaussdb",
+          "du -sh /gaussdb/backup/*",
+          "ls -lh /gaussdb/data/pg_wal/ | tail -5"
+        ],
+        "findings": "`/gaussdb`分区使用率99%，但备份目录为空（上次备份失败未生成文件），WAL目录大小正常。这表明是其他文件占用了空间。",
+        "observed_obs": [
+          "OB-024",
+          "OB-051"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05",
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表膨胀）：使用`SELECT pg_size_pretty(pg_database_size('postgres'));`查询数据库大小，与历史基线相比无明显增长。",
+          "C3-RC-05（日志无限增长）：检查`/gaussdb/data/pg_log`目录，日志文件大小和轮转策略正常。",
+          "C3-RC-06（WAL无法回收）：查询`SELECT * FROM pg_stat_replication;`和`SELECT pg_walfile_name(pg_current_wal_lsn());`，主备复制状态正常，无延迟，WAL可正常回收。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除了常见原因后，DBA将排查重点转向数据库临时文件。通过查询系统视图和检查临时文件目录，发现了大量未清理的临时文件。",
+        "confirmed_rc": "C3-RC-02",
+        "evidence": "1. 执行SQL `SELECT datname, temp_files, temp_bytes FROM pg_stat_database WHERE datname='postgres';` 发现`temp_files`计数和`temp_bytes`总量异常高，远超日常水平。\n2. 在操作系统层面检查数据库临时文件目录：`ls -lh /gaussdb/data/base/pgsql_tmp/`，发现存在大量以`pgsql_tmp`开头的文件，总大小超过200GB，且文件创建时间分散在过去一周，表明它们未被自动清理。\n3. 结合`work_mem`配置较小（4MB）和近期存在大量复杂报表查询（涉及大表排序和Hash连接）的运维记录，判断这些临时文件是查询溢出到磁盘时产生，且由于未知原因（可能是进程异常退出或清理机制故障）未被及时删除。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理临时文件并优化配置，恢复备份。",
+        "actions_taken": [
+          "1. 在确认无活跃查询使用这些临时文件后，手动清理：`rm -f /gaussdb/data/base/pgsql_tmp/pgsql_tmp*`。",
+          "2. 清理后，`/gaussdb`分区使用率降至70%。",
+          "3. 立即手动执行备份命令 `gs_basebackup -D /gaussdb/backup/full_$(date +%Y%m%d) -h 127.0.0.1 -p 5432`，备份成功完成。",
+          "4. 长期措施：a) 审查并优化引发大量临时文件的SQL语句，考虑增加索引或调整`work_mem`。b) 设置crontab任务定期检查并清理残留的临时文件。c) 考虑将备份目录挂载到独立的、空间充足的存储卷。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

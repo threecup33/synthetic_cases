@@ -1,0 +1,171 @@
+{
+  "case_id": "B1-RC-14_EP-DSK_L3",
+  "rc_node": {
+    "id": "B1-RC-14",
+    "canonical_name": "优化器跨版本行为变更"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-14",
+        "type": "RC",
+        "canonical_name": "优化器跨版本行为变更",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-14",
+        "to": "OB-003",
+        "mechanism": "数据库从5.x版本升级到6.x后，优化器对特定复杂子查询的成本估算模型发生变更，导致原本使用索引的查询计划被错误地评估为全表扫描成本更低。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "执行计划突变后，核心业务查询（如涉及多表关联和子查询的报表SQL）放弃了原有的高效索引扫描，转而使用全表扫描来访问大表。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "大量并发查询进行全表扫描，产生了极高的随机I/O负载，远超存储系统的处理能力，导致磁盘I/O等待队列堆积，await指标持续飙高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "高I/O等待导致每个查询的物理读时间大幅增加，整体查询响应时间（RT）从毫秒级恶化到秒级甚至分钟级，业务端感知明显卡顿。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-024",
+        "mechanism": "查询响应时间异常升高，导致应用端事务提交变慢，长事务比例增加。这些长事务阻止了VACUUM对旧版本元组的清理，使得表膨胀加速，数据库物理文件（pg_database_size）持续快速增长，最终触发磁盘空间告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA使用 `\\d+` 命令检查了相关表结构，确认所有查询条件涉及的字段均已创建索引。进一步使用 `EXPLAIN (ANALYZE, BUFFERS)` 对慢SQL进行分析，发现优化器‘看到’了索引但依然选择了全表扫描，且执行计划的预估行数与实际行数偏差巨大，这指向了优化器成本估算问题，而非索引缺失。"
+    }
+  ],
+  "narrative": {
+    "title": "版本升级后优化器行为变更引发全表扫描，导致I/O瓶颈与磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "maintenance_work_mem": "2GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库主节点 `/data` 分区磁盘使用率超过90%阈值。同时，业务侧反馈核心报表查询速度极慢，页面超时。",
+        "observed_obs": [
+          "OB-024",
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA首先登录主库，检查空间使用详情并排查慢SQL。",
+        "commands_run": [
+          "df -h /data",
+          "gsql -d postgres -c \"SELECT pg_database_size('业务库名');\"",
+          "gsql -d 业务库名 -c \"SELECT query, state, now()-query_start as duration FROM dbe_perf.session WHERE state='active' AND duration > interval '30 seconds' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d 业务库名 -c \"SELECT schemaname, relname, n_dead_tup, n_live_tup FROM pg_stat_user_tables WHERE n_dead_tup > 1000 ORDER BY n_dead_tup DESC LIMIT 5;\""
+        ],
+        "findings": "1. 数据库数据目录占用空间在过去一周内异常增长了40%。2. 发现多个长时间运行的活跃查询，均为同一报表SQL的变体。3. 几个核心大表的死元组比例较高，但未达到紧急阈值。初步怀疑是慢查询导致事务变长，阻碍了空间回收。",
+        "observed_obs": [
+          "OB-005",
+          "OB-007",
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (证据见red_herrings)",
+          "B1-RC-06: autovacuum进程运行正常，`pg_stat_user_tables`显示last_autovacuum时间较近，且`n_dead_tup`绝对值虽高但相对于表大小比例尚可，不是空间暴涨的主因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "深入分析慢SQL的执行计划，并与历史计划对比，同时检查系统变更记录。",
+        "commands_run": [
+          "gsql -d 业务库名 -c \"EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) /* 粘贴问题SQL */\"",
+          "gsql -d 业务库名 -c \"SELECT queryid, query, plans FROM dbe_perf.statement_history WHERE query LIKE '%关键表名%' AND dbname='业务库名' AND start_time > now() - interval '7 days' ORDER BY start_time DESC LIMIT 20;\"",
+          "cat /var/log/gaussdb/升级记录.log"
+        ],
+        "confirmed_rc": "B1-RC-14",
+        "evidence": "1. 当前执行计划显示对`orders`大表（数亿行）进行了全表扫描（Seq Scan），而`statement_history`中一周前的历史计划显示使用的是`idx_order_date`索引扫描。2. 对比发现，在数据库从5.0升级到6.0版本后的第二天，该SQL的执行计划发生了突变。3. 使用`SET enable_seqscan=off`强制禁用全表扫描后，该SQL恢复使用索引，执行时间从分钟级降至毫秒级，且I/O负载骤降。这证实了是优化器在新版本中对该特定查询模式（如包含`NOT EXISTS`子查询）的成本计算逻辑发生了变化，做出了次优选择。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时规避措施并制定长期优化方案。",
+        "actions_taken": [
+          "对受影响的特定查询，在应用层使用`SET`会话级参数临时禁用全表扫描：`SET enable_seqscan=off;`",
+          "清理膨胀空间：在业务低峰期，对确认膨胀严重的表执行`VACUUM FULL`（需考虑锁影响）。",
+          "提交工单给研发团队，分析优化器行为变更的详细原因，评估是否需要回退相关优化器参数或等待补丁。",
+          "建立SQL执行计划基线管理流程，在版本升级前后进行核心SQL的性能比对。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

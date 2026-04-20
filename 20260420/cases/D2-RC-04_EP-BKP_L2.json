@@ -1,0 +1,136 @@
+{
+  "case_id": "D2-RC-04_EP-BKP_L2",
+  "rc_node": {
+    "id": "D2-RC-04",
+    "canonical_name": "存储层静默错误（silent corruption）"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-04",
+        "type": "RC",
+        "canonical_name": "存储层静默错误（silent corruption）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-04",
+        "to": "OB-048",
+        "mechanism": "存储层（如磁盘、RAID卡、文件系统）的静默错误导致数据库数据页在写入后或读取前发生位翻转等损坏，但未触发硬件告警。当数据库进程（如备份进程）读取该数据页时，会计算其checksum并与页头存储的checksum进行比对，因数据不一致而校验失败。"
+      },
+      {
+        "from": "OB-048",
+        "to": "OB-053",
+        "mechanism": "gs_basebackup等备份工具在读取数据文件时，遇到checksum校验失败的页面会立即终止备份进程，以防止备份包含损坏的数据。这导致备份进程在完成所有数据拷贝前异常退出，生成的备份文件不完整，大小远小于预期或为空。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程（gs_basebackup）因无法读取损坏的数据页而异常终止，其退出码（exit code）为非0值（例如1），表示备份任务执行失败。这是运维监控系统或脚本最直接捕获到的表象。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "GaussDB物理备份因数据页静默损坏而失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "data_checksums": "on",
+        "wal_level": "hot_standby",
+        "archive_mode": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "夜间例行物理备份任务失败告警。监控系统显示，执行 `gs_basebackup` 命令的脚本返回了非0的退出码，备份任务状态为失败。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库节点，检查备份日志和数据库日志。首先检查备份目标路径空间和权限，均正常。查看备份命令的输出日志，发现进程在拷贝特定数据文件时异常终止。随后检查数据库的 pg_log 日志，发现关键报错信息。",
+        "commands_run": [
+          "tail -100 /var/log/backup/gs_basebackup_$(date +%Y%m%d).log",
+          "df -h /backup",
+          "ls -lh /backup/gs_basebackup_$(date +%Y%m%d)/base/ | head -20",
+          "grep -A 5 -B 5 'gs_basebackup' /gaussdb/data/db1/pg_log/postgresql-$(date +%Y-%m-%d)*.log",
+          "grep -i 'checksum' /gaussdb/data/db1/pg_log/postgresql-$(date +%Y-%m-%d)*.log"
+        ],
+        "findings": "1. 备份日志显示 `gs_basebackup` 进程在运行一段时间后突然结束，无正常完成提示。2. 生成的备份目录存在，但 `base/` 子目录下的某些数据文件大小异常，远小于其他同类型文件。3. 数据库日志中发现了 `\"invalid page in block\"` 和 `\"checksum verification failed\"` 的报错记录，时间点与备份失败时间吻合。报错指向了表空间 `pg_default` 下的一个具体数据文件（如 `16384/12345`）。",
+        "observed_obs": [
+          "OB-053",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "E2-RC-02",
+          "D2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-01: 硬件故障致数据页损坏。排查：检查磁盘SMART状态（`smartctl -a /dev/sdX`）和操作系统dmesg日志，未发现磁盘坏道或I/O错误告警。硬件层面无异常报告。",
+          "E2-RC-02: 备份期间长事务阻塞备份进程。排查：查询 `dbe_perf.session_history` 或 `pg_stat_activity` 历史视图，在备份时间段内未发现持有 `AccessShareLock` 的长时间运行事务。且该错误是checksum校验失败，而非锁超时。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "为了确认损坏范围并定位根因，尝试在数据库内部读取报错的数据页。同时，检查备库同一文件是否也存在问题，以判断是写入时损坏还是存储层静默损坏。",
+        "confirmed_rc": "D2-RC-04",
+        "evidence": "1. 在主库使用 `gsql` 连接后，尝试查询损坏数据页所属的表（通过 `pg_relation_filepath` 和报错的文件节点号关联），查询失败并报同样的checksum错误。2. 在备库（只读）上检查同一数据文件，使用 `gsql` 执行 `SELECT pg_read_binary_file('pg_default/16384/12345')` 读取部分内容，并计算checksum，发现与主库读取到的内容不同，但备库自身未报错（因为备库未主动校验该页）。3. 综合硬件无告警、主备同一文件内容不一致、以及checksum仅在读取时校验失败的现象，判断为存储子系统（可能是磁盘缓存、RAID卡缓存或文件系统层）在某个时刻发生了静默错误，导致数据页在写入后某个时间点被破坏，且破坏未被硬件检测到。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是静默损坏，且仅影响个别数据页，采取从健康副本恢复损坏页面的策略。",
+        "actions_taken": [
+          "1. 停止主库业务访问。",
+          "2. 在备库上执行 `gs_ctl failover` 提升备库为主库。",
+          "3. 在原主库（现已降级为备库）上，停止实例，删除损坏的数据文件（`rm /gaussdb/data/db1/base/16384/12345`）。",
+          "4. 重新启动原主库实例作为新备库，它会自动从新主库同步所有数据，包括被损坏的文件。",
+          "5. 验证新集群数据一致性和业务功能。",
+          "6. 后续加强存储硬件监控，并考虑启用更严格的文件系统校验（如ZFS）或定期使用 `gs_check` 工具进行数据页校验。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

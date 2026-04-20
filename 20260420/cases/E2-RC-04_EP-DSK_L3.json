@@ -1,0 +1,164 @@
+{
+  "case_id": "E2-RC-04_EP-DSK_L3",
+  "rc_node": {
+    "id": "E2-RC-04",
+    "canonical_name": "网络中断致远程备份失败"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-04",
+        "type": "RC",
+        "canonical_name": "网络中断致远程备份失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-04",
+        "to": "OB-037",
+        "mechanism": "主库配置了远程归档（archive_command = 'scp %p user@backup-server:/archive/%f'）。由于主库与备份服务器之间的网络链路中断，导致 scp 命令执行失败，WAL 日志无法被成功传输和归档。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令持续失败，导致已切换的旧 WAL 段文件（pg_xlog 或 pg_wal 目录下）无法被移除。数据库会保留这些文件直到归档成功，造成 WAL 目录占用的磁盘空间持续增长。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-050",
+        "mechanism": "当执行 gs_basebackup 进行物理全量备份时，备份进程需要读取所有数据文件以及必要的 WAL 日志。由于归档失败，备份进程无法获取一个完整的、一致的备份点，导致备份进程异常退出，返回非零错误码。"
+      },
+      {
+        "from": "OB-050",
+        "to": "OB-053",
+        "mechanism": "备份进程（gs_basebackup）因网络问题在传输数据中途失败退出，导致生成的备份文件不完整，文件大小远小于预期或为空文件。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL 目录的异常增长直接消耗了数据库所在文件系统的磁盘空间。由于 WAL 文件无法被清理，磁盘使用率持续上升，最终触发告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E2-RC-01",
+      "wrong_rc_name": "备份目标路径磁盘空间不足",
+      "supporting_obs": [
+        "OB-050",
+        "OB-053"
+      ],
+      "refutation_evidence": "DBA 登录备份服务器检查，发现备份目标路径（/backup/gaussdb/）剩余空间充足（>500GB）。同时检查 gs_basebackup 的日志，错误信息为 'connection to server failed: Network is unreachable'，而非 'No space left on device'。这排除了目标磁盘空间不足的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "网络中断导致远程备份失败并引发主库磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "scp %p backup_user@10.0.1.100:/archive/gaussdb/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主数据库节点（IP: 10.0.0.10）的根分区磁盘使用率达到 95%，超过 90% 的告警阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA 登录主库节点，首先使用 df -h 确认磁盘使用率。发现 /gaussdb/data 目录所在分区占用率极高。使用 du -sh /gaussdb/data/* 命令定位，发现 pg_xlog 目录大小异常，达到 200GB。检查近期备份任务日志，发现昨晚的定时全量备份任务失败。",
+        "commands_run": [
+          "df -h",
+          "du -sh /gaussdb/data/*",
+          "tail -100 /var/log/gaussdb/gs_basebackup-2024*.log"
+        ],
+        "findings": "1. /gaussdb/data 分区使用率 95%。2. pg_xlog 目录占用 200GB。3. gs_basebackup 日志显示备份进程退出码为 1，并报错 'connection to server failed'。备份文件 /backup/gaussdb/full_backup.tar 大小仅为 10MB（异常小）。",
+        "observed_obs": [
+          "OB-025",
+          "OB-050",
+          "OB-053"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01：通过检查备份服务器磁盘空间和备份日志错误信息，排除了目标路径空间不足。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA 深入检查归档状态和网络连通性。查询数据库归档状态，发现大量 WAL 文件等待归档。手动测试归档命令和网络连接，确认主库到备份服务器（10.0.1.100）的网络不通。",
+        "confirmed_rc": "E2-RC-04",
+        "evidence": "1. 执行 SQL `SELECT * FROM pg_catalog.pg_stat_archiver;` 显示 last_failed_time 持续更新，last_failed_wal 不为空，表明归档命令持续失败。2. 在数据库主机执行 `ping -c 3 10.0.1.100` 和 `ssh backup_user@10.0.1.100 date` 均失败，确认网络中断。3. 联系网络团队确认，主备数据中心间的专线在备份任务开始前因设备故障中断，导致 scp 归档和 gs_basebackup 数据传输均失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络链路，清理积压的 WAL 日志，并成功执行备份。",
+        "actions_taken": [
+          "协调网络团队修复主库到备份服务器（10.0.1.100）的网络连接。",
+          "网络恢复后，手动执行归档命令脚本清理积压的 WAL 文件：`for file in /gaussdb/data/pg_xlog/000*; do /gaussdb/install/bin/gs_archive -a $file; done`。",
+          "监控 `pg_stat_archiver` 视图，确认归档恢复正常。",
+          "手动执行一次成功的全量备份：`gs_basebackup -D /backup/gaussdb/full_new -h 10.0.0.10 -p 26000 -U backup_user -W`。",
+          "考虑增加归档命令的超时和重试机制，并配置本地归档作为网络中断时的缓冲。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

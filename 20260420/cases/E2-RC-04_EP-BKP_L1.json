@@ -1,0 +1,121 @@
+{
+  "case_id": "E2-RC-04_EP-BKP_L1",
+  "rc_node": {
+    "id": "E2-RC-04",
+    "canonical_name": "网络中断致远程备份失败"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-04",
+        "type": "RC",
+        "canonical_name": "网络中断致远程备份失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-04",
+        "to": "OB-053",
+        "mechanism": "在远程备份过程中，主DN与备份存储服务器之间的网络连接意外中断，导致正在传输的备份数据流被截断，生成的备份文件不完整，大小远小于预期或为空。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程（如gs_basebackup）在检测到数据流异常中断后，无法正常完成备份文件的写入和校验，因此以非零退出码（如1或255）异常退出，表示备份任务失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "远程物理备份因网络中断导致文件截断并失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f",
+        "synchronous_standby_names": "*"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，显示凌晨的例行全量物理备份任务失败。备份脚本日志显示gs_basebackup命令返回了退出码1，任务状态为FAILED。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录到主数据库节点，检查备份脚本日志和数据库日志，确认备份进程确实异常退出。然后检查备份目标路径，发现生成了一个备份文件，但其大小异常。",
+        "commands_run": [
+          "tail -100 /var/log/gaussdb/gs_basebackup_$(date +%Y%m%d).log",
+          "ls -lh /remote_backup/primary_full_backup_$(date +%Y%m%d).tar",
+          "du -sh /remote_backup/primary_full_backup_$(date +%Y%m%d).tar"
+        ],
+        "findings": "备份日志显示gs_basebackup进程在传输数据过程中突然停止，无后续成功或清理日志。生成的备份文件大小仅为1.2GB，而根据历史记录，该数据库的全量备份通常为120GB左右。文件大小严重异常。",
+        "observed_obs": [
+          "OB-053"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03",
+          "E2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01 (备份目标路径磁盘空间不足)：检查备份服务器磁盘空间，df -h显示剩余空间超过1TB，远大于备份所需。",
+          "E2-RC-03 (备份工具配置错误)：检查备份命令参数和远程路径权限，使用相同命令和账号手动测试小文件scp传输成功，排除配置和权限问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "排除了空间和配置问题后，怀疑是网络问题。检查备份时间段内主数据库节点与备份服务器之间的网络监控记录，并尝试从数据库节点向备份服务器进行大文件传输测试。",
+        "confirmed_rc": "E2-RC-04",
+        "evidence": "1. 网络监控系统显示，在备份任务执行期间，主数据库节点与备份服务器之间的网络链路存在一次持续约2分钟的中断（丢包率100%），时间点与备份日志中传输停止的时间完全吻合。\n2. 尝试使用scp命令从数据库节点传输一个10GB的大文件到备份服务器，在传输过程中模拟网络中断（如拔掉网线），复现了现象：scp进程异常退出，生成的目标文件大小不完整。这证实了网络中断是导致备份文件截断和进程非零退出的直接原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络链路稳定性，并增强备份任务的健壮性。",
+        "actions_taken": [
+          "联系网络团队修复主数据库节点到备份存储服务器之间的不稳定网络链路。",
+          "在备份脚本中增加网络连通性预检查，使用ping或nc命令测试备份路径可达性后再启动备份。",
+          "考虑为gs_basebackup命令增加超时和重试机制，或使用更具容错性的备份传输工具（如rsync with --partial）。",
+          "清理不完整的备份文件：rm -f /remote_backup/primary_full_backup_$(date +%Y%m%d).tar。",
+          "在网络修复后，重新手动执行一次全量备份任务并验证成功。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

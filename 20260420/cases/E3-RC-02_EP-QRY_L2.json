@@ -1,0 +1,132 @@
+{
+  "case_id": "E3-RC-02_EP-QRY_L2",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-039",
+        "mechanism": "DBA在备DN节点执行gs_basebackup进行物理备份时，网络交换机发生瞬时闪断，导致备DN与主DN之间的心跳网络连接中断。CM（Cluster Manager）组件无法在指定超时时间内收到备DN的心跳响应，记录心跳超时事件。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-043",
+        "mechanism": "CM检测到备DN心跳连续超时，根据集群仲裁规则，判断该备DN节点已故障。CM触发集群状态切换，将该备DN标记为不可用，集群从‘Normal’状态进入‘Degraded’（降级）状态，此时集群仅剩主DN可用，数据副本数减少，高可用性降低。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-004",
+        "mechanism": "集群降级后，所有读写请求都只能由唯一的主DN处理，失去了备DN分担只读查询的能力。主DN的CPU、内存和I/O压力骤增，导致处理每个查询的排队时间和执行时间都显著增加，整体查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "物理备份触发网络闪断致集群降级与查询性能劣化",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控系统触发大量慢查询告警，DBA收到业务方投诉，称核心交易接口响应时间从平均50ms飙升至2秒以上，部分查询超时失败。通过gsql连接到数据库，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先检查数据库负载和活动会话。使用gsql连接CN，查询dbe_perf.session_stat视图，发现大量active状态的查询，且wait_event多为‘CPU’或‘DataFileRead’，表明DN处理繁忙。检查CM集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT node_name, type, state, detail FROM pgxc_node;\"",
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.session_stat WHERE state='active' LIMIT 10;\""
+        ],
+        "findings": "1. `pgxc_node`显示有一个DN（dn_6002）状态为‘Down’。2. `cm_ctl query`显示集群状态为‘Degraded’，故障节点为dn_6002。3. `dbe_perf.session_stat`显示几乎所有活跃查询都集中在状态为‘Normal’的另一个DN（dn_6001）上。",
+        "observed_obs": [
+          "OB-043",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A2-RC-02",
+          "C1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (DN内存突增): 检查系统内存使用率正常，未触发OOM。",
+          "A2-RC-02 (磁盘故障): 登录故障DN节点，磁盘可读写，无SMART错误。",
+          "C1-RC-01 (CPU高): 是结果而非原因，需要找到导致集群降级的根源。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA登录故障的备DN节点（dn_6002），检查数据库日志和系统日志。发现故障时间点附近，正在执行gs_basebackup命令进行定期物理备份。同时，系统日志（/var/log/messages）显示网络接口有‘link down’和‘link up’的短暂记录。检查CM的日志，发现大量关于与dn_6002心跳超时的告警，时间点与网络中断记录吻合。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 故障时间点与gs_basebackup执行时间完全重合。2. 操作系统日志证实网络发生瞬时中断（link down/up）。3. CM日志显示因心跳超时将dn_6002判定为故障。4. 网络恢复后，dn_6002进程本身是健康的，但已被集群排除。根本原因是运维操作（备份）期间遭遇底层网络闪断，导致集群管理误判节点故障。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 确认网络已稳定后，通过CM手动将降级的备DN（dn_6002）重新加入集群。2. 执行`cm_ctl switchover`或`cm_ctl restart`命令，让CM重新管理该节点，并启动数据同步。3. 集群状态恢复为‘Normal’，查询负载重新均衡，响应时间恢复正常。4. 与网络团队排查交换机闪断原因，并评估在备份窗口期调整网络维护计划。",
+        "actions_taken": [
+          "cm_ctl set --param --agent --node=dn_6002 --key=--disable --value=false",
+          "cm_ctl restart --node=dn_6002",
+          "监控集群状态直至恢复‘Normal’，并观察查询响应时间指标"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

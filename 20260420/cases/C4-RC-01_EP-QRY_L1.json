@@ -1,0 +1,120 @@
+{
+  "case_id": "C4-RC-01_EP-QRY_L1",
+  "rc_node": {
+    "id": "C4-RC-01",
+    "canonical_name": "随机读负载突增"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C4-RC-01",
+        "type": "RC",
+        "canonical_name": "随机读负载突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-01",
+        "to": "OB-028",
+        "mechanism": "业务应用突然发起大量基于非索引列的随机点查询，导致数据库需要从磁盘读取大量离散的数据页，磁盘I/O队列深度增加，平均等待时间（await）持续升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "磁盘I/O等待时间（await）持续处于高位，导致所有依赖磁盘读写的查询（包括原本在内存中的查询因cache miss而需要读盘）的响应时间都显著增加，应用端出现大量超时告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务突发随机读导致磁盘I/O瓶颈，引发查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示多个核心业务接口响应时间（P99）从平时的100ms内飙升至5秒以上，应用日志中出现大量数据库查询超时错误。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库，首先检查是否有锁等待或慢查询堆积。使用gsql连接数据库，查询当前活动会话和等待事件。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT datname, usename, application_name, client_addr, state, count(*) FROM pg_stat_activity GROUP BY 1,2,3,4,5 ORDER BY count(*) DESC;\""
+        ],
+        "findings": "发现大量会话状态为‘active’，等待事件类型多为‘IO’，具体为‘DataFileRead’。没有发现明显的锁等待（wait_event_type 不为 ‘Lock’）。活跃会话数在正常范围内，但查询普遍执行缓慢。",
+        "observed_obs": [
+          "OB-005",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": "假设B2-RC-01（等待行锁）被排除，因为wait_event_type未显示锁等待。假设B1-RC-01（缺少索引导致全表扫描）被部分排除，因为检查了几个慢查询的执行计划（通过EXPLAIN ANALYZE），发现它们确实使用了索引，但执行时间依然很长，且计划中显示大量‘Heap Fetches’和较高的‘I/O Read Time’。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑是存储I/O性能问题。在数据库服务器上使用iostat命令观察磁盘指标，同时查询GaussDB内部统计信息，确认I/O负载来源。",
+        "commands_run": [
+          "iostat -x 1 10",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.statement WHERE query like '%目标表%' ORDER BY total_time DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit FROM pg_statio_user_tables WHERE schemaname NOT LIKE 'pg_%' AND schemaname != 'information_schema' ORDER BY heap_blks_read DESC LIMIT 10;\""
+        ],
+        "confirmed_rc": "C4-RC-01",
+        "evidence": "1. iostat输出显示，数据盘（/dev/sdb）的`%util`持续接近100%，`await`指标高达200ms以上（正常应<20ms），`r/s`（每秒读请求数）异常高，且`avgqu-sz`（平均队列长度）很大。这表明磁盘存在严重的随机读排队。2. 从`pg_statio_user_tables`视图发现，业务核心表`user_behavior`的`heap_blks_read`（从磁盘读取的堆块数）在短时间内激增了数百万，而`heap_blks_hit`（从缓存命中的堆块数）增长缓慢，缓存命中率急剧下降。3. 与业务研发确认，在故障发生前几分钟，上线了一个新功能，该功能会高频地根据用户ID（非聚集索引键）和随机时间戳范围查询`user_behavior`表，产生了海量的随机I/O请求，超出了存储的IOPS处理能力。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解与长期优化。",
+        "actions_taken": [
+          "1. 【紧急】与业务方协调，临时下线引发高随机读的新功能模块，并通过gsql执行`SELECT pg_cancel_backend(pid)`终止部分相关慢查询会话，快速降低I/O压力。",
+          "2. 【观察】下线后，通过iostat观察到磁盘`await`和`%util`迅速下降，应用响应时间恢复正常。",
+          "3. 【优化】建议业务方优化查询模式：a) 考虑增加复合索引（user_id, timestamp）以减少回表所需的随机读。b) 对历史冷数据归档，减少单表体积。c) 评估升级存储硬件（如使用更高IOPS的SSD）或调整数据库shared_buffers以提升缓存能力。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

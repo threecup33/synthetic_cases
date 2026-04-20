@@ -1,0 +1,133 @@
+{
+  "case_id": "C5-RC-04_EP-QRY_L2",
+  "rc_node": {
+    "id": "C5-RC-04",
+    "canonical_name": "网络设备配置不当（限速/双工）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-04",
+        "type": "RC",
+        "canonical_name": "网络设备配置不当（限速/双工）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-04",
+        "to": "OB-032",
+        "mechanism": "网络交换机端口被错误地配置为100Mbps半双工模式，远低于物理链路1Gbps的能力，导致有效可用带宽被限制在远低于物理上限的水平，即使业务流量不大，带宽使用率也迅速接近配置上限。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "由于端口被强制为半双工模式，当CN与DN之间数据包收发冲突时，会触发大量碰撞和重传，导致网络设备（交换机）端口统计的丢包率显著上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-004",
+        "mechanism": "CN节点向DN节点发送查询请求及接收结果集时，因网络丢包和重传，导致TCP传输时延大幅增加，最终表现为应用端感知的查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络交换机端口双工模式配置错误导致查询响应缓慢",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警，多个关键业务查询的P99响应时间从平时的200ms左右飙升至5秒以上，用户投诉页面加载超时。告警集中在连接至CN-01节点的应用实例。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "首先登录告警的CN-01节点，检查数据库内部状态，排除SQL执行计划、锁、资源争抢等问题。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT datname, pid, usename, application_name, client_addr, state, query_start, query FROM pg_stat_activity WHERE state='active' ORDER BY query_start;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT wait_event_type, wait_event, count(*) FROM dbe_perf.wait_events WHERE wait_event is not null GROUP BY 1,2 ORDER BY 3 DESC;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.session_stat WHERE sessid IN (SELECT pid FROM pg_stat_activity WHERE state='active');\""
+        ],
+        "findings": "发现大量活跃查询状态为‘active’，但等待事件并非I/O或锁，而是‘ClientRead’或‘ClientWrite’。查询本身执行计划正常，在CN节点上CPU和内存使用率不高。怀疑网络问题。",
+        "observed_obs": [
+          "OB-004",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (缺少索引): 检查慢查询执行计划，确认使用了正确的索引。",
+          "B1-RC-02 (统计信息滞后): 确认相关表统计信息最近已更新。",
+          "B2-RC-01 (锁等待): pg_locks视图未发现相关阻塞链。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "聚焦网络层面排查。首先检查CN-01与所有DN节点间的网络质量。",
+        "confirmed_rc": "C5-RC-04",
+        "evidence": "1. 在CN-01节点上使用`ping -f -c 1000 DN_IP`测试，发现到部分DN丢包率高达15%。2. 使用`ethtool`检查CN-01节点的网卡，显示为‘Speed: 1000Mb/s, Duplex: Full’。3. 联系网络团队检查连接CN-01的交换机端口配置，发现该端口被误配置为‘Speed: 100Mbps, Duplex: Half’。这种不匹配（CN端千兆全双工，交换机端百兆半双工）导致链路自动协商失败后降级运行在效率极低的半双工模式，引发严重冲突和丢包，有效带宽严重不足。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正网络设备配置，恢复链路正常性能。",
+        "actions_taken": [
+          "协调网络管理员，将连接CN-01的交换机端口配置修改为‘Speed: 1000Mbps, Duplex: Full’，并设置为‘auto-negotiation’（自动协商）。",
+          "在CN-01节点上重启网络服务或重启网卡，使配置生效。",
+          "修改后，使用`ethtool`确认两端速率和双工模式匹配，并使用`ping`和`iperf`测试验证带宽恢复且无丢包。",
+          "观察业务监控，查询响应时间在5分钟内恢复正常水平。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

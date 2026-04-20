@@ -1,0 +1,167 @@
+{
+  "case_id": "A5-RC-02_EP-CLU_L3",
+  "rc_node": {
+    "id": "A5-RC-02",
+    "canonical_name": "倒换脚本配置错误"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-02",
+        "type": "RC",
+        "canonical_name": "倒换脚本配置错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-02",
+        "to": "OB-055",
+        "mechanism": "容灾倒换脚本中错误配置了备DN的启动参数（如错误的端口或数据目录），导致备DN在尝试以新主库身份启动时因参数冲突而拒绝接管。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-044",
+        "mechanism": "备DN拒绝接管后，集群管理器（CM）无法完成选主流程，因为所有候选节点都无法成功晋升为主库，导致选主流程卡住。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-040",
+        "mechanism": "由于选主流程长时间未完成，集群管理器（CM）无法确认主DN状态，且原主DN已停止，CM会持续检测到主DN下线，并记录此事件。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "CM检测到主DN下线且无法选出新的主DN，集群失去法定多数派，CM将集群状态标记为不可用，拒绝所有读写请求。"
+      },
+      {
+        "from": "A5-RC-02",
+        "to": "OB-056",
+        "mechanism": "倒换脚本在停止原主DN时，使用了错误的信号或强制终止方式，导致原主DN进程异常退出，而非优雅停止。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "原主DN进程异常退出，其心跳停止，集群管理器（CM）在心跳超时后检测到该DN下线。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA通过检查主备库日志（`gs_ctl query -D /path/to/data`）和网络监控，发现倒换前主备复制状态正常，`sent_lsn`与`replay_lsn`差距极小。同时，在备库上查询`pg_stat_replication`（或GaussDB对应视图）显示WAL sender进程在倒换前一直处于`streaming`状态，未出现断开记录，排除了网络中断导致数据不同步的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换因脚本参数错误导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群状态告警。DBA通过CM管理界面和`cm_ctl query`命令确认，整个数据库集群状态为`Unavailable`，所有业务连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录到集群管理节点，使用`cm_ctl query -Cvid`查看详细集群状态。发现主DN（dn_6001）状态为`Down`，两个备DN（dn_6002, dn_6003）状态为`Normal`但角色仍是`Standby`，集群处于无主状态。检查CM日志（`/var/log/cm/cm_agent.log`），发现大量关于选主超时和备DN拒绝晋升的报错。同时，检查原主DN（dn_6001）的`pg_log`，发现进程被`SIGKILL`信号终止。初步怀疑是网络问题导致数据不同步，备库不敢接管。",
+        "commands_run": [
+          "cm_ctl query",
+          "cm_ctl query -Cvid",
+          "tail -100 /var/log/cm/cm_agent.log",
+          "grep -E 'FATAL|ERROR' /data/dn_6001/pg_log/postgresql-*.log"
+        ],
+        "findings": "集群无主，CM日志显示备DN拒绝接管（`could not start as primary due to configuration conflict`），原主DN被强制杀死。",
+        "observed_obs": [
+          "OB-045",
+          "OB-055",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过检查复制日志和网络状态排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA聚焦于备DN拒绝接管的原因。登录到其中一个备DN（dn_6002），尝试手动执行`gs_ctl failover -D /data/dn_6002`也失败，报错提示端口已被占用。检查备DN的`postgresql.conf`文件，发现其`port`参数被修改为与已停止的原主DN（6001）相同的端口。进一步审查在告警前执行的容灾倒换自动化脚本，发现脚本中有一段代码错误地将新主库的配置参数`port`写成了固定值`6001`，而不是从环境变量中读取备库原本的端口（6002或6003）。这导致备库在尝试以主库身份启动时，因端口冲突而失败。同时，脚本中使用`kill -9`来停止原主库，导致了进程异常退出。",
+        "confirmed_rc": "A5-RC-02",
+        "evidence": "在倒换脚本（`/scripts/failover.sh`）中找到硬编码的端口配置行：`new_port=6001`，与备库实际数据目录下的`postgresql.conf`中发现的错误端口值一致。CM日志中的错误信息与手动执行`gs_ctl failover`因端口冲突失败的报错完全吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急恢复：手动修正备DN（dn_6002）的`postgresql.conf`中的`port`为正确值（6002），并使用`gs_ctl start -D /data/dn_6002 -M primary`将其强制启动为主库。2. 修复脚本：修改自动化倒换脚本，移除硬编码的端口配置，改为从CM或节点元数据中动态获取目标备库的正确配置参数。3. 流程改进：在脚本中停止数据库时，使用`gs_ctl stop -D $DATA_DIR -m fast`代替`kill`命令，并增加前置配置校验步骤。",
+        "actions_taken": [
+          "手动修改备库配置文件并启动为主库",
+          "修复并测试自动化倒换脚本",
+          "将原主DN（dn_6001）重新以备库身份加入集群"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

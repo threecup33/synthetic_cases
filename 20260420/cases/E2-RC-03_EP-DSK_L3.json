@@ -1,0 +1,167 @@
+{
+  "case_id": "E2-RC-03_EP-DSK_L3",
+  "rc_node": {
+    "id": "E2-RC-03",
+    "canonical_name": "备份工具配置错误（路径/权限/参数）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-03",
+        "type": "RC",
+        "canonical_name": "备份工具配置错误（路径/权限/参数）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-03",
+        "to": "OB-037",
+        "mechanism": "备份脚本中配置的归档命令（archive_command）使用了错误的路径和权限，导致每次尝试归档WAL日志时都执行失败，返回非零退出码。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "由于归档命令持续失败，数据库无法将已写满的WAL日志文件（.xlog）归档并清理，导致pg_xlog（或pg_wal）目录下的文件不断累积，目录大小持续异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-053",
+        "mechanism": "当执行gs_basebackup进行物理全量备份时，备份进程会尝试复制所有数据文件，包括因归档失败而堆积在pg_xlog目录中的大量WAL日志文件。这导致备份文件总大小异常巨大，远超正常数据量。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程（gs_basebackup）在复制巨大文件的过程中，可能因超时、内存不足或内部错误而异常退出，返回非零退出码，备份任务失败。"
+      },
+      {
+        "from": "OB-050",
+        "to": "OB-024",
+        "mechanism": "尽管备份进程失败，但在其运行期间，已经向备份目标路径（位于同一数据盘）写入了部分巨大的备份文件，占用了大量磁盘空间。由于备份失败，后续的清理脚本也未执行，导致磁盘使用率最终超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E2-RC-01",
+      "wrong_rc_name": "备份目标路径磁盘空间不足",
+      "supporting_obs": [
+        "OB-024",
+        "OB-053"
+      ],
+      "refutation_evidence": "DBA检查备份目标路径（/data/backup）的初始空间为500GB，而正常数据库大小约为50GB。即使备份文件异常巨大（如200GB），理论上仍有足够空间。通过命令 `df -h /data/backup` 和 `du -sh /data/backup/*` 确认，在备份开始前，目标路径可用空间超过400GB，排除了初始空间不足的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "归档命令配置错误致WAL堆积，引发备份异常与磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /data/backup/wal_archive/%f",
+        "data_directory": "/data/gaussdb/data"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（IP: 192.168.1.10）的 `/data` 分区磁盘使用率达到95%，超过90%的告警阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主节点，首先排查空间占用大户。发现 `/data/gaussdb/data/pg_xlog` 目录异常巨大，同时 `/data/backup` 目录下有一个当天生成但大小异常（约200GB）的备份文件，而正常全备应小于60GB。检查备份日志发现备份进程异常退出。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/gaussdb/data/pg_xlog",
+          "du -sh /data/backup/*",
+          "tail -50 /data/gaussdb/data/pg_log/postgresql-2024-11-05_*.log",
+          "grep -i 'basebackup' /data/gaussdb/data/pg_log/postgresql-2024-11-05_*.log"
+        ],
+        "findings": "1. `/data/gaussdb/data/pg_xlog` 目录占用180GB。2. `/data/backup/full_20241105.tar` 文件大小为200GB。3. 日志显示 `gs_basebackup` 进程以退出码1结束。4. 日志中频繁出现 `archive command failed` 警告。",
+        "observed_obs": [
+          "OB-025",
+          "OB-053",
+          "OB-050",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01：备份前检查目标路径空间充足（>400GB），非初始空间不足。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "聚焦于归档失败和WAL堆积。检查归档命令配置并手动测试，发现根本原因。",
+        "confirmed_rc": "E2-RC-03",
+        "evidence": "1. 使用 `gsql -d postgres -c \"SHOW archive_command;\"` 查询，显示配置为 `cp %p /data/backup/wal_archive/%f`。2. 手动执行归档命令模拟：`cp /data/gaussdb/data/pg_xlog/0000000100000001000000AA /data/backup/wal_archive/`，提示 `cp: cannot create directory '/data/backup/wal_archive': Permission denied`。3. 检查发现 `/data/backup/wal_archive` 目录不存在，且 `/data/backup` 目录属主为root，而数据库进程以 `omm` 用户运行，`omm` 用户对该目录无写权限。因此，archive_command 因路径权限问题始终失败，导致WAL堆积。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复归档命令配置并清理空间。",
+        "actions_taken": [
+          "1. 以root身份创建目录并授权：`mkdir -p /data/backup/wal_archive && chown omm:dbgrp /data/backup/wal_archive`。",
+          "2. 手动执行一次成功的归档：`sudo -u omm cp /data/gaussdb/data/pg_xlog/0000000100000001000000AA /data/backup/wal_archive/`。",
+          "3. 连接数据库，触发WAL切换并检查归档：`gsql -d postgres -c \\\"SELECT pg_switch_xlog();\\\"` 和 `gsql -d postgres -c \\\"SELECT * FROM pg_stat_archiver;\\\"`。",
+          "4. 删除失败的巨大备份文件释放空间：`rm -f /data/backup/full_20241105.tar`。",
+          "5. 计划在业务低峰期，在归档恢复后，使用 `pg_clean_xlog` 工具清理过期的WAL文件。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

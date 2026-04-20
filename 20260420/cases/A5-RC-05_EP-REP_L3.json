@@ -1,0 +1,183 @@
+{
+  "case_id": "A5-RC-05_EP-REP_L3",
+  "rc_node": {
+    "id": "A5-RC-05",
+    "canonical_name": "备集群资源不足无法启动"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-05",
+        "type": "RC",
+        "canonical_name": "备集群资源不足无法启动",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-05",
+        "to": "OB-019",
+        "mechanism": "容灾倒换时，备集群的DN节点因内存资源不足（例如，work_mem、shared_buffers等配置与主集群相同，但备集群物理内存更小），在启动并尝试追平主集群WAL日志进行回放时，内存需求激增，触发操作系统的OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer根据其策略（如基于进程内存占用的评分）选择并强制终止了备集群中关键的DN进程（gaussdb），导致该DN进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过定期心跳检测发现备集群的DN进程已不存在，连续多次心跳超时后，CM判定该DN节点已下线，并记录此事件。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "在分布式或主备多副本架构下，一个DN下线导致该数据分片（Shard）的可用副本数低于高可用要求（例如，从一主一备变为仅存主本），但集群整体仍能提供部分服务，因此集群状态从“可用”变为“降级运行”。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-034",
+        "mechanism": "集群进入降级运行状态后，主集群的WAL Sender进程无法向已下线的备DN发送WAL日志。对于整个复制流而言，即使其他备DN正常，只要有一个备DN掉线，主集群就必须保留所有WAL日志直到它恢复，这导致主集群上报告的全局复制延迟（sent_lsn与所有备库replay_lsn的最小值之差）持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA检查了主备集群间的网络连通性（使用ping和telnet测试WAL Sender端口），网络正常。进一步查询主库的`pg_stat_replication`视图，发现WAL Sender进程状态为`streaming`，且`sent_lsn`在持续增长，并未断开（OB-035未发生），排除了网络中断导致延迟的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换因备集群内存不足触发OOM导致复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "cstore_buffers": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“主备复制延迟持续升高”告警，显示容灾备集群的复制延迟从几分钟迅速增长到超过1小时，并且延迟曲线无收敛迹象。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主集群的CN节点，检查复制状态，并初步怀疑是网络问题。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state FROM pg_stat_replication;\"",
+          "ping -c 5 <备集群DN_IP>",
+          "telnet <备集群DN_IP> <PORT>"
+        ],
+        "findings": "`pg_stat_replication`显示所有WAL Sender进程均处于`streaming`状态，但其中一个备DN的`replay_lsn`长时间未更新。网络测试显示主备间IP和端口通信正常。",
+        "observed_obs": [
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过网络和WAL Sender进程状态检查排除)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "DBA登录容灾备集群，检查集群状态和问题DN的日志。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "ssh <问题备DN主机> 'tail -100 /var/log/gaussdb/pg_log/postgresql-*.log'",
+          "ssh <问题备DN主机> 'dmesg -T | tail -50'",
+          "ssh <问题备DN主机> 'free -h'"
+        ],
+        "findings": "1. `cm_ctl query`显示集群状态为`degraded`，其中一个DN状态为`down`。2. 该DN的数据库日志最后显示进程正在启动和回放WAL。3. 系统dmesg日志中发现有`Out of memory: Killed process xxx (gaussdb)`的记录。4. 备集群DN主机的可用内存远小于主集群对应节点。",
+        "observed_obs": [
+          "OB-043",
+          "OB-040",
+          "OB-019",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-05"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "对比主备集群的资源配置和数据库参数，确认根因。",
+        "confirmed_rc": "A5-RC-05",
+        "evidence": "经核查，容灾演练的备集群硬件规格（特别是内存）低于生产主集群。但倒换脚本直接复制了主集群的`postgresql.conf`参数文件，导致备集群DN以超出其物理内存上限的`shared_buffers`、`work_mem`等配置启动。在启动后快速追WAL的回放阶段，内存需求暴增，迅速触发了主机操作系统的OOM Killer，杀死了DN进程。CM随后检测到DN下线，集群进入降级状态，主集群复制延迟因此持续升高。"
+      },
+      {
+        "phase": "resolution",
+        "description": "调整备集群资源配置和数据库参数，重新启动备集群。",
+        "actions_taken": [
+          "1. 临时扩容备集群问题节点的内存资源。",
+          "2. 根据备集群实际硬件资源，调整`postgresql.conf`中的内存相关参数（如`shared_buffers`, `work_mem`, `maintenance_work_mem`），将其设置为安全值。",
+          "3. 使用`cm_ctl start -n <节点名> -D <数据目录>`命令重新启动下线的DN。",
+          "4. 监控复制延迟，确认延迟逐渐下降并恢复正常。",
+          "5. 修订容灾倒换流程，增加对备集群资源与参数配置的预检步骤。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

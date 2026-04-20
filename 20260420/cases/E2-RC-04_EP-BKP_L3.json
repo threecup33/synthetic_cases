@@ -1,0 +1,163 @@
+{
+  "case_id": "E2-RC-04_EP-BKP_L3",
+  "rc_node": {
+    "id": "E2-RC-04",
+    "canonical_name": "网络中断致远程备份失败"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-04",
+        "type": "RC",
+        "canonical_name": "网络中断致远程备份失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-04",
+        "to": "OB-035",
+        "mechanism": "主备节点间的网络中断，导致主库的WAL sender进程无法与备库的WAL receiver进程建立或维持TCP连接，进程状态变为断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-034",
+        "mechanism": "WAL sender进程断开，主库产生的WAL日志无法通过网络发送到备库，导致备库的replay_lsn与主库的sent_lsn差距持续拉大，复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-037",
+        "mechanism": "主备复制延迟持续升高，导致主库的WAL日志无法及时清理。当执行远程备份（如gs_basebackup）时，备份进程需要确保所有必需的WAL日志都已归档到远程存储。由于网络中断，归档命令（archive_command）无法将WAL日志推送到远程归档目录，导致归档命令执行失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-053",
+        "mechanism": "归档命令执行失败，导致备份进程（gs_basebackup）在等待必需的WAL日志归档时超时或失败，备份过程被中断，最终生成的备份文件不完整，表现为文件大小异常（远小于预期或为空）。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程（gs_basebackup）因无法获取完整的备份数据（WAL日志缺失），最终以非0的退出码（如1）异常退出，表示备份任务失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E2-RC-01",
+      "wrong_rc_name": "备份目标路径磁盘空间不足",
+      "supporting_obs": [
+        "OB-053"
+      ],
+      "refutation_evidence": "DBA登录到远程备份存储服务器，使用`df -h`命令检查目标挂载点`/backup/gaussdb`的磁盘使用率，发现剩余空间超过500GB，远大于数据库总大小（约200GB）。同时检查备份日志，未发现与‘No space left on device’相关的错误信息。因此排除了磁盘空间不足的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "主备网络中断导致远程物理备份失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "scp %p backup_server:/archive_gaussdb/%f",
+        "synchronous_standby_names": "'standby1'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，显示凌晨的定时物理备份任务失败。备份脚本日志显示gs_basebackup命令以退出码1结束。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先检查备份日志，发现备份进程在开始传输数据文件后不久就报错退出。初步怀疑是目标磁盘空间不足或网络问题。检查备份文件，发现其大小异常。同时，监控系统显示主备复制延迟告警。",
+        "commands_run": [
+          "ls -lh /backup/gaussdb/full_20241115.tar",
+          "tail -100 /var/log/gaussdb/backup.log",
+          "gsql -p 26000 -d postgres -c \"SELECT pid, state, sent_location, write_location, flush_location, replay_location FROM pg_stat_get_wal_senders();\"",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_replication;\""
+        ],
+        "findings": "备份文件`full_20241115.tar`大小仅为15MB，远小于正常的200GB。`pg_stat_get_wal_senders`视图显示WAL sender进程的state为‘disconnected’。`pg_stat_replication`视图无记录，确认主备连接已断开。复制延迟监控图表显示延迟从备份开始时间点急剧上升并持续。",
+        "observed_obs": [
+          "OB-053",
+          "OB-035",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01 (通过检查远程备份服务器磁盘空间排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA进一步检查主备网络连通性和数据库归档状态。发现由于归档命令依赖的网络同样中断，导致WAL日志无法归档，进而使得依赖完整WAL链的备份进程失败。",
+        "confirmed_rc": "E2-RC-04",
+        "evidence": "1. 在主库执行`ping -c 4 standby_ip`和`ping -c 4 backup_server_ip`均超时，确认到备库和备份服务器的网络中断。2. 检查数据库日志`pg_log/postgresql-2024-11-15_000000.log`，发现大量‘could not connect to server: Connection timed out’错误，对应archive_command执行失败。3. 综合网络测试结果、WAL sender断开状态、归档失败日志以及备份文件异常，确认根因为网络中断导致远程备份失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "联系网络团队修复主库节点与备库、备份存储服务器之间的网络链路。网络恢复后，主备复制自动重连，延迟逐渐消除。手动执行一次归档命令测试成功。最后重新执行备份任务，成功完成。",
+        "actions_taken": [
+          "联系网络团队诊断并修复交换机故障",
+          "网络恢复后，观察`pg_stat_replication`视图确认主备连接重建",
+          "手动执行测试：`scp $PGDATA/pg_wal/0000000100000001000000DE backup_server:/archive_gaussdb/`",
+          "重新启动备份任务：`gs_basebackup -D /backup/gaussdb/new_full -h primary_ip -p 26000 -U backup_user -W`"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

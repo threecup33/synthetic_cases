@@ -1,0 +1,121 @@
+{
+  "case_id": "B4-RC-04_EP-CLU_L1",
+  "rc_node": {
+    "id": "B4-RC-04",
+    "canonical_name": "连接数超过线程池容量"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-04",
+        "type": "RC",
+        "canonical_name": "连接数超过线程池容量",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-04",
+        "to": "OB-042",
+        "mechanism": "应用端连接池配置过大，并发连接请求数超过了数据库线程池的最大工作线程数（thread_pool_workers），导致新的连接请求无法分配到工作线程，被直接拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "集群管理组件（CM）通过周期性健康检查探测数据库服务端口，由于所有新连接都被拒绝，健康检查连接也失败，CM判定数据库节点服务不可用，触发集群状态变更，将集群标记为不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "应用连接池配置过大导致集群被标记为不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_workers": "64",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台收到告警，显示数据库集群状态由“正常”变为“不可用”。告警信息显示CM检测到主节点服务不可达。同时，应用侧开始大量报告数据库连接失败错误。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过cm_ctl工具检查集群状态，确认CM已判定主节点状态异常。尝试使用gsql从运维网络直连主节点，发现连接被拒绝。检查数据库进程状态和系统资源（CPU、内存、磁盘）均正常，无OOM或进程退出迹象。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "gsql -h <primary_ip> -p 5432 -U omm postgres -c '\\q'",
+          "ps aux | grep gaussdb",
+          "top -b -n 1"
+        ],
+        "findings": "cm_ctl显示集群状态为“Unavailable”。gsql连接失败，报错“FATAL: sorry, too many clients already”。数据库主进程运行正常，系统负载和内存使用率均处于低位。",
+        "observed_obs": [
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-02",
+          "B4-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (CN进程OOM崩溃)：进程列表显示gaussdb主进程存在且占用内存稳定，无崩溃重启记录。",
+          "A4-RC-02 (CN磁盘满致WAL写入失败)：检查数据目录和日志目录磁盘空间充足，且若WAL写入失败，进程通常会异常退出，与当前现象不符。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "根据连接拒绝的错误信息，重点排查连接数和线程池配置。登录到数据库主机，通过共享内存连接方式查看当前连接情况和线程池状态。",
+        "confirmed_rc": "B4-RC-04",
+        "evidence": "1. 查询`dbe_perf.threadpool_status`视图，显示`listener`线程正常，但`worker`线程的`total_num`为64，`idle_num`为0，所有工作线程均处于忙碌状态。`reserved_num`队列中有大量等待连接。\n2. 查询`pg_stat_activity`，发现活跃会话数约为60个，并未达到`max_connections`（5000）上限。\n3. 与应用团队核实，得知近期上线了新功能，该功能使用的连接池配置了200个初始连接，且与数据库`thread_pool_workers`（64）的配置严重不匹配。当该功能批量启动时，瞬间的连接请求远超工作线程数，导致连接队列积压并最终拒绝新连接，包括CM的健康检查连接。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时重启数据库服务以清空所有连接，恢复集群可用性。长期解决方案是协调应用与数据库配置。",
+        "actions_taken": [
+          "1. 协调应用团队暂停新功能节点。",
+          "2. 使用`gs_ctl restart -D /gaussdb/data`重启主节点数据库服务。",
+          "3. 重启后，通过cm_ctl将集群状态手动恢复为正常。",
+          "4. 与架构师和应用开发团队制定规范：应用连接池大小必须小于或等于数据库的`thread_pool_workers`配置值。",
+          "5. 评估并适当调整数据库的`thread_pool_workers`参数（需结合系统CPU资源），并设置更严格的连接池监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

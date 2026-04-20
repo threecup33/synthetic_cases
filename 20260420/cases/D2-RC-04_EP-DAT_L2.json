@@ -1,0 +1,134 @@
+{
+  "case_id": "D2-RC-04_EP-DAT_L2",
+  "rc_node": {
+    "id": "D2-RC-04",
+    "canonical_name": "存储层静默错误（silent corruption）"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-04",
+        "type": "RC",
+        "canonical_name": "存储层静默错误（silent corruption）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-04",
+        "to": "OB-056",
+        "mechanism": "存储层静默错误导致主DN在读取特定数据页时，发现checksum校验失败。数据库进程无法继续处理该损坏页，触发内部保护机制，进程主动异常退出以防止进一步的数据损坏。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-055",
+        "mechanism": "主DN进程异常退出后，集群管理器（CM）会触发高可用切换，尝试将备DN提升为新主。备DN在启动回放或接管前，会进行数据一致性检查，当它尝试读取并校验来自原主DN的WAL日志或数据文件时，同样遇到了由静默错误导致的checksum失败，因此拒绝接管，以保持数据完整性。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-048",
+        "mechanism": "备DN拒绝接管的根本原因被记录在备DN的日志中。DBA通过检查备DN的pg_log日志，发现了明确的错误信息，报告在尝试读取特定数据块（如WAL记录或基础关系文件）时，计算出的checksum与存储的checksum不匹配，从而确认了数据页checksum校验失败这一直接表象。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备切换失败：静默存储错误导致数据页损坏与备库拒绝接管",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "data_checksums": "on",
+        "wal_log_hints": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示数据库集群进入降级运行状态（Primary节点异常）。通过cm_ctl查询集群状态，确认主DN进程已消失，备DN处于Standby状态但未自动提升为Primary。",
+        "observed_obs": [
+          "OB-043"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主DN所在服务器，检查gaussdb进程状态和日志。发现主DN进程已退出。检查备DN日志，寻找其拒绝接管的原因。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "ps -ef | grep gaussdb",
+          "tail -n 100 /gaussdb/data/dn1/pg_log/postgresql-$(date +%Y-%m-%d)_*.log",
+          "tail -n 100 /gaussdb/data/dn2/pg_log/postgresql-$(date +%Y-%m-%d)_*.log"
+        ],
+        "findings": "1. 主DN（dn1）进程不存在。2. 主DN日志末尾显示进程异常终止（FATAL），但具体原因未明确记录（可能因崩溃过快）。3. 备DN（dn2）日志中明确记录：在启动或回放过程中，读取某个WAL段文件或数据文件时，报告“invalid page in block XXX of relation base/XXX/XXX”，即页面checksum校验失败，导致备库无法继续，因此拒绝提升为主。",
+        "observed_obs": [
+          "OB-056",
+          "OB-055"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-01：硬件故障致数据页损坏。通过检查服务器硬件日志（如dmesg, smartctl）和存储阵列状态，未发现磁盘介质错误、坏道或控制器告警。初步排除明显的硬件故障。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "为了定位损坏的数据页并确认根因，尝试在备库上使用gsql连接（以单机模式启动或使用备份）对疑似损坏的表进行数据读取测试，并检查更底层的存储一致性。",
+        "confirmed_rc": "D2-RC-04",
+        "evidence": "1. 使用gs_ctl在备DN上以单机模式（不启动复制流）启动，尝试执行涉及报错数据页的查询，再次触发相同的checksum错误（OB-048）。2. 对比主备库该数据文件的二进制内容（使用dd和cmp），发现特定块的内容不一致，但文件系统层面无I/O错误报告。3. 排除了网络传输错误（WAL日志在备库本地写入）、内存错误（ECC内存无告警）和已知的数据库软件bug（该版本无相关缺陷报告）。综合判断为存储子系统（可能是RAID卡缓存、固件或驱动）在某个时间点发生了静默错误，导致数据在写入后未被正确存储或读取时发生了位翻转，而文件系统和硬件监控均未感知。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于损坏范围局限在少数数据页，且已定位到具体对象，采取从逻辑备份恢复特定表并结合WAL归档恢复时间点的方式修复。",
+        "actions_taken": [
+          "1. 阻止应用连接，确保数据静止。",
+          "2. 使用gs_dump对损坏表所属的数据库进行逻辑备份（排除已损坏的表）。",
+          "3. 在测试环境，从更早的物理全量备份（gs_basebackup创建）和连续的WAL归档中，恢复到损坏发生前的时间点，导出健康的数据。",
+          "4. 在主库服务器上，更换存储路径（怀疑特定LUN或目录有问题），初始化新的数据目录。",
+          "5. 将健康的逻辑数据导入新初始化的主库。",
+          "6. 重建备库（使用gs_basebackup从新主库拉取数据）。",
+          "7. 重新配置并启动主备复制。",
+          "8. 联系硬件/存储供应商，对涉及的存储组件进行深度诊断和固件升级。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

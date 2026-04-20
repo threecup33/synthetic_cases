@@ -1,0 +1,133 @@
+{
+  "case_id": "E2-RC-01_EP-REP_L2",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-037",
+        "mechanism": "数据库配置的归档命令（archive_command）尝试将WAL日志复制到备份目标路径，但目标路径磁盘空间已满，导致归档命令执行失败并返回非零退出码。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令持续失败，导致已切换的WAL日志文件无法被成功归档并删除。根据GaussDB的WAL管理机制，未归档的WAL日志会一直保留在pg_xlog（或pg_wal）目录下，导致该目录大小持续异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-034",
+        "mechanism": "主库的WAL目录空间被未归档的日志占满，导致新的WAL日志无法写入。这阻塞了所有需要写入WAL的事务，包括主备复制所需的WAL发送进程。备库无法接收到新的WAL日志，其回放位置（replay_lsn）与主库的发送位置（sent_lsn）差距持续拉大，表现为复制延迟持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因备份磁盘满导致归档失败，进而引发主备复制延迟持续升高",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/wal_archive/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主备复制延迟（replay_lag）持续升高，已超过10分钟。告警级别为严重。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查主备复制状态。使用gsql连接到主库，查询复制相关的系统视图。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, sender_sent_location, receiver_replay_location, sync_state FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -c \"SELECT pg_size_pretty(pg_xlog_location_diff(sender_sent_location, receiver_replay_location)) AS replication_lag FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.replication_stat;\""
+        ],
+        "findings": "查询显示备库的replay_lsn远落后于主库的sent_lsn，延迟量持续增加。WAL发送进程状态为‘streaming’，但备库回放位置长时间未更新。",
+        "observed_obs": [
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01 (网络带宽不足): 检查网络监控，带宽使用率正常，无丢包。",
+          "E1-RC-02 (备库I/O能力不足): 检查备库磁盘I/O监控，await和utilization指标正常。",
+          "E1-RC-03 (大事务): 查询当前活动事务，未发现运行时间超长或产生大量WAL的事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "排除备库和网络问题后，将排查重点转向主库的WAL生成与归档环节。检查主库WAL目录和归档状态。",
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "1. 执行命令 `df -h /backup` 发现备份目标路径使用率为100%。\n2. 检查主库pg_log日志，发现大量 `‘archive command failed with exit code 1’` 错误，对应 `OB-037`。\n3. 执行命令 `du -sh $PGDATA/pg_xlog` 发现WAL目录大小异常巨大（例如超过100GB），远超正常水平，对应 `OB-025`。\n4. 综合判断：备份路径磁盘空间不足（E2-RC-01）导致归档命令失败（OB-037），进而导致WAL无法归档和清理，目录膨胀（OB-025），最终阻塞新WAL写入，引发主备复制延迟（OB-034）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理备份目标路径磁盘空间，恢复归档功能，并设置磁盘空间监控告警。",
+        "actions_taken": [
+          "登录备份服务器，清理/backup/wal_archive目录下的历史归档日志文件，释放磁盘空间。",
+          "确认磁盘空间释放后，手动触发一次WAL归档以验证功能恢复：`gsql -d postgres -c ‘SELECT pg_switch_xlog();’`。",
+          "观察主库pg_log，确认归档命令执行成功，不再报错。",
+          "观察 `pg_stat_archiver` 视图，确认 `last_failed_time` 为空，`last_archived_time` 更新。",
+          "监控主备复制延迟，确认延迟开始下降并最终恢复正常。",
+          "在备份服务器上配置磁盘使用率监控告警，阈值设置为85%。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,180 @@
+{
+  "case_id": "B4-RC-03_EP-CLU_L3",
+  "rc_node": {
+    "id": "B4-RC-03",
+    "canonical_name": "长事务持有线程不释放"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-03",
+        "type": "RC",
+        "canonical_name": "长事务持有线程不释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-013",
+        "type": "OB",
+        "canonical_name": "事务平均持续时间异常长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-03",
+        "to": "OB-013",
+        "mechanism": "应用层存在未提交的长事务（如未提交的批量数据导入），这些事务持续占用数据库连接和会话资源，导致事务平均持续时间统计指标异常升高。"
+      },
+      {
+        "from": "OB-013",
+        "to": "OB-015",
+        "mechanism": "长事务持续持有其对应的数据库服务线程不释放。当此类事务数量累积，占用的线程数达到线程池配置的最大值（max_thread_num），导致活跃线程数达到上限，新连接无法获取线程资源。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "由于活跃线程数已达上限，新的客户端连接请求无法立即分配到服务线程，只能进入线程池的等待队列中排队，造成队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-042",
+        "mechanism": "线程池队列积压到一定程度，队列满后，数据库服务端开始拒绝新的客户端连接请求，返回连接失败错误，导致所有新客户端连接被拒绝。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "由于所有新连接均被拒绝，业务应用完全无法访问数据库，从业务视角看，数据库集群服务已不可用。同时，集群管理组件（CM）可能因无法建立健康检查连接而触发状态变更告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-015",
+        "OB-014"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库后（使用已有连接），查询 `SHOW max_thread_num;` 显示配置为 4096。同时查询 `dbe_perf.thread_wait_status` 视图，发现大量线程状态为 `active` 且关联的查询为空或处于 `idle in transaction` 状态，而非正在执行复杂查询。这表明线程资源是被空闲长会话占用，而非因为配置的线程池容量本身不足。进一步检查历史负载，平时并发峰值远低于此配置值。"
+    }
+  ],
+  "narrative": {
+    "title": "长事务阻塞线程池导致 GaussDB 集群服务不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_thread_num": "4096",
+        "session_timeout": "10min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示 GaussDB 集群状态为 '不可用'。业务侧反馈所有应用均无法连接到数据库，报错 'FATAL: sorry, too many clients already' 或连接超时。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先尝试使用 gsql 从运维网络连接数据库，发现连接也被拒绝。通过集群管理节点使用 cm_ctl 检查集群状态，显示所有 CN、DN 进程都在运行，但 CN 节点服务端口无法连接。登录到其中一个 CN 节点，尝试从本地使用 gsql 通过 Unix Domain Socket 连接。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h /tmp -p 5432 -U omm postgres -c \"SELECT 1;\""
+        ],
+        "findings": "cm_ctl 显示集群物理状态正常，但 gsql 本地连接成功。这说明数据库进程存活，但网络监听服务可能出了问题。",
+        "observed_obs": [
+          "OB-042"
+        ],
+        "hypotheses_considered": [],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "在成功建立的本地连接中，查询当前连接和线程状态。发现活跃连接数接近 max_thread_num 配置，且大量连接处于空闲事务状态。同时，查询线程池状态，发现等待队列已满。",
+        "commands_run": [
+          "SELECT count(*) FROM pg_stat_activity WHERE state='active';",
+          "SELECT count(*) FROM pg_stat_activity WHERE state='idle in transaction';",
+          "SELECT * FROM dbe_perf.thread_wait_status WHERE status='waiting in queue';",
+          "SHOW max_thread_num;"
+        ],
+        "findings": "活跃线程数（active状态）已达到 max_thread_num (4096)。其中超过 3800 个会话的状态是 `idle in transaction`。线程池视图显示有数百个请求在队列中等待。这初步指向线程池资源耗尽。",
+        "observed_obs": [
+          "OB-015",
+          "OB-014",
+          "OB-013"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01 (通过检查配置和线程状态排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步分析这些长事务的来源。通过查询长时间运行的事务和其发起的客户端信息，定位到是由一个凌晨启动的批量数据维护脚本引起。该脚本开启了事务但未提交，并且连接未设置 idle_in_transaction_session_timeout。",
+        "commands_run": [
+          "SELECT pid, usename, application_name, client_addr, state, xact_start, now() - xact_start AS duration, query FROM pg_stat_activity WHERE state = 'idle in transaction' ORDER BY xact_start;",
+          "SELECT sum(now() - xact_start) / count(*) as avg_tx_duration FROM pg_stat_activity WHERE state = 'idle in transaction' AND xact_start IS NOT NULL;"
+        ],
+        "confirmed_rc": "B4-RC-03",
+        "evidence": "发现大量 `idle in transaction` 会话的 `xact_start` 时间集中在凌晨 2 点，持续时间已超过 8 小时，且来自相同的应用名称和客户端 IP。事务平均持续时间异常长。这些会话长期持有线程资源但不释放，导致线程池被逐步占满。当业务高峰到来时，新建连接因无可用线程而排队并最终被拒绝，致使集群服务不可用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理：在业务低峰期，通过 superuser 账号，强制终止这些空闲长事务会话。2. 预防措施：调整数据库参数 `idle_in_transaction_session_timeout` 为一个合理值（如 10 分钟），自动清理空闲事务。3. 规范流程：要求所有批量作业必须设置合理的超时，并在事务结束后及时提交或回滚。",
+        "actions_taken": [
+          "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE state = 'idle in transaction' AND application_name = 'batch_maintenance_job' AND now() - xact_start > interval '1 hour';",
+          "gs_guc reload -Z coordinator -N all -I all -c \"idle_in_transaction_session_timeout=10min\"",
+          "与运维团队修订批量作业规范，增加事务超时和连接池配置检查。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

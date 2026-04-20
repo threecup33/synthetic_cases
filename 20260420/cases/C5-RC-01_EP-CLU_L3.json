@@ -1,0 +1,185 @@
+{
+  "case_id": "C5-RC-01_EP-CLU_L3",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-032",
+        "mechanism": "运维人员使用 gs_dump/gs_restore 进行跨集群数据迁移，数据流持续占用主备节点间及DN节点间的网络带宽，导致网络接口带宽使用率持续接近100%。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络接口持续满载，导致交换机/路由器端口队列拥塞，部分网络数据包因缓冲区溢出而被丢弃，表现为网络设备丢包率显著上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-039",
+        "mechanism": "网络丢包导致集群管理器（CM）与各数据节点（DN）之间的心跳探测包丢失或延迟，多个DN节点的心跳响应连续超时，触发CM告警。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM根据心跳超时策略，判断多个DN节点已失联，在集群状态中将这些DN标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "由于超过半数的DN节点被标记为下线，集群无法满足多数派存活的要求，CM将集群整体状态切换为不可用（Unavailable），停止对外服务。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-02",
+      "wrong_rc_name": "主备同步数据量突增",
+      "supporting_obs": [
+        "OB-032",
+        "OB-034"
+      ],
+      "refutation_evidence": "通过查询 dbe_perf.gs_stat_replication 视图，发现主备之间的 sent_lsn 和 replay_lsn 差距稳定且很小，WAL sender 进程状态正常，未出现大量积压。同时检查 pg_stat_archiver 和 pg_stat_bgwriter，未发现 WAL 生成速率或 checkpoint 频率有异常突增。排除了业务写入或数据库内部机制导致主备同步流量激增的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "数据迁移占用带宽致集群心跳超时不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "2000",
+        "wal_sender_timeout": "60s",
+        "wal_receiver_timeout": "60s",
+        "heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为 'Unavailable'。通过 gsql 连接任意 CN 节点均失败，返回 'could not connect to server' 错误。CM 管理界面显示集群不可用。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到 CM 主节点，使用 cm_ctl 命令检查集群状态。发现超过半数的 DN 节点状态显示为 'Down'。初步怀疑是网络或存储问题导致 DN 失联。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "gs_ctl query -D /gaussdb/data/dn1"
+        ],
+        "findings": "cm_ctl query 结果显示 DN1, DN2, DN3 状态为 Down。尝试直接连接这些 DN 的 gaussdb 进程端口，连接超时。检查 DN 主机，进程存在但无响应。",
+        "observed_obs": [
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "C5-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02: 登录DN主机检查，网络接口物理链路状态为 UP，且能 ping 通网关，初步排除大规模网络分区。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "检查 DN 主机操作系统日志和网络监控。发现网络接口 eth0 的带宽使用率在告警前持续达到 95% 以上，且伴随丢包。同时，在其中一个 DN 主机上发现大量 gs_dump 和 gs_restore 进程。",
+        "commands_run": [
+          "sar -n DEV 1 5",
+          "netstat -anp | grep -E '(gs_dump|gs_restore)'",
+          "ps aux | grep -E '(gs_dump|gs_restore)'",
+          "SELECT * FROM dbe_perf.gs_stat_replication;",
+          "SELECT * FROM pg_stat_archiver;"
+        ],
+        "findings": "网络监控显示所有 DN 节点间网络带宽在故障前半小时内持续饱和。操作系统层面发现大量并发的 gs_dump/gs_restore 进程，源和目标指向另一个测试集群。主备复制流状态正常，延迟很低。",
+        "observed_obs": [
+          "OB-032",
+          "OB-033",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-02: 主备复制视图显示同步延迟极低，WAL生成速率正常，归档成功。因此主备同步不是带宽占用的主要原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "与运维团队确认，在故障发生前，为准备测试环境，启动了从生产集群到新测试集群的全量数据迁移任务，使用了高并发度的 gs_dump 和 gs_restore，且未进行带宽限制。该任务恰好运行在存储层网络与集群心跳网络共享的物理链路上。",
+        "confirmed_rc": "C5-RC-01",
+        "evidence": "1. 故障时间线与数据迁移任务开始时间完全吻合。2. 网络监控历史图显示，带宽占用率在迁移任务启动后瞬间飙升并持续高位。3. 进程列表和网络连接确认迁移进程是主要的网络流量来源。4. 停止迁移任务后，网络带宽使用率迅速下降，CM心跳恢复，集群状态自动恢复正常。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即终止所有并发的数据迁移进程。待集群心跳恢复、CM自动将DN节点重新上线后，集群状态恢复为 'Normal'。制定并执行后续数据迁移的带宽管控策略。",
+        "actions_taken": [
+          "在运行迁移任务的主机上 kill 所有 gs_dump 和 gs_restore 进程。",
+          "观察 cm_ctl query 状态，确认所有 DN 节点状态恢复为 Normal。",
+          "验证业务连接和查询功能恢复正常。",
+          "规定后续大数据量迁移操作必须在业务低峰期进行，并使用工具（如 trickle, iptables 限速）或专用低优先级网络通道，确保不影响生产集群心跳网络。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

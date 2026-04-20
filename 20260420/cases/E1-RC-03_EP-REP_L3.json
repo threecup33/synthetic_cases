@@ -1,0 +1,166 @@
+{
+  "case_id": "E1-RC-03_EP-REP_L3",
+  "rc_node": {
+    "id": "E1-RC-03",
+    "canonical_name": "大事务致WAL日志量突增"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-03",
+        "type": "RC",
+        "canonical_name": "大事务致WAL日志量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-038",
+        "type": "OB",
+        "canonical_name": "逻辑复制槽积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-03",
+        "to": "OB-025",
+        "mechanism": "一个未提交的大事务（例如批量数据清理）持续生成大量WAL日志，导致pg_xlog目录下的WAL文件快速累积，目录大小急剧增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（pg_xlog）位于数据盘上，其异常增长直接导致该数据盘的使用率迅速攀升并超过告警阈值（如90%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-037",
+        "mechanism": "磁盘使用率过高，导致归档进程尝试将WAL文件移动到同样位于该磁盘的归档目录时，因空间不足而执行失败，归档状态持续为失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-038",
+        "mechanism": "归档失败导致WAL文件无法被及时清理。对于启用了逻辑复制的场景，主库需要为备库保留未应用的WAL日志，这些无法归档和删除的WAL日志堆积在逻辑复制槽中，造成复制槽积压（restart_lsn与confirmed_flush_lsn差距巨大）。"
+      },
+      {
+        "from": "OB-038",
+        "to": "OB-034",
+        "mechanism": "逻辑复制槽积压意味着备库需要回放的WAL日志量巨大。即使网络通畅，备库的WAL replay进程也需要花费大量时间追赶主库的WAL生成进度，导致主备复制延迟（sent_lsn与replay_lsn的差值）持续升高且无法收敛。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E1-RC-01",
+      "wrong_rc_name": "网络带宽不足致同步延迟",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA使用 `gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"` 查询复制状态，发现备库的 `sent_lsn` 与 `write_lsn` 差距很小，说明WAL数据已成功发送到备库所在主机。同时，使用 `sar -n DEV 1 5` 监控主备节点间网卡流量，发现带宽利用率远未达到上限。这排除了网络带宽是复制延迟瓶颈的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "大事务导致WAL积压与归档失败，引发主备复制延迟持续升高",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "logical",
+        "archive_mode": "on",
+        "archive_command": "cp %p /data/archive/%f",
+        "max_size_for_xlog_prune": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主备复制延迟（replication lag）持续升高，已超过30分钟，且延迟值仍在不断增大。同时收到磁盘使用率超过90%的告警。",
+        "observed_obs": [
+          "OB-034",
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库，首先检查复制状态和网络状况，以排除常见的网络问题。然后检查WAL归档状态和磁盘空间使用详情。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"",
+          "sar -n DEV 1 5",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver WHERE last_failed_time IS NOT NULL ORDER BY last_failed_time DESC LIMIT 5;\"",
+          "df -h /data",
+          "du -sh /data/gaussdb/data/db1/pg_xlog"
+        ],
+        "findings": "1. 复制状态显示 `sent_lsn` 与 `write_lsn` 接近，但 `replay_lsn` 远落后。2. 网络带宽空闲。3. `pg_stat_archiver` 显示最近多次归档失败，原因为 'disk full'。4. `/data` 分区使用率95%，其中 `/data/gaussdb/data/db1/pg_xlog` 目录占用超过200GB。5. 查询 `pg_replication_slots` 发现逻辑复制槽的 `restart_lsn` 远小于当前 `pg_current_wal_lsn()`，积压严重。",
+        "observed_obs": [
+          "OB-037",
+          "OB-025",
+          "OB-038"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01 (网络带宽不足致同步延迟)，证据：网络监控显示带宽充足，且WAL发送进度正常。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA聚焦于WAL异常增长的原因。通过查询当前活动事务和WAL生成速率，定位到罪魁祸首。",
+        "confirmed_rc": "E1-RC-03",
+        "evidence": "执行 `gsql -d postgres -c \"SELECT pid, xact_start, query_start, state_change, state, query FROM dbe_perf.session_history WHERE query LIKE '%DELETE%' ORDER BY xact_start LIMIT 10;\"` 发现一个从数小时前开始的 `DELETE FROM large_table WHERE ...` 事务仍在运行。同时，执行 `gsql -d postgres -c \"SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')/1024/1024 as wal_size_mb;\"` 并间隔一分钟再次查询，计算得出WAL生成速率异常高（>100MB/s），远超日常水平。这证实了一个未提交的大删除事务正在疯狂产生WAL日志。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急终止大事务以停止WAL增长，并清理磁盘空间。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(pid);` 终止运行大事务的会话。",
+          "事务终止后，观察发现WAL生成速率恢复正常。",
+          "由于事务回滚会继续产生WAL，等待一段时间后，归档进程成功清理部分WAL文件，磁盘使用率开始下降。",
+          "后续建议：1. 将大批量删除操作改为分批次提交。2. 调整 `max_size_for_xlog_prune` 参数，在归档失败时允许强制清理部分WAL（需评估数据丢失风险）。3. 监控长事务并设置告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

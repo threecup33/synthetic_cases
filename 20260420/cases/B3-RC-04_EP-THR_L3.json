@@ -1,0 +1,169 @@
+{
+  "case_id": "B3-RC-04_EP-THR_L3",
+  "rc_node": {
+    "id": "B3-RC-04",
+    "canonical_name": "大批量更新未分批执行"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-04",
+        "type": "RC",
+        "canonical_name": "大批量更新未分批执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-04",
+        "to": "OB-010",
+        "mechanism": "一个应用会话执行了单条UPDATE语句，旨在更新数百万行数据。该语句在目标表上获取了RowExclusiveLock，并开始逐行扫描和更新。由于更新量大且未分批，该锁持有时间极长，阻塞了其他会话对同一表的并发DML操作（如INSERT、UPDATE、DELETE），导致这些会话进入锁等待状态。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-012",
+        "mechanism": "被阻塞的会话持续等待RowExclusiveLock。由于持有锁的批量更新事务执行时间远超默认的lock_timeout（例如1分钟），多个被阻塞会话的等待时间陆续超过了此阈值，触发了锁等待超时错误。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-005",
+        "mechanism": "锁等待超时后，应用通常不会立即终止连接或提交/回滚事务，导致会话状态卡在‘idle in transaction’或继续重试同一被阻塞的语句。这些会话的查询在pg_stat_activity中显示为长时间‘active’或‘idle in transaction’，但实际上因锁冲突而无法执行，表现为‘长时间running无进展’。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-015",
+        "mechanism": "大量会话因锁问题而长时间处于‘active’或‘idle in transaction’状态，持续占用数据库服务线程（backend process）。由于每个会话对应一个线程，当此类会话数量达到max_connections或线程池最大工作线程数时，活跃线程数达到配置上限，新的连接请求无法立即获得服务线程。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当活跃线程数达到上限后，新的连接请求或新的SQL执行请求无法立即分配到工作线程，只能进入线程池的等待队列。监控系统检测到线程池队列长度持续增长，触发了‘线程池队列积压’的告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B3-RC-01",
+      "wrong_rc_name": "长事务未及时提交持锁",
+      "supporting_obs": [
+        "OB-010",
+        "OB-005"
+      ],
+      "refutation_evidence": "DBA通过gsql连接数据库，查询`dbe_perf.wait_events`和`pg_stat_activity`，发现大量会话在等待`relation`类型的锁，且`wait_event`指向同一个表。进一步查询`pg_locks`与`pg_stat_activity`的关联信息，发现阻塞源（`blocking_pid`）是一个正在执行UPDATE语句的会话。检查该阻塞会话的事务开始时间（`xact_start`），发现其事务持续时间并不长（仅几分钟），远非‘长事务’（通常指数小时或数天）。因此，锁争抢的根源是‘一个正在执行中的、耗时极长的大批量更新操作’，而非‘一个开启后长时间不提交的事务’。"
+    }
+  ],
+  "narrative": {
+    "title": "单表大批量更新引发级联锁等待，最终导致线程池饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "lock_timeout": "1min",
+        "thread_pool_attr": "'16,2, (cn,128)'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库线程池队列积压，应用日志中出现大量连接超时或获取连接池连接失败的报错。通过gsql尝试连接数据库，发现连接建立缓慢。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查数据库整体状态和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events ORDER BY wait_count DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SHOW thread_pool_status;\""
+        ],
+        "findings": "发现大量会话状态为‘active’和‘idle in transaction’。wait_events中‘Lock’事件等待计数最高。线程池状态显示所有工作线程繁忙，且有大量请求在队列中等待。",
+        "observed_obs": [
+          "OB-015",
+          "OB-005",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "初步怀疑是长事务（B3-RC-01）持锁导致，需要进一步排查锁详情。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入排查锁等待链，定位阻塞源头。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, locktype, relation::regclass, mode, granted, fastpath FROM pg_locks WHERE NOT granted ORDER BY pid;\"",
+          "gsql -d postgres -c \"SELECT waiting_pid, waiting_query, blocking_pid, blocking_query FROM dbe_perf.waiting_on_lock WHERE blocking_pid IS NOT NULL;\"",
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, xact_start, query_start, state, query FROM pg_stat_activity WHERE pid = <blocking_pid>;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup FROM pg_stat_user_tables WHERE relname = '<blocked_table_name>';\";"
+        ],
+        "confirmed_rc": "B3-RC-04",
+        "evidence": "锁等待链显示，一个PID为`<blocking_pid>`的会话正在执行一条`UPDATE large_table SET status = 'processed' WHERE create_time < '2024-01-01';`的语句，该表有数千万行数据符合条件。该会话已运行约8分钟，其`xact_start`与`query_start`时间相近，表明事务是因这条更新语句而长时间运行，并非开启后闲置。`pg_stat_user_tables`显示该表有大量活元组。因此，根因是单条语句进行大批量更新，长时间持有行锁，阻塞了其他所有并发DML，引发级联等待和资源耗尽。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急终止阻塞源，优化批量更新逻辑，并考虑调整相关配置。",
+        "actions_taken": [
+          "使用`SELECT pg_terminate_backend(<blocking_pid>);`终止了源头批量更新会话（需与应用方确认可中断）。",
+          "线程池队列迅速清空，数据库连接恢复。",
+          "与应用开发团队沟通，将该大批量更新任务重写为分批执行（例如使用PL/pgSQL循环，每次更新一定数量行并短暂提交）。",
+          "建议在业务低峰期执行此类任务，并评估是否需要临时调整`lock_timeout`或使用`SELECT ... FOR UPDATE SKIP LOCKED`策略。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

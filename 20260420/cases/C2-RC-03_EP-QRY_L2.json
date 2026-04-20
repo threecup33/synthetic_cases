@@ -1,0 +1,133 @@
+{
+  "case_id": "C2-RC-03_EP-QRY_L2",
+  "rc_node": {
+    "id": "C2-RC-03",
+    "canonical_name": "长连接内存泄漏未释放"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-03",
+        "type": "RC",
+        "canonical_name": "长连接内存泄漏未释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-03",
+        "to": "OB-020",
+        "mechanism": "应用连接池配置不当，导致大量长连接未释放，且应用逻辑存在内存泄漏（如未释放游标、未清理会话级临时对象），导致每个连接占用的内存持续增长，最终耗尽物理内存，迫使操作系统频繁使用swap空间来满足内存需求。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-028",
+        "mechanism": "由于物理内存耗尽，大量活跃数据页被交换到swap分区。当数据库进程需要访问这些数据时，会产生大量的磁盘I/O操作（从swap分区读取），导致磁盘I/O等待队列变长，平均等待时间（await）持续升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "查询执行过程中，需要频繁访问数据页。由于磁盘I/O等待时间极高，数据页的读取速度成为瓶颈，导致查询的整体响应时间异常升高，用户感知到明显的性能下降。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "长连接内存泄漏导致内存耗尽，引发swap激增与查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个核心业务查询响应时间从毫秒级骤升至数秒甚至数十秒，用户投诉应用超时。通过监控系统初步观察，主库节点查询平均响应时间曲线出现陡峭上升。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主库节点进行排查。首先检查数据库活动会话和锁等待情况，未发现大量锁争用。随后检查操作系统资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_status='active';\"",
+          "top -b -n 1 | head -20",
+          "free -h",
+          "iostat -x 1 5"
+        ],
+        "findings": "1. pg_stat_activity显示大量'idle'和'active'状态的连接，总数接近max_connections上限。2. 操作系统free命令显示可用内存几乎为0，swap使用率高达80%且持续增长。3. iostat显示磁盘await指标持续超过200ms，util接近100%。",
+        "observed_obs": [
+          "OB-020",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-05",
+          "C2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01 (随机读负载突增): 检查pg_stat_statements未发现新的高IOPS查询模式。",
+          "C4-RC-05 (存储硬件性能退化): 备用节点I/O指标正常，排除共享存储硬件问题。",
+          "C2-RC-02 (work_mem过大致并发内存消耗): 检查当前活跃查询的work_mem使用，未发现异常高的并发排序/哈希操作。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA怀疑是内存泄漏导致。进一步分析数据库进程内存使用和连接行为。",
+        "confirmed_rc": "C2-RC-03",
+        "evidence": "1. 使用`ps aux | grep gaussdb`查看主进程RSS内存，发现其远大于shared_buffers配置。2. 使用`gsql -d postgres -c \\\"SELECT pid, query_start, state_change, state, query FROM pg_stat_activity WHERE backend_type = 'client backend' AND state != 'idle' ORDER BY query_start LIMIT 20;\\\"`发现大量连接已持续活跃数小时，但执行的查询很简单。3. 使用GaussDB提供的`dbe_perf.session_memory_detail`视图（或`pg_stat_get_session_memory_detail`函数）追踪具体连接的内存上下文，发现多个长连接的`SessionContext`和`TempSmallContext`内存上下文占用异常高且持续增长，与连接存活时间正相关。结合应用日志分析，确认应用使用了固定大小的连接池，但未正确关闭游标和清理会话级临时表，导致内存随连接生命周期泄漏。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施分为紧急缓解和根本解决。",
+        "actions_taken": [
+          "紧急措施：在业务低峰期，通过`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'idle' AND state_change < now() - interval '1 hour';`谨慎清理部分空闲长连接，释放内存。",
+          "根本解决：1. 联系应用团队修复代码，确保游标使用后显式关闭，并避免在会话级创建长期存在的临时对象。2. 建议应用配置合理的连接池空闲超时时间。3. 为数据库节点增加物理内存。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

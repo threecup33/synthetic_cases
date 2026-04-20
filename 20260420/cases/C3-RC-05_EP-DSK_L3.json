@@ -1,0 +1,183 @@
+{
+  "case_id": "C3-RC-05_EP-DSK_L3",
+  "rc_node": {
+    "id": "C3-RC-05",
+    "canonical_name": "日志文件无限增长"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-05",
+        "type": "RC",
+        "canonical_name": "日志文件无限增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-05",
+        "to": "OB-005",
+        "mechanism": "应用层日志配置错误，导致日志文件无限增长，最终占满磁盘。当数据库尝试写入新的日志条目时，由于磁盘空间不足，I/O操作被阻塞，表现为SQL语句长时间运行无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-010",
+        "mechanism": "长时间运行的SQL语句（如DDL或DML）会持有表级锁。当其他会话尝试访问被锁定的对象时，会进入等待状态，导致锁等待出现。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-012",
+        "mechanism": "由于磁盘I/O被阻塞，持有锁的事务无法完成，导致锁等待时间不断累积，最终超过数据库配置的lock_timeout参数，触发语句超时错误。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-037",
+        "mechanism": "归档进程（archiver）在尝试归档WAL日志时，也需要写入磁盘。由于磁盘已满，归档命令执行失败，并记录错误日志，进一步加剧了磁盘空间问题（因为错误日志也在写入）。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-024",
+        "mechanism": "归档失败导致WAL日志无法被清理，同时应用日志和数据库错误日志持续写入，磁盘使用率持续攀升至100%，触发告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-037",
+        "OB-024"
+      ],
+      "refutation_evidence": "通过检查 `pg_stat_archiver` 视图，发现 `last_failed_time` 和 `last_failed_wal` 字段为空，且 `archived_count` 持续增长，说明归档进程在磁盘满之前运行正常。磁盘空间告警后，`last_failed_time` 才出现时间戳，证明归档失败是磁盘满的结果，而非原因。同时，使用 `du -sh $GAUSSLOG/pg_log/` 命令发现应用日志目录占用异常巨大，远超WAL目录（`pg_xlog`）的大小。"
+    }
+  ],
+  "narrative": {
+    "title": "应用日志配置错误导致磁盘满，引发数据库锁超时与归档失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "log_directory": "/gaussdb/app/log/pg_log",
+        "lock_timeout": "1min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库主节点 `/gaussdb` 分区磁盘使用率超过95%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查数据库空间使用情况，排除数据表膨胀或WAL堆积。",
+        "commands_run": [
+          "df -h /gaussdb",
+          "gsql -d postgres -c \"SELECT datname, pg_database_size(oid) FROM pg_database ORDER BY 2 DESC;\"",
+          "du -sh /gaussdb/data/pg_xlog",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\""
+        ],
+        "findings": "`pg_database_size` 正常，WAL目录 (`pg_xlog`) 大小在预期范围内。但 `pg_stat_archiver` 显示最近一次归档失败，失败时间与磁盘告警时间接近。初步怀疑是归档失败导致WAL堆积（C3-RC-01）。",
+        "observed_obs": [
+          "OB-027",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "进一步排查磁盘空间具体占用。发现应用日志目录异常巨大。同时，业务反馈部分关键交易超时。检查数据库活动会话。",
+        "commands_run": [
+          "du -sh /gaussdb/* | sort -rh",
+          "du -sh /gaussdb/app/log/pg_log/*",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session WHERE state='active' AND now() - query_start > interval '30 seconds';\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid, wait_event FROM dbe_perf.locks WHERE NOT granted;\""
+        ],
+        "findings": "`/gaussdb/app/log/pg_log` 目录占用超过200GB，且内部有大量未轮转的 `.log` 文件。`dbe_perf.session` 显示多个长时间运行的DDL语句（如CREATE INDEX）。`dbe_perf.locks` 显示这些语句持有AccessExclusiveLock，其他查询在等待。锁等待时间已接近 `lock_timeout`。",
+        "observed_obs": [
+          "OB-005",
+          "OB-010",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "分析应用日志配置。确认根因是日志配置错误，导致日志文件无限增长，最终占满磁盘。",
+        "confirmed_rc": "C3-RC-05",
+        "evidence": "1. 检查 `postgresql.conf` 中 `log_filename` 配置为 `'postgresql-%Y-%m-%d_%H%M%S.log'`，但 `log_rotation_age` 和 `log_rotation_size` 均被注释（默认值很大）。2. 检查部署的启动脚本，发现错误地设置了环境变量 `GaussDB_LOG_PATH` 指向了 `/gaussdb/app/log/pg_log`，并且该目录的日志清理策略（logrotate）因配置错误从未生效，导致日志文件只生成不删除。3. 磁盘满的时间线与最后一个超大日志文件的创建时间吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘并修复日志配置。",
+        "actions_taken": [
+          "紧急清理：备份并删除 `/gaussdb/app/log/pg_log` 目录下最老的部分日志文件，释放磁盘空间。",
+          "重启受影响服务：磁盘空间释放后，被阻塞的DDL语句完成，锁链解除。手动执行 `gs_ctl reload` 使数据库重读配置。",
+          "修复配置：修正应用层的日志轮转配置（logrotate），确保按时间和大小切割并删除旧日志。在 `postgresql.conf` 中显式设置合理的 `log_rotation_age`（如1d）和 `log_rotation_size`（如100MB）。",
+          "验证：观察磁盘使用率下降，`pg_stat_archiver` 状态恢复为正常，业务超时告警消失。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

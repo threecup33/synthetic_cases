@@ -1,0 +1,168 @@
+{
+  "case_id": "C1-RC-03_EP-CPU_L3",
+  "rc_node": {
+    "id": "C1-RC-03",
+    "canonical_name": "autovacuum进程CPU占用过高"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum进程CPU占用过高",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-009",
+        "type": "OB",
+        "canonical_name": "autovacuum进程等待锁",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-03",
+        "to": "OB-009",
+        "mechanism": "autovacuum进程因CPU占用过高，其内部处理逻辑（如扫描表、计算死元组）变慢，导致其持有锁的时间变长，更容易与其他事务的锁请求形成冲突，从而被观测到等待锁。"
+      },
+      {
+        "from": "OB-009",
+        "to": "OB-007",
+        "mechanism": "autovacuum进程因等待锁而无法及时清理死元组，导致死元组在表中持续累积，比例超过设定的autovacuum_vacuum_scale_factor阈值。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-006",
+        "mechanism": "由于autovacuum进程被阻塞，其清理死元组后更新表统计信息（pg_stat_all_tables）的步骤也被延迟，导致系统视图中的统计信息（如n_live_tup, n_dead_tup）严重滞后于实际数据。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-004",
+        "mechanism": "优化器基于严重滞后的统计信息生成错误的执行计划（例如，对数据分布判断错误，选择了低效的索引或全表扫描），导致查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-016",
+        "mechanism": "大量查询因执行计划错误而消耗更多CPU资源进行计算（如无效的索引扫描、额外的过滤计算），导致数据库进程整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C1-RC-01",
+      "wrong_rc_name": "大量并发全表扫描",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004",
+        "OB-016"
+      ],
+      "refutation_evidence": "通过查询`dbe_perf.statement`视图，发现高CPU消耗的SQL语句执行计划中Seq Scan（全表扫描）的比例并未显著增加。同时，检查`pg_stat_all_tables`，未发现近期有大量顺序扫描的计数激增。排除了业务查询模式突变导致全表扫描激增的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "因autovacuum进程CPU占用过高连锁导致查询性能下降及CPU告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_max_workers": "3",
+        "autovacuum_vacuum_cost_limit": "200",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示主库节点CPU使用率持续在95%以上，持续超过15分钟。同时，业务侧反馈部分关键查询响应时间变慢。",
+        "observed_obs": [
+          "OB-016",
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库节点，首先使用top命令确认是数据库进程`gaussdb`导致CPU高。随后连接数据库，排查高CPU的源头。",
+        "commands_run": [
+          "top -c -p `pidof gaussdb`",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state='active' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT query, calls, total_time, rows, shared_blks_hit, shared_blks_read FROM dbe_perf.statement ORDER BY total_time DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, seq_scan, seq_tup_read FROM pg_stat_all_tables ORDER BY seq_tup_read DESC LIMIT 10;\""
+        ],
+        "findings": "1. top显示多个`gaussdb`子进程CPU占用率很高。2. `pg_stat_activity`中未发现大量长时间运行的业务SQL。3. `dbe_perf.statement`中排名靠前的SQL总耗时高，但单次执行时间也较长，且`shared_blks_read`较高，疑似执行计划不佳。4. `pg_stat_all_tables`显示几个核心业务表的顺序扫描次数在正常范围内，未发现异常激增。",
+        "observed_obs": [
+          "OB-018",
+          "OB-001",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01 — 未发现全表扫描激增的证据，高CPU SQL的执行计划需要进一步分析。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "进一步分析高CPU进程的具体类型和表状态，定位到autovacuum进程。",
+        "confirmed_rc": "C1-RC-03",
+        "evidence": "1. 使用`gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE query LIKE 'autovacuum%';\"`发现多个autovacuum worker进程状态为`active`且已运行较长时间。2. 使用`ps -eo pid,pcpu,comm,args | grep gaussdb`并结合PID，确认高CPU的进程正是这些autovacuum worker。3. 检查`pg_stat_all_tables`，发现多个大表的`n_dead_tup`数量巨大，且`last_autovacuum`时间是很久以前。4. 检查`pg_stat_progress_vacuum`视图（openGauss支持），看到autovacuum进程正在对死元组比例超高的表进行缓慢的扫描和清理，其`heap_blks_total`值巨大，解释了大量CPU消耗在扫描堆表页上。根本原因是这些表经历了批量数据删除，触发了autovacuum，但单表数据量过大，导致单个autovacuum进程清理任务繁重，长时间占用高CPU。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解并优化autovacuum配置。",
+        "actions_taken": [
+          "1. 对于死元组最多的关键表，在业务低峰期手动执行`VACUUM ANALYZE <table_name>;`，加速清理。",
+          "2. 调整`postgresql.conf`中的autovacuum参数：`autovacuum_vacuum_cost_limit`从200提高到1000，允许autovacuum进程更快完成I/O操作；`autovacuum_analyze_scale_factor`调低，让analyze更频繁。",
+          "3. 考虑对频繁进行批量删除的业务进行优化，改为分批删除或使用逻辑删除。",
+          "4. 观察调整后CPU使用率和autovacuum进程状态恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

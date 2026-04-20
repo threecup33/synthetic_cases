@@ -1,0 +1,130 @@
+{
+  "case_id": "D3-RC-03_EP-QRY_L2",
+  "rc_node": {
+    "id": "D3-RC-03",
+    "canonical_name": "数据类型不匹配"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-03",
+        "type": "RC",
+        "canonical_name": "数据类型不匹配",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-03",
+        "to": "OB-005",
+        "mechanism": "应用层传入的字符串参数与表字段的数值类型不匹配，导致数据库优化器无法使用索引，转而执行隐式类型转换和全表扫描，查询执行时间显著延长，在pg_stat_activity中表现为长时间running状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-012",
+        "mechanism": "长时间运行的全表扫描查询持有表上的AccessShareLock，阻塞了后续需要获取AccessExclusiveLock的DDL操作（如ALTER TABLE），导致DDL操作在等待锁时超时（lock_timeout）。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-004",
+        "mechanism": "DDL操作因锁等待超时而失败，应用重试DDL操作，但每次重试都因同样的锁冲突而超时。从应用视角看，整个DDL操作的响应时间（包括多次重试等待）异常升高，最终表现为用户操作超时或失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "隐式类型转换致全表扫描，连锁引发DDL锁等待超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "statement_timeout": "10min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用运维报告，一个计划在业务低峰期执行的在线表结构变更（ALTER TABLE ADD COLUMN）操作持续失败，前端提示超时。同时，有用户反馈与该表相关的某个查询页面加载缓慢。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先检查主库状态和锁信息。使用gsql连接数据库，查询当前活动会话和锁等待情况。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, query, state, now() - xact_start AS duration FROM pg_stat_activity WHERE state != 'idle' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT locktype, relation::regclass, mode, granted, pid, pg_blocking_pids(pid) AS blocked_by FROM pg_locks WHERE relation = 'target_table'::regclass OR pid IN (SELECT pid FROM pg_stat_activity WHERE query LIKE '%ALTER TABLE target_table%');\"",
+          "gsql -d postgres -p 26000 -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_event = 'Lock' AND now() - query_start > interval '30 seconds';\""
+        ],
+        "findings": "发现一个查询（SELECT * FROM target_table WHERE numeric_column = '123abc'）已运行超过15分钟，状态为active。同时，一个ALTER TABLE语句正在等待AccessExclusiveLock，且已等待超过配置的lock_timeout（1分钟），在pg_log中能看到超时错误日志。该ALTER语句被那个长时间运行的SELECT查询阻塞。",
+        "observed_obs": [
+          "OB-005",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01：等待行锁被其他事务阻塞。检查pg_locks未发现该SELECT查询持有或等待行锁（tuple锁）。",
+          "B3-RC-02：DDL操作与DML争AccessExclusiveLock。这是表面现象，但需要找到SELECT查询长时间运行的根本原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步分析那个长时间运行的SELECT查询。检查其执行计划和表结构。",
+        "confirmed_rc": "D3-RC-03",
+        "evidence": "1. 查看表结构：`\\d target_table` 显示 `numeric_column` 的数据类型为 `integer`。\n2. 获取该查询的执行计划：`gsql -d postgres -p 26000 -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM target_table WHERE numeric_column = '123abc';\"`。结果显示优化器进行了`Seq Scan`（全表扫描），并在Filter条件中出现了`((numeric_column)::text = '123abc'::text)`，表明发生了隐式的类型转换。\n3. 检查索引：`\\d+ target_table` 确认 `numeric_column` 上存在一个B-tree索引。但由于WHERE条件中传入的是字符串`'123abc'`，与字段的integer类型不匹配，优化器无法直接使用索引，必须将每一行的`numeric_column`转换为text后再进行比较，导致全表扫描和查询长时间运行。这就是数据类型不匹配（D3-RC-03）的根本原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施分为立即止损和长期预防。",
+        "actions_taken": [
+          "1. 与开发团队确认后，使用 `SELECT pg_terminate_backend(pid)` 终止那个长时间运行的SELECT查询，释放锁，使等待的ALTER TABLE操作得以立即执行完成。",
+          "2. 通知应用开发团队修复代码，确保传入 `numeric_column` 的查询参数类型为整数（Integer），而非字符串。",
+          "3. 建议在应用层或数据库连接池配置中增加SQL审计，对出现隐式类型转换的查询进行告警。",
+          "4. 考虑对核心查询使用绑定变量，并由DBA审核其数据类型匹配性。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

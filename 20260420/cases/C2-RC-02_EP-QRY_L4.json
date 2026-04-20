@@ -1,0 +1,235 @@
+{
+  "case_id": "C2-RC-02_EP-QRY_L4",
+  "rc_node": {
+    "id": "C2-RC-02",
+    "canonical_name": "work_mem过大致并发内存消耗"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-02",
+        "type": "RC",
+        "canonical_name": "work_mem过大致并发内存消耗",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-02",
+        "to": "OB-020",
+        "mechanism": "work_mem配置过高（如512MB），当大量并发查询执行排序、Hash操作时，每个会话可能申请接近work_mem的内存，导致物理内存迅速耗尽，操作系统被迫将内存页交换到swap分区。"
+      },
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用连接池配置不当，导致短时间内创建了远超正常业务需求的数据库连接，这些连接同时执行查询，在pg_stat_activity中显示为大量active状态。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-015",
+        "mechanism": "大量活跃查询同时执行，每个查询占用一个后台工作线程，导致活跃线程数迅速达到max_connections或thread_pool_worker配置的上限，新的连接请求进入等待队列。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-002",
+        "mechanism": "由于活跃线程数已满，部分查询虽然获得执行机会，但系统整体内存资源紧张。当这些查询需要执行排序或Hash Join时，因无法分配到足够的work_mem内存，被迫将中间结果写入磁盘临时文件（temp files）。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-028",
+        "mechanism": "高swap使用率导致大量内存页需要在物理内存和磁盘swap分区之间换入换出，这产生了额外的磁盘I/O负载，显著提高了磁盘的平均等待时间（await）。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-005",
+        "mechanism": "磁盘I/O等待时间高，导致所有依赖磁盘I/O的操作（包括读取数据页、写入临时文件、WAL日志写入）都变得缓慢。正在执行的查询因等待I/O而长时间处于running状态但无实际进展。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-005",
+        "mechanism": "查询执行过程中产生大量磁盘临时文件，读写这些临时文件需要消耗大量I/O时间，导致查询执行时间显著拉长，表现为语句长时间running。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量查询因I/O等待和磁盘排序而长时间运行无进展，从应用视角看，这些查询的响应时间（从发送到收到结果）异常升高，最终触发应用超时或用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C2-RC-01",
+      "wrong_rc_name": "shared_buffers配置过高挤占OS cache",
+      "supporting_obs": [
+        "OB-020",
+        "OB-028"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，执行 `SHOW shared_buffers;` 发现其值为 '16GB'。而服务器总物理内存为64GB。结合 `free -g` 命令观察，即使在内存压力大时，操作系统缓存（buff/cache）仍有数GB，并非被完全挤占。同时，检查启动日志未发现因 shared_buffers 过大导致启动失败的记录。因此排除此假设。"
+    },
+    {
+      "wrong_rc_id": "C2-RC-03",
+      "wrong_rc_name": "长连接内存泄漏未释放",
+      "supporting_obs": [
+        "OB-018",
+        "OB-020"
+      ],
+      "refutation_evidence": "使用 `SELECT pid, query_start, state_change, state, query FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start;` 观察长时间活跃的会话。发现大部分会话的查询都是新发起的，且执行完后连接被应用池回收，会话状态变为 'idle'。通过 `pmap` 和 `ps` 定期监控几个典型后端进程的RSS，未发现随时间持续单调增长的趋势。重启部分CN节点后，内存问题在业务高峰时依旧快速出现，表明不是特定连接累积泄漏所致。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发复杂查询场景下work_mem配置过大引发内存交换与I/O等待，导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "16GB",
+        "work_mem": "512MB",
+        "maintenance_work_mem": "2GB",
+        "temp_file_limit": "-1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控告警及业务部门投诉，称核心报表系统查询超时，页面加载缓慢。监控平台显示多个CN节点的平均查询响应时间（P95）从平时的200ms飙升至15秒以上。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录其中一个响应时间异常的CN节点，检查当前数据库活动状态和系统资源。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "top -b -n 1 | head -20",
+          "free -g",
+          "iostat -x 1 5"
+        ],
+        "findings": "发现该CN节点上有超过300个活跃（active）查询。系统load average达到48（机器为32核）。物理内存几乎耗尽，Swap使用率高达40%。磁盘await指标持续在150ms以上。",
+        "observed_obs": [
+          "OB-018",
+          "OB-017",
+          "OB-020",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-01",
+          "C2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01 (通过检查shared_buffers配置及free命令输出排除)",
+          "C2-RC-03 (通过分析pg_stat_activity和进程内存趋势排除)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+20m",
+        "description": "DBA深入分析具体是什么查询在消耗资源，并检查数据库内部配置。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, now()-query_start as duration, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SHOW work_mem;\"",
+          "find /gaussdb/data/db1/base/pgsql_tmp -name 'pgsql_tmp*' | wc -l",
+          "du -sh /gaussdb/data/db1/base/pgsql_tmp"
+        ],
+        "findings": "最耗时的查询都是涉及多表关联和排序的报表SQL。work_mem参数配置为512MB。临时文件目录中存在大量文件，总大小超过50GB。许多活跃查询的等待事件为 'IO: DataFileRead' 或 'IO: DataFileWrite'。",
+        "observed_obs": [
+          "OB-005",
+          "OB-002"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-10",
+          "C2-RC-02"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "DBA将现象串联，并计算理论内存消耗，确认根因。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active' AND query LIKE '%ORDER BY%' OR query LIKE '%GROUP BY%' OR query LIKE '%JOIN%';\"",
+          "echo \"理论峰值内存 = 活跃复杂查询数 * work_mem\" | bc"
+        ],
+        "confirmed_rc": "C2-RC-02, B1-RC-10",
+        "evidence": "1. 并发连接数过高（B1-RC-10）：同一时刻有超过300个活跃查询，远超日常水平，与应用发布新功能后连接池配置错误有关。2. work_mem配置过大（C2-RC-02）：每个复杂查询理论上可申请512MB内存，即使只有100个这样的查询并发，理论内存需求也达50GB，远超节点可用物理内存，直接导致Swap激增。Swap和临时文件读写又引发高I/O等待，形成恶性循环，最终表现为查询响应时间异常升高。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和参数优化，长期推动应用优化。",
+        "actions_taken": [
+          "1. 紧急联系应用团队，回滚有问题的连接池配置，将并发查询压力降至正常水平。",
+          "2. 在业务低峰期，动态调整CN节点的work_mem参数：`gsql -d postgres -c \\\"ALTER SYSTEM SET work_mem TO '64MB';\\\"` 并执行 `SELECT pg_reload_conf();`。",
+          "3. 建议业务对报表SQL进行优化，增加有效索引，减少排序和Hash操作的数据量。",
+          "4. 设置 per-query 内存限制，防止单个查询过度消耗内存：`ALTER SYSTEM SET max_process_memory TO '40GB';` (需要重启生效，列入变更计划)。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

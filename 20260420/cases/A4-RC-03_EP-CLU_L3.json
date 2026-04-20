@@ -1,0 +1,160 @@
+{
+  "case_id": "A4-RC-03_EP-CLU_L3",
+  "rc_node": {
+    "id": "A4-RC-03",
+    "canonical_name": "CN与DN连接中断"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-03",
+        "type": "RC",
+        "canonical_name": "CN与DN连接中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-03",
+        "to": "OB-039",
+        "mechanism": "CN节点与所有DN节点的网络连接中断，导致CN无法通过心跳机制探测到DN的存活状态，连续多次心跳探测均失败。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）监控到来自CN的多个DN心跳连续超时，根据集群仲裁规则，判定这些DN节点已失联，并触发DN下线流程。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "由于CM判定多个DN下线，导致集群中可用DN数量低于维持正常服务所需的最小副本数，集群自动进入降级运行状态，仅允许只读查询。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-042",
+        "mechanism": "集群降级后，CN节点上的连接管理器（如gsql连接池）检测到后端DN不可用，因此拒绝所有新的客户端连接请求，包括读写和只读连接。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "客户端连接被全部拒绝，导致所有业务应用无法访问数据库，从外部视角看，集群完全丧失了服务能力，进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-01",
+      "wrong_rc_name": "CN进程OOM崩溃",
+      "supporting_obs": [
+        "OB-041",
+        "OB-042"
+      ],
+      "refutation_evidence": "通过 `ps aux | grep gaussdb` 和 `top` 命令检查，CN进程（gaussdb）仍然在运行，且其PID与CM记录一致。检查操作系统日志（`/var/log/messages`）未发现OOM Killer杀死gaussdb进程的记录。`gs_ctl query -D $GAUSSDATA` 也显示CN进程状态为‘running’，但提示无法连接到DN。内存使用率监控显示CN节点内存使用平稳，未出现突增或耗尽的情况。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因CN网络隔离导致服务不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "cmserver_heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示数据库集群状态为‘不可用’。业务应用大量报错，提示数据库连接失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接CN，但连接被立即拒绝。使用cm_ctl工具检查集群整体状态。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "gsql -h localhost -p 25308 -d postgres -U omm -W '******' -c '\\l'"
+        ],
+        "findings": "`cm_ctl query -Cv` 输出显示集群状态为‘Degraded’。CN节点状态为‘Normal’，但多个DN节点状态显示为‘Down’。gsql连接失败，报错‘FATAL: The connection to the server has been abnormally terminated’。",
+        "observed_obs": [
+          "OB-043",
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (通过进程状态和系统日志排除OOM)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入检查CN节点与DN节点的网络连通性以及CM日志，定位问题根源。",
+        "confirmed_rc": "A4-RC-03",
+        "evidence": "1. 在CN节点上执行 `ping` 和 `telnet` 命令测试到所有DN节点IP和数据端口的连通性，全部超时失败。\n2. 检查CN节点网络配置，发现其所属的网卡（eth1）的IP地址因误操作被删除，导致CN与DN处于不同网络平面。\n3. 查询CM日志（`$GAUSSLOG/cm/cm_agent/run.log`），发现大量类似 ‘[FATAL] heartbeat to DN(xxx.xxx.xxx.xxx:xxxx) timeout’ 的条目，时间戳与故障发生时间吻合，对应 OB-039。\n4. 进一步查看CM仲裁日志，确认因连续心跳超时（OB-039），CM触发了DN下线流程（OB-040），最终导致集群降级（OB-043）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "恢复CN节点的网络配置，并重启CM服务以恢复集群状态。",
+        "actions_taken": [
+          "在CN节点上使用 `ip addr add` 命令恢复误删的网卡IP地址。",
+          "使用 `cm_ctl restart` 命令重启集群管理服务。",
+          "观察 `cm_ctl query -Cv` 输出，确认所有DN节点状态恢复为‘Normal’，集群状态恢复为‘Normal’。",
+          "通知业务方验证应用连接和查询功能。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

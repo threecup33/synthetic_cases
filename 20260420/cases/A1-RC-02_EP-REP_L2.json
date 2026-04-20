@@ -1,0 +1,134 @@
+{
+  "case_id": "A1-RC-02_EP-REP_L2",
+  "rc_node": {
+    "id": "A1-RC-02",
+    "canonical_name": "网络分区致多数派DN失联"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-02",
+        "type": "RC",
+        "canonical_name": "网络分区致多数派DN失联",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-02",
+        "to": "OB-039",
+        "mechanism": "数据中心A与数据中心B之间的核心网络交换机发生故障，导致两个数据中心之间的网络链路中断。部署在数据中心B的2个DN节点与部署在数据中心A的1个主DN节点之间无法进行心跳通信，CM（Cluster Manager）组件连续检测到心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM在连续多个心跳周期（例如，超过`heartbeat_timeout`配置）内均未收到来自数据中心B的两个DN节点的有效心跳响应。根据GaussDB分布式集群的多数派仲裁规则，CM判定这两个DN节点已下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-034",
+        "mechanism": "由于多数派（2/3）的DN节点被判定下线，集群无法维持多数派共识，进入不可用状态。此时，主DN（位于数据中心A）虽然进程仍在运行，但已无法对外提供写服务，WAL发送进程（wal sender）会暂停向备DN（位于数据中心B）发送日志。备DN的`replay_lsn`停止前进，而主DN的`sent_lsn`和`flush_lsn`也不再更新，从监控视角看，复制延迟（`sent_lsn` - `replay_lsn`）的数值会保持不变，但由于告警策略是基于延迟时间（如超过阈值N秒）触发，因此表现为‘复制延迟持续升高’的告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "跨数据中心网络分区导致GaussDB分布式集群多数派DN失联与复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "heartbeat_timeout": "10s",
+        "enable_xlog_replication": "on",
+        "replconninfo1": "localhost=192.168.1.10 localport=5432 remotehost=192.168.2.10 remoteport=5432",
+        "replconninfo2": "localhost=192.168.1.10 localport=5432 remotehost=192.168.3.10 remoteport=5432"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发‘主备复制延迟持续升高’告警，显示DN组1（包含3个副本）的复制延迟已超过300秒阈值并持续增长。同时，业务侧反馈部分写入请求超时失败。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试连接主CN节点，使用gsql检查集群状态和复制情况。发现连接缓慢，部分查询超时。通过CM工具查看集群整体状态。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT * FROM pg_stat_replication;\"",
+          "cm_ctl query -Cvid",
+          "cm_ctl query -c"
+        ],
+        "findings": "1. `pg_stat_replication`视图查询无结果或连接超时。2. `cm_ctl query -c` 显示集群状态为 `Unavailable`。3. `cm_ctl query -Cvid` 显示三个DN实例中，有两个（dn_6002, dn_6003）的状态为 `Down`，仅有一个（dn_6001）为 `Primary` 但健康状态异常。",
+        "observed_obs": [
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-04",
+          "A1-RC-05",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-04 (DN数据文件损坏)：若单个DN损坏，CM应能触发备机接管，不会导致多数派同时不可用。且日志中未发现数据页校验错误。",
+          "A1-RC-05 (DN进程内存泄漏累积)：进程内存泄漏通常导致单个DN缓慢或OOM崩溃，不会在精确同一时间点导致跨两个数据中心的多个DN同时失联。检查存活DN(dn_6001)的系统内存使用未见异常。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "聚焦于两个DN同时下线的问题。登录到仍存活的主DN节点(dn_6001)所在主机，并联系基础设施团队检查网络。",
+        "confirmed_rc": "A1-RC-02",
+        "evidence": "1. 在dn_6001主机上执行 `ping` 和 `traceroute` 命令，发现到另外两个DN节点（IP: 192.168.2.10, 192.168.3.10）的网络完全不通。2. 检查 `/var/log/messages`，发现网络设备（核心交换机）在告警时间点附近产生了 `link down` 日志。3. 查看CM日志 `/var/log/cm/cm_agent-xxx.log`，发现大量关于无法连接 `192.168.2.10:5432` 和 `192.168.3.10:5432` 的 `heartbeat timeout` 错误记录，与 OB-039 现象吻合。4. 基础设施团队确认数据中心A与数据中心B之间的光纤链路因物理中断导致网络分区。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络分区，并恢复集群服务。",
+        "actions_taken": [
+          "1. 协调网络团队紧急修复数据中心间中断的光纤链路。",
+          "2. 网络恢复后，通过CM工具手动启动下线的两个DN节点：`cm_ctl start -n dn_6002` 和 `cm_ctl start -n dn_6003`。",
+          "3. 观察CM状态，等待所有DN节点状态恢复为 `Normal`，集群状态恢复为 `Available`。",
+          "4. 验证业务写入和查询功能恢复正常，复制延迟告警自动清除。",
+          "5. 事后复盘，建议部署跨数据中心集群时，考虑使用5副本（允许容忍2个机房同时故障）并优化网络链路冗余度。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

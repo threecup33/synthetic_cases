@@ -1,0 +1,132 @@
+{
+  "case_id": "B1-RC-01_EP-DIO_L2",
+  "rc_node": {
+    "id": "B1-RC-01",
+    "canonical_name": "缺少必要索引"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-01",
+        "type": "RC",
+        "canonical_name": "缺少必要索引",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-01",
+        "to": "OB-001",
+        "mechanism": "由于缺少针对高频查询条件的索引，优化器无法生成高效的索引扫描计划，只能选择全表扫描（Seq Scan）来访问数据。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要顺序读取表中的所有数据页，当表数据量较大时，I/O操作量巨大，导致查询执行时间显著增加，表现为查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-028",
+        "mechanism": "大量并发执行的慢查询（全表扫描）持续产生高强度的磁盘读取请求，超过了存储子系统的处理能力，导致I/O请求在队列中等待时间变长，表现为磁盘I/O等待率（await）持续高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高频查询缺少索引导致全表扫描，引发磁盘I/O饱和告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘I/O等待率（await）持续超过50ms的告警，告警持续15分钟未恢复。登录主机使用 `iostat -x 1` 观察，发现数据盘（/dev/sdb）的await指标持续在80-120ms高位，%util接近100%。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "首先排查数据库内部活跃会话和慢查询。使用gsql连接主库，查询当前活跃会话和其执行计划。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state='active' AND backend_type='client backend' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT pg_sleep(1);\" -- 用于获取慢查询语句",
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM order_detail WHERE user_id = 12345 AND create_date > '2024-01-01';\" -- 针对一个频繁出现的慢查询模式"
+        ],
+        "findings": "发现大量活跃会话在执行相似的查询，状态为‘active’，且已运行较长时间。对其中一个典型查询执行EXPLAIN ANALYZE，发现其执行计划为‘Seq Scan on order_detail’，且实际行数（rows）与计划行数（plan rows）相差不大，但执行时间长达数秒，Buffers显示 shared hit 很少，read 很多。",
+        "observed_obs": [
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-02",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01 (随机读负载突增)：检查近期业务变更，无新增大量随机读场景。通过 `dbe_perf.statement` 视图分析SQL模式，未发现新的点查询激增。",
+          "C4-RC-02 (checkpoint致I/O突发)：检查 `pg_stat_bgwriter`，checkpoints_timed和checkpoints_req无异常突增，且告警为持续性而非周期性，排除checkpoint影响。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析慢查询表结构及索引情况。确认全表扫描的根源。",
+        "confirmed_rc": "B1-RC-01",
+        "evidence": "1. 查询 `order_detail` 表索引：`\\d+ order_detail` 显示该表仅有主键索引（在order_id上）。\n2. 分析慢查询WHERE条件：高频查询条件为 `user_id` 和 `create_date`。\n3. 验证执行计划选择：使用gsql强制关闭Seq Scan (`SET enable_seqscan=off;`) 后再次EXPLAIN，优化器提示“无法生成可行的执行计划”，这直接证明了缺少支持 `user_id` 和 `create_date` 条件的索引是导致全表扫描的唯一原因。\n4. 关联影响：统计 `dbe_perf.statement` 中涉及该表且执行时间Top 10的语句，均使用了 `user_id` 或 `create_date` 条件，且总执行次数和总耗时在告警时段内急剧上升。"
+      },
+      {
+        "phase": "resolution",
+        "description": "为高频查询条件创建复合索引，并观察系统指标变化。",
+        "actions_taken": [
+          "在业务低峰期，使用gsql执行：`CREATE INDEX CONCURRENTLY idx_order_detail_user_date ON order_detail(user_id, create_date);`",
+          "索引创建完成后，收集该表统计信息：`ANALYZE order_detail;`",
+          "观察监控：磁盘await指标在索引创建后10分钟内逐渐下降至正常水平（<10ms）。",
+          "验证：抽样执行原有慢查询，EXPLAIN ANALYZE显示执行计划变为‘Index Scan using idx_order_detail_user_date’，执行时间从秒级降至毫秒级。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

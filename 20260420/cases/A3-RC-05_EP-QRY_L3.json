@@ -1,0 +1,167 @@
+{
+  "case_id": "A3-RC-05_EP-QRY_L3",
+  "rc_node": {
+    "id": "A3-RC-05",
+    "canonical_name": "备DN健康检查长期不通过"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-05",
+        "type": "RC",
+        "canonical_name": "备DN健康检查长期不通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-05",
+        "to": "OB-039",
+        "mechanism": "由于备DN进程内部健康检查（如心跳、数据页校验）持续失败，导致其无法正常响应CM（Cluster Manager）发送的心跳探测，CM记录到多个心跳周期内该DN无响应。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-044",
+        "mechanism": "CM检测到备DN心跳连续超时，认为该节点异常，触发了集群的选主流程，尝试从剩余的可用节点中选举新的主DN。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "在选主过程中，CM发现备DN因健康检查不通过而拒绝参与投票或拒绝接管主角色，导致无法达成多数派共识，选主流程反复启动但始终无法成功完成，集群陷入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "DN无主状态意味着该数据分片没有可提供读写服务的节点，CN（Coordinator Node）无法将查询路由到有效的DN，导致整个集群对该分片数据的访问能力丧失，集群进入不可用状态。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-004",
+        "mechanism": "CN在尝试执行涉及该无主分片的查询时，会长时间等待DN响应或收到DN不可用的错误，最终表现为查询超时或响应时间急剧升高，应用端感知为性能严重退化。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A3-RC-01",
+      "wrong_rc_name": "网络抖动致选主超时",
+      "supporting_obs": [
+        "OB-039",
+        "OB-044"
+      ],
+      "refutation_evidence": "DBA使用 `ping` 和 `cm_ctl query -Cv` 检查了CM与各DN节点间的网络连通性，发现RTT稳定在1ms以内且无丢包。同时，检查CM日志（`/var/log/cm/cm_agent-xxx.log`）未发现网络超时相关的错误，只有备DN自身状态报告为 `UNHEALTHY` 的记录，排除了网络问题。"
+    }
+  ],
+  "narrative": {
+    "title": "备DN健康检查失败致集群无主与查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_health_check": "on",
+        "health_check_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警显示，核心交易系统的多个查询接口响应时间（P99）从正常的50ms内飙升至10秒以上，大量请求超时失败。用户投诉无法完成交易。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过CN节点连接数据库，检查当前活动会话和慢查询。发现大量查询状态为‘active’但执行时间远超预期，且等待事件多为‘DN connect wait’。初步怀疑是某个DN节点异常。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE state='active' AND duration > 5000000;\"",
+          "gsql -d postgres -c \"SELECT nodename, node_port, state FROM pgxc_node WHERE node_type='D';\""
+        ],
+        "findings": "发现一个名为‘dn_002’的DN节点，其状态在查询结果中显示为‘unknown’。大量慢查询都在等待与dn_002建立连接或等待其返回数据。",
+        "observed_obs": [
+          "OB-005",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (通过检查网络连通性和CM日志排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA登录到CM管理节点，使用cm_ctl工具详细检查集群状态和dn_002的日志。重点关注CM的决策日志和DN自身的健康检查输出。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "ssh dn_002_host \"tail -100 /gaussdb/data/dn_002/pg_log/postgresql-$(date +%Y-%m-%d).log\"",
+          "ssh dn_002_host \"cat /gaussdb/data/dn_002/gs_profile/health_check.log\""
+        ],
+        "confirmed_rc": "A3-RC-05",
+        "evidence": "1. `cm_ctl query` 显示 dn_002 状态为 `Down`，CM日志显示其心跳连续超时（OB-039），并已触发多次选主流程（OB-044），但均因备节点‘拒绝接管’而失败（OB-055），集群处于‘无主’状态（OB-045）。2. 在dn_002节点的 `health_check.log` 中发现持续的错误条目：‘Data page checksum verification failed for block xxx of relation yyy’，表明内部数据页健康检查持续失败。3. DN的postgresql日志中，在进程退出前有大量‘WARNING: health check thread reported failure’的日志。这证实了备DN因自身数据页校验失败，导致健康检查长期不通过，无法满足成为主节点的条件，进而使选主流程卡住。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是单DN数据页损坏，且集群已无主，采取重建该DN的方式恢复。",
+        "actions_taken": [
+          "使用 `cm_ctl set --mode=failover --node=dn_002` 强制CM将dn_002标记为不可用，避免其干扰选主。",
+          "从集群中删除损坏的dn_002节点：`cm_ctl del --node=dn_002`。",
+          "使用 `gs_ctl build -b full -D /gaussdb/data/dn_002 -p port -h primary_dn_host`，从当前主DN（或另一个健康的备DN）全量重建数据目录。",
+          "将重建好的dn_002节点重新加入集群：`cm_ctl add --node=dn_002`。",
+          "监控CM日志，确认选主成功，新主DN上线，集群状态恢复为‘Normal’。",
+          "后续计划：增加对health_check.log的监控告警，并定期使用 `gs_check` 工具进行数据一致性校验。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

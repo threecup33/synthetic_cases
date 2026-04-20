@@ -1,0 +1,169 @@
+{
+  "case_id": "E1-RC-05_EP-QRY_L3",
+  "rc_node": {
+    "id": "E1-RC-05",
+    "canonical_name": "逻辑复制冲突未处理阻塞回放"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-05",
+        "type": "RC",
+        "canonical_name": "逻辑复制冲突未处理阻塞回放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-038",
+        "type": "OB",
+        "canonical_name": "逻辑复制槽积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-05",
+        "to": "OB-038",
+        "mechanism": "逻辑复制槽订阅端（备库）因数据冲突（如主键冲突）无法应用WAL记录，导致WAL发送进程（wal sender）持续发送但备库回放进程（wal receiver/apply）卡住，WAL在发送端（主库）的逻辑复制槽中持续积压，无法被清理。"
+      },
+      {
+        "from": "OB-038",
+        "to": "OB-025",
+        "mechanism": "逻辑复制槽积压意味着对应的WAL文件（位于pg_xlog或pg_wal目录）无法被pg_replication_slot_advance()推进，也无法被正常归档或删除。随着主库持续产生新WAL，旧WAL因被积压的复制槽引用而无法回收，导致WAL目录占用空间持续快速增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（通常与数据目录在同一文件系统）的异常增长直接消耗了文件系统的可用空间，导致该数据盘的整体使用率迅速攀升并超过告警阈值（如90%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-031",
+        "mechanism": "磁盘使用率过高（接近100%）时，文件系统为分配新空间所需的元数据操作（如扩展inode表、查找空闲块）变得极其耗时，且可能触发文件系统的空间回收机制，导致所有I/O操作（包括读写数据页）的等待时间（await）显著增加，表现为存储读写延迟突增。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-004",
+        "mechanism": "存储读写延迟的突增直接影响所有需要磁盘I/O的数据库操作。即使是原本较快的查询，也因等待从磁盘读取数据页或写入脏页而变得缓慢，整体查询响应时间异常升高，用户端感知为应用超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E1-RC-01",
+      "wrong_rc_name": "网络带宽不足致同步延迟",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "DBA通过`gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"`检查主备复制状态，发现sent_lsn与flush_lsn差距不大，但flush_lsn与replay_lsn差距持续扩大，且备库回放进程状态为‘pause’。同时，使用`iftop`或`sar -n DEV`监控主备间网络流量，发现带宽利用率远未达到上限（<30%）。这表明延迟主要发生在备库的WAL应用（回放）环节，而非网络传输环节，因此排除了网络带宽不足的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "逻辑复制冲突致WAL积压与磁盘满，引发查询性能劣化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "logical",
+        "max_size_for_xlog_prune": "0",
+        "enable_slot_log": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，称核心交易业务的多个查询接口响应时间从平均50ms飙升到5秒以上，大量请求超时，用户投诉激增。监控大盘显示数据库主节点（Primary）的查询平均响应时间（avg_query_time）指标异常升高。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，检查当前活动会话和资源状态。\n1. 使用`gsql`连接数据库，查询`dbe_perf.session_history`和`pg_stat_activity`，发现大量活跃查询的状态为‘active’，但等待事件多为‘DataFileRead’或‘DataFileWrite’，而非锁等待。\n2. 检查系统资源，使用`df -h`发现数据目录所在磁盘使用率已达98%。\n3. 进一步定位大空间占用目录，使用`du -sh $GAUSSDATA/pg_xlog/`发现WAL目录大小异常，远超正常范围。\n4. 怀疑复制或归档异常导致WAL堆积。检查主备复制状态和逻辑复制槽。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT query, state, wait_event_type, wait_event FROM pg_stat_activity WHERE state='active' AND backend_type='client backend' LIMIT 10;\"",
+          "df -h /gaussdb/data",
+          "du -sh /gaussdb/data/pg_xlog/",
+          "gsql -d postgres -c \"SELECT slot_name, plugin, slot_type, database, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;\"",
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\""
+        ],
+        "findings": "1. 磁盘使用率98%，WAL目录占用超过500GB。2. 存在一个名为‘sub_order_sync’的逻辑复制槽，其confirmed_flush_lsn远落后于当前WAL写入位置（pg_current_wal_insert_lsn()），且restart_lsn长时间未推进。3. 物理流复制状态显示sent_lsn与flush_lsn接近，但flush_lsn与replay_lsn差距巨大，备库回放进程状态为‘pause’。初步判断是逻辑复制槽积压导致WAL无法清理。",
+        "observed_obs": [
+          "OB-024",
+          "OB-025",
+          "OB-038",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01：通过检查网络带宽利用率和复制状态sent_lsn与flush_lsn的接近程度，排除了网络带宽不足导致同步延迟的假设。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA登录备库，检查逻辑复制回放进程的详细状态和错误日志。\n1. 在备库上查询逻辑复制工作进程状态。\n2. 检查备库的pg_log日志，寻找与逻辑复制订阅‘sub_order_sync’相关的错误信息。",
+        "commands_run": [
+          "gsql -d postgres -h standby_host -c \"SELECT pid, application_name, state, sync_state, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication WHERE application_name='sub_order_sync';\"",
+          "grep -A 5 -B 5 \"sub_order_sync\" /gaussdb/data/pg_log/postgresql-*.log | tail -50"
+        ],
+        "confirmed_rc": "E1-RC-05",
+        "evidence": "在备库的日志中发现了明确的错误记录：`ERROR: duplicate key value violates unique constraint \"orders_pkey\"`，并提示`DETAIL: Key (order_id)=(123456) already exists.`。这表明逻辑复制订阅在应用来自主库的INSERT操作时，遇到了主键冲突。由于订阅配置中未设置`skip_conflict`或冲突处理规则，回放进程（apply worker）因错误而暂停，导致整个逻辑复制流卡住。主库上对应的逻辑复制槽因此无法推进，引用的WAL文件无法被删除，最终引发磁盘空间耗尽和I/O性能劣化的连锁反应。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施恢复空间和业务，然后根本性解决冲突问题。",
+        "actions_taken": [
+          "1. 【紧急恢复】在主库上，临时跳过冲突的WAL位置以释放复制槽和WAL空间：`gsql -d postgres -c \"SELECT pg_replication_slot_advance('sub_order_sync', pg_current_wal_insert_lsn());\"`。执行后观察WAL目录空间开始释放，磁盘使用率下降。",
+          "2. 【处理冲突】在备库上，根据业务逻辑决定冲突数据的处理方式。本例中，经与应用确认，冲突数据可忽略。在备库上执行：`gsql -d postgres -c \"ALTER SUBSCRIPTION sub_order_sync SKIP (lsn = '冲突开始的LSN位置');\"` 以跳过该冲突事务。",
+          "3. 【恢复复制】跳过冲突后，逻辑复制apply worker自动恢复。通过`gsql -d postgres -h standby_host -c \"ALTER SUBSCRIPTION sub_order_sync ENABLE;\"`确保订阅启用。",
+          "4. 【预防措施】评估并调整逻辑复制订阅的配置，考虑设置`skip_conflict`参数或在订阅端创建冲突解决规则。加强监控，对逻辑复制槽的延迟（confirmed_flush_lsn滞后）和备库回放错误日志设置告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,126 @@
+{
+  "case_id": "A6-RC-03_EP-QRY_L2",
+  "rc_node": {
+    "id": "A6-RC-03",
+    "canonical_name": "内核bug致进程卡在系统调用"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-03",
+        "type": "RC",
+        "canonical_name": "内核bug致进程卡在系统调用",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-047",
+        "type": "OB",
+        "canonical_name": "strace显示进程卡在系统调用",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-03",
+        "to": "OB-047",
+        "mechanism": "数据库内核在处理特定类型的复杂查询时，由于一个未修复的bug，导致其进程在执行过程中进入了一个异常状态，无限期地等待一个系统调用（如futex）的返回，进程自身无法感知超时或中断。"
+      },
+      {
+        "from": "OB-047",
+        "to": "OB-005",
+        "mechanism": "由于进程被卡在内核态的系统调用中，无法继续执行用户态的数据库逻辑，导致该进程正在处理的SQL语句状态持续为‘active’或‘running’，但实际执行进度停滞，无法返回结果。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量并发查询中的一部分因进程hang住而长时间无法完成，这些查询的响应时间被拉长至超时阈值以上，导致应用监控到的平均查询响应时间（P99/P999）出现异常升高，触发告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "内核Bug导致查询进程Hang住引发响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_active_statements": "100",
+        "statement_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控系统触发告警，显示多个业务模块的数据库查询平均响应时间（P99）从正常的几十毫秒飙升至超过20秒，大量请求超时，用户投诉页面加载缓慢。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到CN节点，使用gsql连接数据库，查询当前活动会话。发现部分查询状态为‘active’，但已运行时间远超其正常执行时间，且不消耗CPU。初步怀疑是锁等待或资源争抢。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, now() - query_start AS duration, wait_event_type, wait_event FROM dbe_perf.session WHERE state = 'active' AND now() - query_start > interval '10s' ORDER BY duration DESC;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid FROM pg_locks WHERE pid IN (SELECT pid FROM dbe_perf.session WHERE state = 'active' AND now() - query_start > interval '10s');\""
+        ],
+        "findings": "发现5个会话的查询已运行超过30秒（statement_timeout），状态为‘active’，但wait_event_type和wait_event字段均为空，且未持有任何阻塞性锁。这不符合典型的锁等待场景。",
+        "observed_obs": [
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (等待行锁被其他事务阻塞), B3-RC-01 (长事务未及时提交持锁) - 排除原因：pg_locks视图显示这些hang住的进程并未在等待任何锁资源，且未持有阻塞其他会话的锁。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "由于排除了锁等待，怀疑是进程自身问题。对其中一个hang住的数据库进程（pid）使用strace进行跟踪，观察其系统调用状态。",
+        "confirmed_rc": "A6-RC-03",
+        "evidence": "执行命令 `strace -p <hang_pid>` 后，输出反复显示进程卡在 `futex(0x7f8babc0b9d0, FUTEX_WAIT, 0, NULL)` 系统调用上，没有任何进展。强制终止（kill -9）该进程后，其处理的查询立即失败。检查操作系统日志（/var/log/messages）和数据库日志（pg_log/），均无OOM、I/O错误或panic记录。结合该查询模式（涉及特定JSONB函数嵌套）在近期版本升级后才出现，确认为数据库内核在处理该特定路径时触发了bug，导致进程在内核态无限等待。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 临时规避：识别并终止所有因同一原因hang住的数据库进程。2. 长期修复：收集strace日志、core dump（如果生成）及触发查询的SQL文本，提交给华为技术支持团队。在官方修复补丁发布前，在应用侧暂时规避触发该bug的特定查询写法。",
+        "actions_taken": [
+          "SELECT pg_terminate_backend(pid) FROM dbe_perf.session WHERE state = 'active' AND now() - query_start > interval '30s' AND wait_event_type IS NULL;",
+          "与应用开发团队沟通，临时修改业务逻辑，避免使用 `jsonb_function_a(jsonb_function_b(...))` 的深层嵌套写法。",
+          "向华为技术支持提交工单，附上故障详情、GaussDB版本、strace输出及触发SQL。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

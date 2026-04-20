@@ -1,0 +1,129 @@
+{
+  "case_id": "E2-RC-04_EP-BKP_L2",
+  "rc_node": {
+    "id": "E2-RC-04",
+    "canonical_name": "网络中断致远程备份失败"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-04",
+        "type": "RC",
+        "canonical_name": "网络中断致远程备份失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-04",
+        "to": "OB-035",
+        "mechanism": "在远程备份过程中，gs_basebackup 工具需要与主库建立流复制连接以获取数据。网络中断导致此连接（由 WAL sender 进程处理）异常断开，备份进程无法继续接收数据流。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-053",
+        "mechanism": "由于 WAL sender 进程断开，gs_basebackup 进程在传输中途被强制终止，无法完成完整的数据文件拷贝，导致生成的备份文件不完整，文件大小远小于预期或为空。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "gs_basebackup 进程检测到数据流异常中断，无法生成有效的备份文件，因此以非零退出码（例如 1）异常退出，表示备份任务失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "远程备份因网络闪断导致gs_basebackup异常退出",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f",
+        "wal_keep_segments": "64"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA 收到备份任务失败告警。查看备份脚本日志，发现执行远程备份的 gs_basebackup 命令返回了非零退出码 1，备份任务中断。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到执行备份任务的管理节点，检查备份日志和生成的备份文件。首先检查备份目标路径的磁盘空间和权限，然后检查备份文件本身。",
+        "commands_run": [
+          "ls -lh /backup/remote_backup_$(date +%Y%m%d).tar",
+          "tail -20 /var/log/backup/backup_$(date +%Y%m%d).log"
+        ],
+        "findings": "备份文件 `/backup/remote_backup_20231027.tar` 大小仅为 12KB，远小于正常备份（通常为数十GB）。备份日志最后几行显示 'gs_basebackup: could not receive data from WAL stream: Connection reset by peer'。",
+        "observed_obs": [
+          "OB-053"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03",
+          "E2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01（备份目标路径磁盘空间不足）：检查备份路径所在磁盘，使用率仅为 45%，空间充足。",
+          "E2-RC-03（备份工具配置错误）：检查备份命令参数，gs_basebackup -h primary_host -p 15400 -D /backup/remote_backup_$(date +%Y%m%d) -Ft -z，语法和路径正确，且之前成功运行过相同命令。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑是网络问题导致备份连接中断。登录到主库节点，检查备份时间段内的数据库日志，特别是与流复制相关的进程状态。",
+        "confirmed_rc": "E2-RC-04",
+        "evidence": "在主库的 pg_log 日志中，发现与备份失败时间点匹配的以下日志条目：'LOG: could not send data to client: Broken pipe' 和 'LOG: terminating walsender process due to replication timeout'。这表明在备份过程中，主库的 WAL sender 进程因网络问题（连接被重置或超时）而断开，直接导致了 gs_basebackup 进程的异常终止。进一步检查网络设备日志，确认在对应时间段内，管理节点与主库节点之间的网络链路存在短暂的丢包和重连。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络链路稳定性，并优化备份策略以增强容错能力。",
+        "actions_taken": [
+          "联系网络团队，修复管理节点与数据库主节点之间不稳定的网络链路。",
+          "在备份脚本中增加重试机制，当 gs_basebackup 因网络错误失败时，自动重试最多 3 次。",
+          "考虑在业务低峰期进行备份，并监控备份期间的网络质量。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

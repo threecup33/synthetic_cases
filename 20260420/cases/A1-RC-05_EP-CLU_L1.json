@@ -1,0 +1,125 @@
+{
+  "case_id": "A1-RC-05_EP-CLU_L1",
+  "rc_node": {
+    "id": "A1-RC-05",
+    "canonical_name": "DN进程内存泄漏累积"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-05",
+        "type": "RC",
+        "canonical_name": "DN进程内存泄漏累积",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-05",
+        "to": "OB-056",
+        "mechanism": "DN进程因内存泄漏导致其占用的内存持续增长，最终超出操作系统或数据库进程的内存限制，触发OOM Killer或进程自身因内存分配失败而崩溃，表现为进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式部署（一主两备）中，当多数派（两个）DN进程因相同原因（内存泄漏）相继异常退出后，集群无法维持多数派在线，CM（Cluster Manager）检测到多数派DN下线，判定集群无法提供读写服务，从而将集群状态置为不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式GaussDB集群因DN进程内存泄漏相继崩溃导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出严重告警，提示GaussDB集群状态为不可用（Unavailable）。业务应用反馈所有数据库连接均失败，提示无法连接到数据库。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过集群管理工具cm_ctl检查集群状态，确认集群确实已不可用。然后登录到各个数据库节点，检查DN进程状态和操作系统日志。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "gsql -p 25308 -d postgres -c \"select * from pg_stat_get_thread();\"",
+          "tail -100 /var/log/messages",
+          "ps aux | grep gaussdb | grep -v grep",
+          "dmesg | tail -50"
+        ],
+        "findings": "1. cm_ctl查询显示集群状态为'Unavailable'，DN1和DN2状态为'Down'，DN3状态为'Primary'但已失联。\n2. 在DN1和DN2所在节点上，gaussdb进程已不存在。\n3. 操作系统日志（/var/log/messages）显示，在告警前约30分钟和15分钟，分别有来自内核的日志'Out of memory: Killed process [gaussdb pid]'，对应DN2和DN1进程被OOM Killer杀死。\n4. 在幸存的DN3节点上，通过gsql连接本地DN查询线程状态，发现大量会话处于'idle'或'active'状态，但系统负载极高。",
+        "observed_obs": [
+          "OB-056",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-03",
+          "A1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (DN工作负载内存突增超出上限): 检查DN3的当前活动会话和历史监控，未发现异常高内存消耗的查询。排除突发业务负载导致。",
+          "A1-RC-03 (存储介质硬件故障): 检查两个故障节点的磁盘SMART信息及文件系统，未发现坏块或I/O错误日志。排除硬件故障。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "聚焦于进程内存泄漏的可能性。检查故障节点上GaussDB的日志，并分析进程崩溃前的内存使用趋势。",
+        "confirmed_rc": "A1-RC-05",
+        "evidence": "1. 查看故障节点DN1和DN2的pg_log日志，在进程退出前，均发现有大量重复的警告日志 'WARNING:  memory usage is too high, current memory used: XXX MB'，且该数值在进程生命周期内呈现单调上升趋势，即使在业务低峰期也未回落。\n2. 调取历史监控数据，绘制两个故障DN进程的'进程常驻内存集(RSS)'曲线，显示其RSS在超过24小时的时间内持续缓慢增长，从初始的约10GB增长到崩溃前的接近30GB（接近max_process_memory配置32GB），而同期业务负载平稳。这种与负载解耦的持续增长是内存泄漏的典型特征。\n3. 对比A1-RC-06（静态配置超限），本环境max_process_memory配置为32GB，物理内存为64GB，配置未超过物理内存上限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急重启所有DN节点以恢复集群服务。2. 收集故障DN的核心转储文件和完整日志，提交给研发团队分析内存泄漏的具体代码位置。3. 在修复补丁发布前，在监控中增加对DN进程RSS的持续增长告警，并制定计划性重启策略。",
+        "actions_taken": [
+          "cm_ctl restart -D /gaussdb/data/dn1",
+          "cm_ctl restart -D /gaussdb/data/dn2",
+          "cm_ctl restart -D /gaussdb/data/dn3",
+          "cm_ctl query -Cvd (确认集群状态恢复为Normal)",
+          "收集 /gaussdb/data/dn*/pg_log/*.log 和 /var/log/messages 相关日志",
+          "联系研发并提供core dump文件进行分析"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

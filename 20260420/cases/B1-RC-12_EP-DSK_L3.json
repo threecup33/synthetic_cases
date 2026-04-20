@@ -1,0 +1,187 @@
+{
+  "case_id": "B1-RC-12_EP-DSK_L3",
+  "rc_node": {
+    "id": "B1-RC-12",
+    "canonical_name": "Hint或Plan guide失效"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-12",
+        "type": "RC",
+        "canonical_name": "Hint或Plan guide失效",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-12",
+        "to": "OB-003",
+        "mechanism": "由于优化器版本升级，原有的优化器Hint（/*+ indexscan(tbl idx_name) */）在新的优化器逻辑下被忽略，导致执行计划从预期的索引扫描退化为全表扫描。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "执行计划突变后，核心查询语句不再使用索引，而是对大表（数亿行）进行全表扫描，产生大量磁盘I/O。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-002",
+        "mechanism": "全表扫描产生大量中间结果，由于work_mem配置不足，排序和Hash操作无法在内存中完成，需要将临时数据写入磁盘，导致temp_files目录下生成大量临时文件。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-027",
+        "mechanism": "大量临时文件（temp files）的生成，直接导致数据库实例的存储空间占用（pg_database_size）在短时间内急剧增加。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库存储空间的快速膨胀，最终导致数据库所在分区的磁盘使用率超过告警阈值（如90%）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA通过gsql连接数据库，使用 `\\d+` 命令检查相关表结构，确认目标查询涉及的字段上存在复合索引。进一步使用 `EXPLAIN (ANALYZE, BUFFERS) SELECT ...` 对问题SQL进行分析，发现执行计划中确实列出了可用索引，但优化器估算全表扫描成本更低而选择了它，这排除了索引缺失的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "优化器Hint失效引发全表扫描与临时文件激增导致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "temp_file_limit": "-1",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）所在数据盘使用率达到92%，超过90%的告警阈值。告警信息显示空间在过去2小时内增长了约200GB。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主节点，首先检查数据库总体大小和表空间使用情况，发现`pg_default`表空间增长异常。随后检查当前活跃会话，发现多个会话长时间运行同一复杂报表查询，且查询状态为‘active’，但进展缓慢。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "gsql -d postgres -c \"SELECT pg_database_size('业务库名');\"",
+          "gsql -d 业务库名 -c \"SELECT schemaname, relname, pg_size_pretty(pg_relation_size(relid)) FROM pg_stat_user_tables ORDER BY pg_relation_size(relid) DESC LIMIT 5;\"",
+          "gsql -d 业务库名 -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state='active' AND query LIKE '%关键报表%' ORDER BY query_start;\""
+        ],
+        "findings": "1. 数据库总大小比2小时前增长了约180GB。2. 多个活跃会话正在执行同一个包含多表JOIN和排序的报表查询。3. 查询已运行超过10分钟，通常应在1分钟内完成。",
+        "observed_obs": [
+          "OB-027",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-04",
+          "B1-RC-12"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01：检查表结构确认相关字段存在索引。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+40m",
+        "description": "DBA对其中一个卡住的查询会话执行`EXPLAIN (ANALYZE, BUFFERS, VERBOSE)`，分析其执行计划。同时检查临时文件目录`/gaussdb/data/base/pgsql_tmp`的大小。发现该查询的执行计划与历史正常计划不同，且产生了大量临时文件。",
+        "commands_run": [
+          "du -sh /gaussdb/data/base/pgsql_tmp",
+          "gsql -d 业务库名 -c \"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) /* 粘贴问题SQL */\"",
+          "gsql -d 业务库名 -c \"SELECT datname, temp_files, temp_bytes FROM pg_stat_database WHERE datname='业务库名';\""
+        ],
+        "findings": "1. 临时文件目录占用超过150GB。2. 问题SQL的执行计划显示对核心大表`t_order`进行了全表扫描（Seq Scan），而历史计划显示应使用索引扫描。3. `pg_stat_database`显示`temp_files`和`temp_bytes`在短时间内暴增。4. SQL文本中包含优化器Hint `/*+ indexscan(t_order idx_order_time) */`，但执行计划中该Hint未生效。",
+        "observed_obs": [
+          "OB-001",
+          "OB-002",
+          "OB-003"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-04",
+          "B1-RC-12"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-04：虽然work_mem较小，但根本原因是全表扫描产生了远超内存容量的中间数据，优化器选择错误计划是源头。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+65m",
+        "description": "DBA对比了近期数据库的升级记录和该SQL的历史执行计划。发现一周前数据库版本从GaussDB 5.1升级到6.0。在测试环境中，使用相同数据和6.0版本，即使带有Hint，优化器也会因对数据分布的成本估算模型变更而忽略Hint，选择全表扫描。",
+        "confirmed_rc": "B1-RC-12",
+        "evidence": "1. 版本升级记录与问题开始时间吻合。2. 在测试环境中复现了Hint失效现象。3. 查询`dbe_perf.statement`历史视图，确认该SQL在升级前的执行计划使用索引扫描，升级后变为全表扫描，尽管SQL文本（含Hint）未变。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急措施：终止当前所有运行的问题查询会话，释放磁盘临时文件空间。命令：`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%关键报表%' AND state='active';` 随后手动清理临时文件目录。\n2. 根本解决：与开发团队协同，重写问题SQL，移除失效的旧Hint，改用更稳定的优化器引导方式（如使用`set enable_seqscan=off;`会话级设置，或使用`pg_hint_plan`扩展创建更稳固的执行计划绑定）。\n3. 长期措施：建立数据库版本升级后的核心SQL执行计划回归测试流程。",
+        "actions_taken": [
+          "终止阻塞会话",
+          "清理临时文件",
+          "重写SQL优化器引导方案",
+          "建立计划回归测试流程"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

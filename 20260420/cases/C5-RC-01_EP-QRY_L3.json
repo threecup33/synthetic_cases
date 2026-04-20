@@ -1,0 +1,158 @@
+{
+  "case_id": "C5-RC-01_EP-QRY_L3",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-032",
+        "mechanism": "跨数据中心的数据迁移任务（使用gs_dump/gs_restore）持续产生大量网络流量，导致数据库节点间网络带宽被大量占用。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络带宽饱和导致交换机/路由器端口队列拥塞，部分数据包因缓冲区溢出或队列延迟过长而被丢弃，丢包率上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-034",
+        "mechanism": "网络丢包导致主备同步的WAL日志传输失败或重传，WAL sender进程需要等待TCP重传或ACK，使得备库接收和回放WAL的速度变慢，复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-005",
+        "mechanism": "对于启用了同步提交（synchronous_commit）的事务，主库需要等待至少一个备库的WAL回放确认。由于复制延迟高，主库上的这些事务会长时间等待备库的ACK，表现为语句长时间running无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量事务因等待同步提交确认而长时间运行，阻塞了后续查询的提交或锁资源，导致应用端感知到的整体查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-02",
+      "wrong_rc_name": "主备同步数据量突增",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "通过查询 `pg_stat_replication` 视图，发现 `sent_lsn` 与 `write_lsn` 的差距（即网络传输延迟）远大于 `write_lsn` 与 `replay_lsn` 的差距（即备库回放延迟），且 `pg_current_xlog_location()` 的增长速率与业务负载匹配，并无异常突增。同时，检查 `pg_stat_database` 发现近期没有产生大量WAL日志的批量更新或大事务。因此，复制延迟主要由网络传输问题引起，而非主库WAL生成量突增。"
+    }
+  ],
+  "narrative": {
+    "title": "跨数据中心数据迁移导致网络拥塞，引发主备延迟及查询响应飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_commit": "on",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用告警，多个关键业务接口响应时间从平均50ms飙升至5秒以上，部分前端页面加载超时。通过监控平台查看数据库指标，发现平均查询响应时间（`pg_stat_database`中的`blk_read_time` + `blk_write_time`）曲线异常升高。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，使用gsql连接数据库，检查当前活动会话和锁等待情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid, query FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid WHERE NOT granted OR mode LIKE '%Exclusive%';\""
+        ],
+        "findings": "发现大量会话状态为 `active`，但 `wait_event_type` 为 `IPC`，`wait_event` 为 `SyncRep`，表明它们在等待同步复制的确认。同时，`pg_stat_replication` 显示备库的 `replay_lag` 高达数分钟。",
+        "observed_obs": [
+          "OB-005",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02",
+          "C5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-02 (通过检查WAL生成速率和备库回放延迟，排除了主库数据变更突增导致延迟的可能性，详见 red_herrings 部分)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA怀疑是网络问题。首先检查数据库服务器网络指标，然后排查网络中的其他流量。",
+        "confirmed_rc": "C5-RC-01",
+        "evidence": "1. 在数据库服务器上运行 `sar -n DEV 1`，发现主备间网卡（eth0）的 `rxkB/s` 和 `txkB/s` 持续接近千兆网卡上限（~115MB/s），利用率超过95%。\n2. 使用 `netstat -s | grep -E 'segments retransmited|packet errors'` 发现TCP重传段数量在近期显著增加。\n3. 联系系统管理员，从网络设备监控中发现同一时段、同一物理链路上存在一个从生产库到容灾库的 `gs_dump | gzip` 管道任务，该任务已持续运行2小时，旨在迁移一个2TB的大表。此任务占用了绝大部分跨数据中心带宽。\n4. 暂停该数据迁移任务后，网络带宽使用率立刻下降至正常水平，`pg_stat_replication` 中的 `replay_lag` 在几分钟内迅速减少至毫秒级，应用查询响应时间也恢复正常。"
+      },
+      {
+        "phase": "resolution",
+        "description": "定位到根因是计划外的数据迁移任务与在线业务争抢带宽。",
+        "actions_taken": [
+          "立即与业务方沟通，暂停了正在进行的大规模 `gs_dump` 数据迁移任务。",
+          "制定新的数据迁移方案：改为在业务低峰期进行，并使用 `gs_dump` 的 `-F d`（目录格式）配合 `-j` 参数进行并行导出，同时与网络团队协调，在迁移期间启用 QoS 策略，限制迁移任务的最大带宽，为数据库同步流量预留保障带宽。",
+          "在数据库层面，临时将受影响的业务连接的 `synchronous_commit` 参数通过 `SET LOCAL` 调整为 `remote_write`，以降低对网络抖动的敏感性（需评估数据一致性要求）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

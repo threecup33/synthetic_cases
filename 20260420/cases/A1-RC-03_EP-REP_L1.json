@@ -1,0 +1,123 @@
+{
+  "case_id": "A1-RC-03_EP-REP_L1",
+  "rc_node": {
+    "id": "A1-RC-03",
+    "canonical_name": "存储介质硬件故障（SMART/坏块）"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-03",
+        "type": "RC",
+        "canonical_name": "存储介质硬件故障（SMART/坏块）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-03",
+        "to": "OB-056",
+        "mechanism": "备DN所在服务器的存储介质（如SSD/HDD）出现物理坏块，导致数据库进程在读取或写入WAL日志、数据文件时遭遇I/O错误，引发进程崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-034",
+        "mechanism": "备DN进程因I/O错误崩溃后，主DN的WAL sender进程无法向其发送WAL日志，备库的WAL replay进程停止工作，导致sent_lsn与replay_lsn之间的差距（复制延迟）持续增大。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备DN存储坏块导致进程崩溃引发主备复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)",
+        "wal_sender_timeout": "60s",
+        "recovery_time_target": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示集群中一个数据分片（shard）的主备复制延迟持续升高，且无收敛迹象。告警显示备DN（dn_6002）的replay_lsn长时间未更新。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主CN节点，使用gsql连接数据库，查询复制状态。发现备DN（dn_6002）的state为'Down'，且sent_lsn与replay_lsn差距巨大。尝试通过cm_ctl查询备DN状态，发现其进程已不存在。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -p 25308 -c \"SELECT node_name, node_type, state FROM pgxc_node WHERE node_name='dn_6002';\"",
+          "cm_ctl query -CvdD",
+          "ssh standby_host \"ps aux | grep gaussdb | grep dn_6002\""
+        ],
+        "findings": "1. 查询显示发送到dn_6002的WAL sender进程状态异常。2. cm_ctl显示dn_6002状态为'Down'。3. 登录备DN所在服务器，发现gaussdb进程已退出。4. 检查备DN的pg_log，发现大量'I/O error'和'could not read block'相关错误日志，进程最终因PANIC退出。",
+        "observed_obs": [
+          "OB-034",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-03",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联)：通过ping和traceroute测试，备DN服务器网络连通性正常，排除网络问题。",
+          "A1-RC-04 (DN数据文件损坏)：虽然日志提示读块错误，但需要进一步区分是软件层数据损坏还是底层硬件故障。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "在备DN服务器上，检查操作系统日志（/var/log/messages）和磁盘SMART状态，发现磁盘控制器报告了大量介质错误和重映射扇区计数激增，确认存在物理坏块。",
+        "confirmed_rc": "A1-RC-03",
+        "evidence": "1. 操作系统日志显示对应磁盘设备（如/dev/sdb）报告'I/O error'和'medium error'。2. 执行`smartctl -a /dev/sdb`命令，SMART属性`Reallocated_Sector_Ct`和`Current_Pending_Sector`数值极高，远超阈值，确认为存储介质硬件故障。故障磁盘正是GaussDB数据目录所在盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是硬件故障，需更换磁盘并重建备DN。",
+        "actions_taken": [
+          "1. 联系硬件运维团队，对故障服务器进行磁盘更换。",
+          "2. 使用`gs_dropnode`和`gs_expansion`工具，将故障的dn_6002节点从集群中移除。",
+          "3. 在新磁盘上初始化数据目录，使用`gs_ctl build`或`gs_expansion`命令，以主DN（dn_6001）为源，重新构建备DN（dn_6002）。",
+          "4. 验证复制状态恢复正常，监控延迟降为0。",
+          "5. 建议对同批次磁盘进行预防性检查和更换。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

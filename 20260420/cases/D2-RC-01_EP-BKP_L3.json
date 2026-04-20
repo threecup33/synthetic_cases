@@ -1,0 +1,166 @@
+{
+  "case_id": "D2-RC-01_EP-BKP_L3",
+  "rc_node": {
+    "id": "D2-RC-01",
+    "canonical_name": "硬件故障致数据页损坏"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-01",
+        "type": "RC",
+        "canonical_name": "硬件故障致数据页损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-01",
+        "to": "OB-048",
+        "mechanism": "存储介质（如磁盘）的物理损坏导致数据页内容错误，当数据库进程读取该页时，计算出的checksum值与页头存储的checksum值不匹配，触发校验失败错误。"
+      },
+      {
+        "from": "OB-048",
+        "to": "OB-056",
+        "mechanism": "当数据库进程（如DN进程）在读取数据页时遇到checksum校验失败，会认为数据文件已损坏，出于数据安全考虑，进程会主动崩溃退出，以避免使用损坏的数据。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳机制监控各DN进程状态。当DN进程异常退出后，CM无法收到其心跳，在连续超时后，CM会判定该DN节点已下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "在分布式集群中，若一个DN节点被CM判定下线，但集群中其他多数派DN节点仍健康，集群会进入降级运行状态，即该故障DN负责的数据分片暂时不可用，但其他分片仍可提供服务。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-050",
+        "mechanism": "备份工具（如gs_basebackup）在发起备份时，需要连接到所有DN节点获取数据。当集群处于降级状态时，备份进程无法连接到已下线的故障DN节点，导致备份流程中断，进程以非0退出码（如连接失败错误）退出。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "D2-RC-02",
+      "wrong_rc_name": "脑裂致主备数据分叉",
+      "supporting_obs": [
+        "OB-040",
+        "OB-043"
+      ],
+      "refutation_evidence": "通过查询CM日志（`cm_ctl query -Cv`）和集群状态（`cm_ctl query`），确认集群中仅有一个DN节点（dn_6001）下线，其他节点（包括主DN和备DN）状态正常且角色明确，未出现两个节点同时认为自己是主节点的情况。同时，检查备库回放状态（`gsql -d postgres -p 端口 -c \"select * from pg_stat_get_wal_receiver();\"`），显示备库回放LSN持续前进，与主库无长时间分叉。排除了因网络分区导致脑裂，进而引发数据分叉的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因磁盘坏块导致DN进程崩溃，集群降级并引发备份失败",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "data_checksums": "on",
+        "enable_dcf": "on",
+        "cluster_name": "gauss_cluster"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "夜间例行全量备份任务失败告警。运维平台显示备份作业（使用gs_basebackup）退出码为1，日志提示“connection to server at \\\"dn_6001\\\" (192.168.1.101), port 40000 failed: Connection refused”。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群整体状态和故障节点。",
+        "commands_run": [
+          "cm_ctl query",
+          "cm_ctl query -Cv",
+          "ssh 192.168.1.101 'ps aux | grep gaussdb'",
+          "ssh 192.168.1.101 'tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log'"
+        ],
+        "findings": "1. `cm_ctl query` 显示集群状态为“Degraded”，节点dn_6001状态为“Down”。2. `cm_ctl query -Cv` 显示其他节点（dn_6002, dn_6003）状态为“Normal”，角色分别为Primary和Standby，未发现角色冲突。3. 故障节点dn_6001上无gaussdb进程运行。4. 故障节点DN日志末尾显示大量类似错误：\"FATAL:  invalid page in block 12345 of relation base/16384/54321\" 和 \"checksum verification failed\"，随后进程退出。",
+        "observed_obs": [
+          "OB-043",
+          "OB-040",
+          "OB-056",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-02：初步看到DN下线和集群降级，怀疑过脑裂。但检查CM详细视图和备库回放状态后，确认只有单节点故障，无多主竞争，排除了脑裂。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析故障节点日志，并检查硬件状态。",
+        "confirmed_rc": "D2-RC-01",
+        "evidence": "1. 故障DN日志中反复出现的“checksum verification failed”错误码和具体数据页（block）信息，直接指向数据页损坏。2. 登录故障节点，尝试使用gsql连接本地实例失败，提示数据文件错误。3. 使用操作系统命令检查磁盘SMART状态（`smartctl -a /dev/sdb`），发现磁盘介质有“Reallocated_Sector_Ct”和“Current_Pending_Sector”计数异常升高，确认存在物理坏块。数据文件恰好位于这块故障磁盘上。"
+      },
+      {
+        "phase": "resolution",
+        "description": "隔离故障磁盘，通过健康节点重建故障DN。",
+        "actions_taken": [
+          "1. 通过CM将故障节点dn_6001从集群中移除（`cm_ctl set --param --agent --node=192.168.1.101 --key=--disable-all`）。",
+          "2. 更换故障服务器磁盘。",
+          "3. 在新磁盘上初始化数据目录，并作为新备DN通过CM工具（`gs_ctl build`）从当前主DN（dn_6002）进行全量重建。",
+          "4. 重建完成后，将新DN重新加入集群（`cm_ctl set --param --agent --node=192.168.1.101 --key=--enable-all`），集群恢复“Normal”状态。",
+          "5. 验证备份任务可正常执行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

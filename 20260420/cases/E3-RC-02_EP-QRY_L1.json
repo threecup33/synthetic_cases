@@ -1,0 +1,123 @@
+{
+  "case_id": "E3-RC-02_EP-QRY_L1",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-039",
+        "mechanism": "在通过gs_basebackup执行物理备份时，备份进程需要与所有DN建立网络连接以拉取数据文件。网络中断导致备份进程与部分DN的连接断开，这些DN的心跳包无法正常发送给集群管理器（CM），CM连续检测到心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-004",
+        "mechanism": "CM检测到多个DN心跳超时后，会将这些DN标记为异常状态。此时，协调节点（CN）向这些DN发起的查询请求会因网络不可达或节点状态异常而长时间等待或重试，导致整体查询响应时间显著升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "物理备份期间网络中断导致DN心跳超时及查询响应变慢",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f",
+        "enable_thread_pool": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控系统告警，多个关键业务查询的响应时间从平均100ms内飙升至5秒以上，部分查询超时失败。用户开始投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录其中一个CN节点，使用gsql连接数据库，检查当前活动会话和系统状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT datname, pid, usename, application_name, client_addr, state, query FROM dbe_perf.session_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.global_instance_time ORDER BY stat_id;\"",
+          "cm_ctl query -Cvd"
+        ],
+        "findings": "发现大量业务查询状态为‘active’，但执行时间远超正常值。通过cm_ctl查询集群状态，发现3个DN（DN1, DN3, DN5）的状态显示为‘Unknown’，且其最近心跳时间已滞后数分钟。集群整体状态为‘Degraded’（降级）。",
+        "observed_obs": [
+          "OB-004",
+          "OB-039",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A4-RC-03",
+          "E3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联)：被排除，因为CM本身可以与其他节点通信，且并非所有DN失联，只是部分DN心跳异常。",
+          "A4-RC-03 (CN与DN连接中断)：被排除，因为问题表现为多个DN同时异常，且CN与部分正常DN的连接是通的，问题更集中在DN侧与CM/备份进程的连通性。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步检查系统日志和正在运行的进程，以确定导致DN心跳超时的直接原因。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 在其中一个状态异常的DN节点上，检查pg_log发现大量‘could not receive data from client: Connection timed out’和‘gs_basebackup’相关进程的报错。2. 通过ps aux | grep gs_basebackup命令，确认在问题发生时间点，有一个计划内的物理备份任务正在运行（gs_basebackup -D /backup/20240527 -h primary_host -p 25308）。3. 检查网络监控历史，发现在备份开始后不久，备份服务器与部分DN节点之间的网络交换机端口出现短暂但频繁的丢包和中断。4. 网络中断导致gs_basebackup进程与这些DN的连接异常断开，进而影响了这些DN向CM发送心跳的链路稳定性，CM连续收不到心跳将其标记为超时。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络问题并恢复集群正常状态。",
+        "actions_taken": [
+          "1. 联系网络团队，修复备份网络路径上的交换机故障端口。",
+          "2. 在确认网络恢复稳定后，通过cm_ctl手动重启状态为‘Unknown’的DN节点：`cm_ctl restart -n dn1,dn3,dn5`。",
+          "3. 观察cm_ctl query -Cvd输出，确认所有DN状态恢复为‘Normal’，集群状态恢复为‘Normal’。",
+          "4. 终止失败的gs_basebackup进程，并安排在下一个维护窗口重试备份。",
+          "5. 建议优化备份网络架构，将备份流量与数据库心跳、业务流量进行物理或逻辑隔离。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

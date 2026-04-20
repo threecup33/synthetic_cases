@@ -1,0 +1,132 @@
+{
+  "case_id": "A5-RC-01_EP-CLU_L2",
+  "rc_node": {
+    "id": "A5-RC-01",
+    "canonical_name": "容灾网络中断致数据未同步"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-01",
+        "type": "RC",
+        "canonical_name": "容灾网络中断致数据未同步",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-01",
+        "to": "OB-034",
+        "mechanism": "主集群与容灾备集群之间的网络中断，导致WAL日志无法通过网络传输到备集群，备集群的replay_lsn无法推进，与主集群的sent_lsn差距持续拉大，表现为复制延迟无限增长。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-055",
+        "mechanism": "当主集群发生故障需要触发容灾倒换时，备集群CM组件检查备DN的数据同步状态，发现备DN的replay_lsn严重落后于主集群故障前的sent_lsn，数据同步差距超过预设的容灾切换阈值（如max_size_for_xlog_replay），因此备DN拒绝执行接管操作，以确保数据一致性。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-041",
+        "mechanism": "由于所有备DN均因数据不同步而拒绝接管，集群中没有任何一个DN能够提升为主DN提供服务。CM无法完成主备切换，整个集群（包括CN）无法提供读写服务，客户端连接全部失败，集群进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾网络中断导致备集群数据不同步，主集群故障后容灾倒换失败",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_size_for_xlog_replay": "1GB",
+        "replconninfo1": "localhost=192.168.1.10 localport=5433 remotehost=192.168.2.10 remoteport=5433"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示生产中心GaussDB集群状态为不可用（Status: Unavailable）。所有业务应用连接数据库失败，返回'Connection refused'或超时错误。CM管理界面显示集群状态异常。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过cm_ctl工具检查集群状态，发现主DN（在节点1）进程消失，备DN（在节点2、3）均处于Standby状态但未接管。尝试手动切换失败。检查容灾备集群（位于同城灾备中心）状态，发现其各DN也处于Standby状态，未自动提升为主。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "cm_ctl switchover -n 2 -D /gaussdb/data/dn1",
+          "gsql -h 灾备中心CN_IP -p 端口 -U monitor -c \"select * from pg_stat_get_wal_senders();\"",
+          "gsql -h 灾备中心CN_IP -p 端口 -U monitor -c \"select application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn from pg_stat_replication;\""
+        ],
+        "findings": "1. 生产集群主DN异常退出。2. 生产集群内备DN拒绝接管。3. 容灾备集群的pg_stat_replication视图中，来自原生产主集群的WAL sender连接已断开，且replay_lsn远小于最后一次记录的sent_lsn。",
+        "observed_obs": [
+          "OB-055",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-03",
+          "A5-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-03（备集群数据未追齐主集群）：需要排查为何未追齐。",
+          "A5-RC-04（倒换时主集群未完全停止）：通过cm_ctl query确认生产中心主DN进程已不存在，此假设不成立。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入排查容灾备集群数据落后的原因。查询灾备中心数据库日志(pg_log)，发现大量'WARNING: could not receive data from WAL stream: Connection timed out'错误，时间点始于主集群故障前约2小时。同时，检查网络监控记录，发现两个数据中心之间的专线在对应时间点发生中断，持续约1小时50分钟，之后恢复。在此期间，容灾复制链路中断，备集群停止接收WAL。",
+        "confirmed_rc": "A5-RC-01",
+        "evidence": "1. 灾备数据库日志(pg_log/xxx.csv)中连续出现网络超时错误，时间线与网络中断告警吻合。2. 通过gsql查询备集群当前各数据库的pg_current_xlog_location()与生产集群故障时刻的pg_stat_get_wal_senders()中最后发送的sent_lsn对比，差距超过500GB，远超max_size_for_xlog_replay（1GB）阈值。3. 网络设备日志确认了跨中心专线中断事件。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于容灾备集群数据差距过大，无法满足一致性要求的自动切换。采取紧急恢复措施：1. 优先修复生产中心集群。通过cm_ctl启动原生产集群的备DN之一（如节点2）为强制主DN（使用build模式重建其他副本）。2. 业务恢复至生产中心新主集群。3. 待生产集群稳定后，基于当前时间点，使用gs_basebackup重新搭建容灾备集群，重建复制关系。4. 与网络团队复盘，为数据库容灾链路增加冗余路径并设置更敏感的网络质量监控。",
+        "actions_taken": [
+          "在生产中心节点2执行：cm_ctl start -n 2 --mode=primary -D /gaussdb/data/dn1",
+          "重建其他副本：gs_ctl build -b full -D /gaussdb/data/dn1_on_node3 -Z dn",
+          "暂停原容灾链路。",
+          "在容灾中心，使用gs_basebackup从新的生产主DN拉取全量备份重建备集群：gs_basebackup -h 新主IP -p 端口 -U repl -D /new_standby_data -X stream",
+          "配置新的replconninfo，启动容灾备集群。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

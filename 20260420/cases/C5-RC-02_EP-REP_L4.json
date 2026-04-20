@@ -1,0 +1,237 @@
+{
+  "case_id": "C5-RC-02_EP-REP_L4",
+  "rc_node": {
+    "id": "C5-RC-02",
+    "canonical_name": "主备同步数据量突增"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-02",
+        "type": "RC",
+        "canonical_name": "主备同步数据量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum被禁用或配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-021",
+        "type": "OB",
+        "canonical_name": "checkpoint频率异常高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-03",
+        "to": "OB-007",
+        "mechanism": "由于autovacuum进程被禁用，大量UPDATE/DELETE操作产生的死元组无法被及时清理，导致表上的死元组比例持续上升。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-021",
+        "mechanism": "高死元组比例导致表文件膨胀，每次checkpoint需要刷脏的数据量增大，为了在checkpoint_timeout内完成，数据库被迫提高checkpoint频率。"
+      },
+      {
+        "from": "OB-021",
+        "to": "OB-025",
+        "mechanism": "checkpoint频率增加导致WAL日志中full page write记录增多，同时高死元组比例也使得后续的UPDATE操作需要修改更多数据页，两者共同导致WAL日志生成速率和总量异常增长。"
+      },
+      {
+        "from": "C5-RC-02",
+        "to": "OB-032",
+        "mechanism": "主库WAL日志量突增，导致主备同步需要传输的WAL数据量远超平时，占用了大量网络带宽。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络带宽持续接近饱和，导致网络设备（交换机/网卡）缓冲区溢出，进而引发数据包丢失，丢包率上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-035",
+        "mechanism": "网络丢包导致主库WAL sender进程发送给备库WAL receiver进程的TCP数据包丢失，TCP重传失败或超时，最终导致WAL sender进程连接断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-034",
+        "mechanism": "WAL sender进程断开后，主备复制链路中断。虽然进程会尝试重连，但在高丢包环境下重连困难或成功后传输效率极低，导致备库接收和回放WAL的进度严重落后于主库，复制延迟持续升高。"
+      },
+      {
+        "from": "OB-025",
+        "to": "C5-RC-02",
+        "mechanism": "WAL日志量异常增长是导致主备同步数据量突增的直接原因。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-01",
+      "wrong_rc_name": "大量数据复制/迁移占用带宽",
+      "supporting_obs": [
+        "OB-032"
+      ],
+      "refutation_evidence": "使用 `gsql -d postgres -c \"SELECT pid, application_name, state, sent_location, write_location, flush_location, replay_location FROM pg_stat_replication;\"` 确认只有主备复制这一个WAL sender进程。使用 `netstat -anp | grep gaussdb | grep ESTABLISHED` 和 `ps aux | grep gaussdb` 检查，未发现gs_basebackup、gs_dump或其他数据迁移工具进程在运行。业务方也确认当时没有进行批量数据迁移操作。"
+    },
+    {
+      "wrong_rc_id": "C5-RC-03",
+      "wrong_rc_name": "业务查询返回超大结果集",
+      "supporting_obs": [
+        "OB-032",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过 `gsql -d postgres -c \"SELECT query, state, client_addr FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend';\"` 检查活跃会话，未发现执行 `SELECT * FROM large_table` 这类返回大量数据的查询。同时，监控显示应用服务器与数据库之间的网络流量正常，而主备节点间的网络流量异常高，说明带宽占用主要发生在主备同步链路上，而非业务查询链路。"
+    }
+  ],
+  "narrative": {
+    "title": "主备复制延迟飙升：WAL激增与网络丢包的叠加效应",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "hot_standby",
+        "max_wal_senders": "8",
+        "autovacuum": "off",
+        "checkpoint_timeout": "5min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：主备集群间复制延迟持续升高，已超过30分钟，且延迟曲线呈上升趋势。告警级别为严重。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查复制状态和网络基础状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, state, sent_location, write_location, flush_location, replay_location, sync_state FROM pg_stat_replication;\"",
+          "ping -c 10 standby_ip",
+          "sar -n DEV 1 5"
+        ],
+        "findings": "1. 主备复制状态显示 `state` 在 `streaming` 和 `catchup` 间频繁切换，`sent_lsn` 与 `replay_lsn` 差距巨大且持续扩大。2. 主备间网络基础延迟正常（<1ms），但 `sar` 显示主备间网卡（eth0）的 `rxkB/s` 和 `txkB/s` 均接近千兆网卡上限（约115MB/s），利用率超过95%。",
+        "observed_obs": [
+          "OB-034",
+          "OB-032"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01",
+          "C5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-01 (无数据迁移进程)",
+          "C5-RC-03 (无返回大结果集的业务查询)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+20m",
+        "description": "排除常见带宽占用原因后，深入分析WAL生成和网络质量。检查WAL目录、数据库内部统计和网络丢包情况。",
+        "commands_run": [
+          "du -sh /gaussdb/data/db1/pg_xlog/",
+          "gsql -d postgres -c \"SELECT checkpoints_timed, checkpoints_req, buffers_checkpoint, buffers_clean FROM pg_stat_bgwriter;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, round(n_dead_tup::float/(n_live_tup+n_dead_tup),3) as dead_ratio FROM pg_stat_user_tables WHERE n_live_tup > 10000 ORDER BY dead_ratio DESC LIMIT 5;\"",
+          "ifconfig eth0 | grep -E '(dropped|errors)'",
+          "mtr --report -c 10 standby_ip"
+        ],
+        "findings": "1. WAL目录大小异常，达到200GB，远超平时水平。2. `checkpoints_req`（请求的检查点）数量近期急剧增加。3. 核心业务表的死元组比例高达45%。4. 主库网卡有大量发送丢包（`tx dropped`）。5. `mtr` 报告显示主备路径上有约2%的丢包率。",
+        "observed_obs": [
+          "OB-025",
+          "OB-021",
+          "OB-007",
+          "OB-033"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-03",
+          "C5-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-04 (网络设备配置近期未变更，且其他业务网络正常)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "将死元组、WAL增长、网络丢包和复制延迟关联起来，并检查autovacuum配置，确认根本原因链。",
+        "commands_run": [
+          "gsql -d postgres -c \"SHOW autovacuum;\"",
+          "gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'autovacuum worker';\"",
+          "tail -n 50 /gaussdb/data/db1/pg_log/postgresql-*.log | grep -i 'sender'"
+        ],
+        "findings": "1. `autovacuum` 参数被设置为 `off`。2. `pg_stat_activity` 中无autovacuum工作进程。3. 数据库日志中频繁出现 `WAL sender process (PID XXXX) was terminated by signal: Broken pipe` 和 `could not receive data from client: Connection reset by peer` 错误。",
+        "confirmed_rc": "B1-RC-03, C5-RC-02",
+        "evidence": "根本原因链确认：`autovacuum=off` (B1-RC-03) → 死元比例超高 (OB-007) → checkpoint频繁 (OB-021) → WAL量激增 (OB-025) → 主备同步数据量突增 (C5-RC-02) → 网络带宽打满 (OB-032) → 网络丢包 (OB-033) → WAL sender频繁断开 (OB-035) → 主备复制延迟持续升高 (OB-034)。两个根因（B1-RC-03和C5-RC-02）汇聚导致最终表象。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时和长期措施解决当前故障并防止复发。",
+        "actions_taken": [
+          "1. 【临时】在业务低峰期，手动对死元组比例最高的表执行 `VACUUM ANALYZE <table_name>;`，快速减少死元组。",
+          "2. 【临时】联系网络团队，检查并修复主备间网络链路的丢包问题（更换故障网线/光模块）。",
+          "3. 【长期】修改数据库参数：`gs_guc reload -D /gaussdb/data/db1 -c \"autovacuum=on\" -c \"autovacuum_max_workers=5\" -c \"autovacuum_vacuum_cost_limit=2000\"`，并设置合理的 `autovacuum_vacuum_scale_factor`。",
+          "4. 【长期】将主备网络链路升级为万兆，并部署网络质量监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

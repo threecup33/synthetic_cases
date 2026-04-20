@@ -1,0 +1,181 @@
+{
+  "case_id": "A6-RC-03_EP-CPU_L3",
+  "rc_node": {
+    "id": "A6-RC-03",
+    "canonical_name": "内核bug致进程卡在系统调用"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-03",
+        "type": "RC",
+        "canonical_name": "内核bug致进程卡在系统调用",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-047",
+        "type": "OB",
+        "canonical_name": "strace显示进程卡在系统调用",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-03",
+        "to": "OB-047",
+        "mechanism": "数据库内核在处理特定类型的WAL日志回放时，由于一个罕见的竞态条件，导致备DN的WAL回放进程（walsender或startup进程）在尝试获取一个内部锁时，错误地进入了一个无限等待状态，卡在了`futex`或`semop`等系统调用上，无法被唤醒。"
+      },
+      {
+        "from": "OB-047",
+        "to": "OB-005",
+        "mechanism": "卡在系统调用的WAL回放进程无法处理后续的WAL日志，导致备DN上的数据回放停滞。所有依赖该备DN读取最新数据的查询（例如，在分布式架构中，CN需要从该DN读取数据）都会被阻塞，在`pg_stat_activity`中显示为长时间running但无任何进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-014",
+        "mechanism": "大量被阻塞的查询长时间占用数据库连接和线程池中的工作线程，导致新的客户端连接请求无法立即获得处理线程，只能在线程池队列中等待，造成队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-015",
+        "mechanism": "由于积压的请求持续存在，线程池调度器会尝试分配所有可用的工作线程来处理这些请求，导致活跃线程数迅速达到`thread_pool_attr`中配置的`thread_num`上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-016",
+        "mechanism": "达到上限的活跃线程全部处于繁忙状态（要么在处理被阻塞的查询，要么在尝试处理新请求），持续进行上下文切换和无效的CPU轮询（例如，等待被hang住的DN响应），导致整个数据库节点的用户态CPU使用率持续飙升至90%以上。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A6-RC-02",
+      "wrong_rc_name": "长事务未提交持续占用资源",
+      "supporting_obs": [
+        "OB-005",
+        "OB-014",
+        "OB-015"
+      ],
+      "refutation_evidence": "DBA通过`gsql`连接到数据库，执行`SELECT pid, query_start, state, query FROM dbe_perf.session_stat WHERE state = 'active' ORDER BY query_start;`，发现大量`running`状态的查询，其`query_start`时间非常接近，并非由某个极早开始的长事务引起。进一步查询`pg_stat_activity`中的`backend_xid`和`backend_xmin`，未发现持有大量事务ID的会话。同时，检查`dbe_perf.transaction`视图，未发现异常长的事务。因此排除了长事务阻塞的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "备DN WAL回放进程因内核bug卡住致CN节点CPU饱和",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_attr": "thread_num=64, group_num=2",
+        "wal_receiver_timeout": "60s",
+        "recovery_min_apply_delay": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示业务接入层（CN节点）的CPU使用率持续超过95%，告警持续10分钟未恢复。同时，业务侧反馈部分查询超时。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录告警的CN节点，使用`top`命令确认CPU使用率确实很高，且主要是`gaussdb`进程占用。通过`gsql`连接CN，检查当前活动会话。",
+        "commands_run": [
+          "top -c -p `pidof gaussdb`",
+          "gsql -d postgres -p 25308 -c \"SELECT count(*), state FROM dbe_perf.session_stat GROUP BY state;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT pid, query_start, state, query, waiting FROM dbe_perf.session_stat WHERE state = 'active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT datid, pid, application_name, client_addr, state, query FROM pg_stat_activity WHERE state = 'active' AND query NOT LIKE '%pg_stat_activity%';\""
+        ],
+        "findings": "发现大量（超过50个）会话状态为`active`，且`query_start`时间集中在告警开始前后，查询语句多为业务SQL，`waiting`字段为`f`（未在等锁）。这些查询看起来都在运行但无结果返回。线程池监控显示队列深度很高。",
+        "observed_obs": [
+          "OB-005",
+          "OB-014",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "A6-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A6-RC-02 (证据见red_herrings部分)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "排除长事务后，怀疑是底层DN节点异常。使用`cm_ctl`检查集群状态，并登录疑似有问题的DN节点进行检查。发现其中一个备DN状态异常。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h <problem_dn_ip> -p 40000 -d postgres -c \"SELECT pid, usename, application_name, client_addr, state, query FROM pg_stat_activity WHERE backend_type = 'walsender' OR backend_type = 'startup';\"",
+          "ssh <problem_dn_host> \"ps aux | grep gaussdb | grep -v grep\"",
+          "ssh <problem_dn_host> \"strace -p <walsender_pid> -f -T -tt -o /tmp/strace_walsender.log\""
+        ],
+        "findings": "`cm_ctl`显示集群状态正常，但一个备DN的同步状态`sync_state`从`Sync`变成了`Potential`。登录该备DN，发现其WAL回放进程（一个`startup`进程）的CPU使用率为0%，但进程未退出。对该进程执行`strace`，输出显示其持续卡在`futex(..., FUTEX_WAIT, ...)`系统调用上，没有任何进展。",
+        "observed_obs": [
+          "OB-047"
+        ],
+        "hypotheses_considered": [],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "结合`strace`结果和数据库日志，确认根因。检查该备DN的`pg_log`目录下的日志，发现在告警时间点附近，有关于WAL回放的内部警告信息。",
+        "confirmed_rc": "A6-RC-03",
+        "evidence": "1. 进程状态：备DN的WAL回放进程（PID: XXXX）`ps`显示状态为`S`（睡眠），CPU为0，`strace`显示其卡在`futex`系统调用，符合进程Hang特征。\n2. 排除其他原因：该进程非I/O等待（`iostat`显示磁盘空闲），非锁等待（`pg_locks`无相关锁冲突），也非资源限制。\n3. 关联时间线：该进程Hang的时间点与主DN一次批量数据加载作业的提交时间完全吻合，该作业产生了大量WAL。\n4. 版本已知问题：查阅openGauss 5.0.0的已知问题列表，发现一个类似的、在特定并发和WAL序列下可能触发内核锁管理模块死锁的bug（Patch ID: XXXXX）。综合以上，确认为内核bug导致进程卡在系统调用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是内核bug，短期采用重启恢复服务，长期需要升级补丁。",
+        "actions_taken": [
+          "1. 在业务低峰期，使用`cm_ctl switchover -n <node_id>`触发主备切换，将故障备DN切换为备机，原主DN继续提供服务。切换后，CN节点CPU使用率迅速下降至正常水平。",
+          "2. 对故障的DN节点（现在是新备DN）执行重启：`cm_ctl restart -n <node_id> -D <data_path>`。重启后，该DN恢复正常同步状态。",
+          "3. 从官方渠道获取针对该内核bug的补丁，并安排在下一个维护窗口对所有DN节点进行滚动升级。",
+          "4. 临时调整监控，增加对DN节点WAL回放进程状态的监控，以及`strace`卡住系统调用的检测。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

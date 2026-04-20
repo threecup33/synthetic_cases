@@ -1,0 +1,139 @@
+{
+  "case_id": "A2-RC-02_EP-QRY_L2",
+  "rc_node": {
+    "id": "A2-RC-02",
+    "canonical_name": "少数派DN磁盘故障"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A2-RC-02",
+        "type": "RC",
+        "canonical_name": "少数派DN磁盘故障",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A2-RC-02",
+        "to": "OB-056",
+        "mechanism": "DN所在节点的磁盘发生物理故障（如坏道），导致数据库进程无法正常读写数据文件或WAL日志，进程因I/O错误而崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理组件（CM）通过心跳机制监控DN进程状态。当DN进程异常退出后，CM无法收到该DN的心跳响应，连续超时后，CM判定该DN节点下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-004",
+        "mechanism": "在分布式架构下，部分数据分片（Shard）存储在故障的DN上。当CM将该DN标记为下线后，集群进入降级运行状态。查询请求路由到包含该故障DN分片的CN时，CN无法连接到该DN，导致查询失败或需要重试，整体响应时间显著升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群因单DN磁盘故障导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统触发大量应用超时告警，用户投诉核心交易页面加载缓慢。DBA通过监控大盘发现，数据库集群的平均查询响应时间（P99）从正常的50ms飙升至5秒以上。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录到协调节点（CN），使用gsql连接数据库，检查当前活动会话和慢查询。发现大量查询状态为‘active’，但执行时间远超平时。进一步检查集群状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT datname, usename, application_name, state, query_start, now()-query_start as duration, query FROM dbe_perf.session_statistics WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "cm_ctl query -Cvd",
+          "gsql -d postgres -c \"SELECT node_name, node_type, node_host, node_port, state FROM pgxc_node;\""
+        ],
+        "findings": "1. 慢查询日志显示，超时的查询都涉及同一个业务表‘t_order’。2. cm_ctl查询显示，集群状态为‘Degraded’，DN3节点状态为‘Down’。3. pgxc_node视图中，DN3的状态为‘d’。",
+        "observed_obs": [
+          "OB-040",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-02",
+          "A2-RC-03",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-03 (少数派DN网络中断)：通过SSH登录DN3所在物理机成功，网络连通性测试正常，排除网络问题。",
+          "A4-RC-03 (CN与DN连接中断)：检查CN日志，发现与DN3的连接失败错误，但这是DN3下线后的结果，而非原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录到DN3所在服务器，尝试手动启动DN进程，并检查操作系统日志。",
+        "commands_run": [
+          "ssh dn3_host \"tail -100 /var/log/messages\"",
+          "ssh dn3_host \"cd /gaussdb/data/dn1; gs_ctl start -D .\"",
+          "ssh dn3_host \"dmesg | tail -50\""
+        ],
+        "confirmed_rc": "A2-RC-02",
+        "evidence": "1. 操作系统日志（/var/log/messages）显示大量磁盘I/O错误和S.M.A.R.T.告警，指向存储设备/dev/sdb。2. 手动启动DN进程失败，日志报错‘could not open file ‘base/16384/12345’: Input/output error’。3. dmesg输出确认了底层块设备的I/O故障。结合CM之前检测到DN3下线（OB-040），确认根因为DN3所在服务器的磁盘硬件故障。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是少数派DN故障，集群处于降级状态但核心业务仍可运行。立即启动应急预案。",
+        "actions_taken": [
+          "1. 联系基础设施团队，对故障服务器进行硬件隔离和磁盘更换。",
+          "2. 在CM管理界面上，将故障的DN3节点标记为‘不可用’，防止自动恢复尝试干扰。",
+          "3. 根据备份策略，使用gs_basebackup从健康的同AZ备DN重建一个新的DN实例到备用服务器。",
+          "4. 使用cm_ctl工具将新重建的DN节点加入集群，并等待数据同步完成。",
+          "5. 数据同步完成后，切换业务流量，恢复集群全容量状态。",
+          "6. 复盘并建议增强磁盘硬件监控和预警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

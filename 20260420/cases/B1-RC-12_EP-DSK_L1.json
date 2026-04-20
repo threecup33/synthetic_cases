@@ -1,0 +1,120 @@
+{
+  "case_id": "B1-RC-12_EP-DSK_L1",
+  "rc_node": {
+    "id": "B1-RC-12",
+    "canonical_name": "Hint或Plan guide失效"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-12",
+        "type": "RC",
+        "canonical_name": "Hint或Plan guide失效",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-12",
+        "to": "OB-002",
+        "mechanism": "由于Hint失效，优化器未能使用正确的索引，而是选择了错误的执行计划，导致一个高并发报表查询需要进行大规模排序和Hash连接，超出了work_mem配置，从而在磁盘上生成了大量临时文件（temp files）。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-024",
+        "mechanism": "大量并发查询持续生成临时文件，这些文件堆积在数据库临时目录（如`$GAUSSLOG/pg_tmp`或`$GAUSSDATA/base/pgsql_tmp`）下，快速消耗磁盘空间，最终触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "Hint失效导致报表查询生成海量临时文件，引发磁盘空间告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "temp_file_limit": "-1",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（CN）的`/data`分区磁盘使用率超过90%阈值，且仍在持续增长。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录告警节点，首先检查数据库数据目录大小，发现`pg_database_size`并未显著增长。转而检查系统临时目录和数据库临时文件目录。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh $GAUSSDATA/*",
+          "du -sh $GAUSSLOG/pg_tmp/*",
+          "gsql -d postgres -c \"SELECT datname, pg_database_size(datname) FROM pg_database ORDER BY 2 DESC;\""
+        ],
+        "findings": "`/data`分区使用率已达92%。数据库数据目录大小稳定，但`$GAUSSLOG/pg_tmp`目录占用超过200GB，且内部有大量以`pgsql_tmp`开头的文件。",
+        "observed_obs": [
+          "OB-026"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "C3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表/索引膨胀）：`pg_database_size`查询显示数据库总大小未突增，排除此原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "定位到临时文件问题后，DBA查询`dbe_perf.session_stat_activity`视图，发现大量活跃会话正在执行同一个复杂的报表SQL，状态为`active`。进一步分析该SQL的执行计划。",
+        "confirmed_rc": "B1-RC-12",
+        "evidence": "1. 通过`gsql`执行`EXPLAIN (ANALYZE, BUFFERS) ...`分析问题SQL，发现其执行计划未使用开发人员指定的`/*+ indexscan(tbl idx_col) */` Hint，而是选择了全表扫描后进行排序和Hash连接。\n2. 检查`pg_hint_plan`扩展状态（如启用）及Hint语法，确认Hint本身书写正确。\n3. 对比关闭优化器特定开关（如`enable_seqscan`）前后的执行计划，确认优化器因统计信息更新后对选择度估算变化，导致其认为忽略Hint、选择新计划成本更低，从而造成Hint失效。\n4. 大量并发执行此低效计划，每个会话都因排序和Hash超出`work_mem`而生成数百MB的临时文件，导致磁盘空间被快速占满。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时清理磁盘空间并修复SQL执行计划。",
+        "actions_taken": [
+          "1. 紧急联系业务方，暂时停止报表任务。",
+          "2. 手动清理`$GAUSSLOG/pg_tmp`目录下的历史临时文件（确认无活跃进程在使用后）。",
+          "3. 与开发人员确认业务逻辑，使用`pg_hint_plan`创建更稳固的Plan Guide（Outline）来固定该SQL的执行计划，强制使用索引扫描。",
+          "4. 在测试环境验证新Plan Guide的有效性后，在生产环境部署。",
+          "5. 考虑优化`work_mem`参数或对SQL进行业务逻辑拆分，减少单次操作的数据量。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

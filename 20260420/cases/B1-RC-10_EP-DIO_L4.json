@@ -1,0 +1,204 @@
+{
+  "case_id": "B1-RC-10_EP-DIO_L4",
+  "rc_node": {
+    "id": "B1-RC-10",
+    "canonical_name": "连接数过高致资源争抢"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "C1-RC-01",
+        "type": "RC",
+        "canonical_name": "大量并发全表扫描",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用端连接池配置过大，导致短时间内建立大量数据库连接并发执行查询，pg_stat_activity视图显示大量active状态会话。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-015",
+        "mechanism": "并发活跃查询数量超过了数据库线程池（thread pool）配置的最大工作线程数，导致新请求进入队列等待，活跃线程数达到max_connections或thread_pool_worker_limit上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "大量查询在队列中等待可用线程，即使获得线程的查询也因CPU和I/O资源争抢而执行缓慢，整体查询响应时间显著升高。"
+      },
+      {
+        "from": "C1-RC-01",
+        "to": "OB-001",
+        "mechanism": "由于应用查询模式或缺少索引，大量并发查询执行了全表扫描操作。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-016",
+        "mechanism": "全表扫描是CPU密集型操作，大量并发全表扫描导致数据库进程CPU使用率持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-031",
+        "mechanism": "高CPU使用率导致处理I/O请求的系统调用（如read/write）延迟增加，同时大量全表扫描产生密集的物理读I/O请求，两者叠加使得存储设备的平均读写延迟（await）显著上升。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-031",
+        "mechanism": "查询响应时间升高部分原因是I/O等待，而I/O等待本身又因为大量并发查询对共享存储的随机访问而加剧了延迟，形成正反馈。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-028",
+        "mechanism": "存储读写延迟的持续高位，在操作系统层面（如iostat）直接体现为磁盘I/O等待时间（await）持续偏高，这是用户可观测到的最终表象。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA使用gsql连接数据库，对慢查询中涉及的表执行`\\d+ table_name`检查索引，并使用`EXPLAIN (ANALYZE, BUFFERS) SELECT ...`分析具体语句。发现相关查询已存在合适的B-tree索引，且执行计划在非高峰时段能正确使用索引。问题出现时，`dbe_perf.statement`视图显示相同的SQL在高峰时选择了全表扫描，原因是高并发下优化器出于成本考虑选择了并行全表扫描，而非索引扫描。"
+    },
+    {
+      "wrong_rc_id": "B1-RC-02",
+      "wrong_rc_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+      "supporting_obs": [
+        "OB-001",
+        "OB-003"
+      ],
+      "refutation_evidence": "DBA检查`postgresql.conf`，确认`autovacuum`和`autoanalyze`均为开启状态。查询`pg_catalog.pg_stat_all_tables`，相关表的`last_analyze`和`last_autoanalyze`时间均在最近几小时内。进一步检查`dbe_perf.statement`中历史执行计划，未发现同一SQL的执行计划在近期发生突变（Plan Hash稳定）。统计信息是最新的，排除了因统计信息滞后导致优化器误选全表扫描的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发连接与全表扫描叠加导致磁盘I/O等待激增",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "thread_pool_worker_limit": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库主节点磁盘（数据盘）的I/O等待时间（await）持续超过200ms，阈值告警为50ms。同时，业务侧反馈多个应用接口响应超时。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录数据库主节点，首先使用iostat确认I/O await指标，并检查数据库当前状态。",
+        "commands_run": [
+          "iostat -x 1 5",
+          "gsql -p 5432 -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\""
+        ],
+        "findings": "iostat显示数据盘await持续在150-300ms，%util接近100%。gsql查询显示active状态的会话数高达800+，远超平时水平（约100）。",
+        "observed_obs": [
+          "OB-028",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (通过检查索引和分析执行计划排除)",
+          "B1-RC-02 (通过检查autoanalyze状态和统计信息时效性排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析高并发下的资源使用情况和查询模式。",
+        "confirmed_rc": "B1-RC-10, C1-RC-01",
+        "evidence": "1. 连接数过高：查询`SELECT count(*) FROM pg_stat_activity WHERE state='active';`结果持续在800以上，接近`max_connections`的16%。`dbe_perf.thread_wait_status`显示大量线程状态为`thread pool wait`，证明线程池资源饱和(OB-015)。\n2. 大量全表扫描：查询`SELECT query, seq_scan FROM dbe_perf.statement ORDER BY seq_scan DESC LIMIT 10;`发现几个高频查询的seq_scan计数在短时间内暴增(OB-001)。结合`top`命令，数据库进程`gaussdb`的CPU使用率超过95%(OB-016)。\n3. 因果汇聚：高连接数导致大量查询并发执行(OB-018 -> OB-015 -> OB-004)，其中许多查询执行全表扫描(C1-RC-01 -> OB-001 -> OB-016)。CPU高负载和大量物理I/O请求共同推高了存储延迟(OB-016/OB-004 -> OB-031)，最终表现为磁盘I/O等待率高(OB-028)。根本原因是应用发布后，新功能导致连接池配置被误调大，且该功能触发了一批未充分优化的全表扫描查询。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和长期优化相结合的措施。",
+        "actions_taken": [
+          "1. 紧急措施：通过应用侧动态降级，临时缩小连接池大小至正常水平。通过gsql在数据库端对识别出的几个最耗资源的全表扫描查询使用`pg_catalog.set_parameter('statement_mem_limit', '1MB')`进行单语句内存限制，并kill部分最老的活跃会话。",
+          "2. 优化措施：指导开发团队优化问题查询，对关键表增加覆盖索引或优化查询条件。调整应用连接池配置，并设置连接泄漏检测。",
+          "3. 配置调整：评估并适当调整`thread_pool_worker_limit`，并考虑对特定业务用户设置`max_user_connections`限制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

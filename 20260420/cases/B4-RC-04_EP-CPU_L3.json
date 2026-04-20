@@ -1,0 +1,162 @@
+{
+  "case_id": "B4-RC-04_EP-CPU_L3",
+  "rc_node": {
+    "id": "B4-RC-04",
+    "canonical_name": "连接数超过线程池容量"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-04",
+        "type": "RC",
+        "canonical_name": "连接数超过线程池容量",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-04",
+        "to": "OB-014",
+        "mechanism": "应用连接数超过线程池最大线程数，新连接请求无法立即分配到工作线程，只能在队列中等待。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-015",
+        "mechanism": "线程池所有工作线程均被已建立的连接占用，处理活跃查询，导致活跃线程数持续处于配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "新查询请求在队列中等待可用线程，导致查询响应时间（RT）从应用端观察显著升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-017",
+        "mechanism": "大量查询请求积压在队列中，形成大量可运行但等待CPU调度的进程/线程，导致系统load average飙升。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-016",
+        "mechanism": "高负载（load average）意味着大量进程/线程竞争CPU资源，导致CPU在用户态和内核态频繁切换，CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-014",
+        "OB-015"
+      ],
+      "refutation_evidence": "检查线程池配置 `thread_pool_attr` 为 `'16,2,(cpubind:0-3)'`，即16个工作线程，与当前业务负载历史基线匹配。通过 `dbe_perf.thread_wait_status` 视图观察，积压的请求均为简单查询，单个线程处理时间正常，并非因线程处理能力不足导致，而是连接数本身超过了16个。"
+    }
+  ],
+  "narrative": {
+    "title": "应用连接池配置错误导致线程池队列积压与CPU饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_attr": "'16,2,(cpubind:0-3)'",
+        "max_connections": "500"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续10分钟。同时，业务侧反馈部分查询响应变慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主节点，首先使用top命令确认CPU使用率确实很高，且load average（4核CPU）达到15以上。通过gsql连接数据库，检查当前活动会话和线程池状态。",
+        "commands_run": [
+          "top -c -u omm",
+          "gsql -p 5432 -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -p 5432 -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status;\"",
+          "gsql -p 5432 -d postgres -c \"SHOW thread_pool_attr;\""
+        ],
+        "findings": "1. OS层面load average为16.5（4核）。2. `pg_stat_activity`显示有超过30个active状态的会话。3. `dbe_perf.thread_wait_status`显示大量会话状态为‘thread pool queue wait’。4. 线程池配置为16个工作线程。初步怀疑线程池配置不足（B4-RC-01）。",
+        "observed_obs": [
+          "OB-017",
+          "OB-018",
+          "OB-014",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01 - 通过分析`dbe_perf.thread_wait_status`中等待队列里会话的`wait_status`和关联查询，发现这些查询本身执行计划正常，单次执行耗时在10ms以内。问题在于同时活跃的会话数（>30）远超线程池工作线程数（16），导致队列积压。这指向连接数超限，而非线程池大小本身配置不足。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步排查应用连接配置。与应用团队沟通并检查其连接池配置，发现其应用服务器扩容后，连接池最大连接数配置未调整，导致总连接数峰值超过数据库线程池工作线程数。",
+        "confirmed_rc": "B4-RC-04",
+        "evidence": "1. 查询 `SELECT count(*) FROM pg_stat_activity WHERE backend_type='client backend';` 结果持续在35-40之间，超过线程池工作线程数16。2. 应用日志显示其连接池配置的`maxPoolSize`为20（单台），共3台应用服务器，理论最大连接数60，远超数据库线程池容量。3. 在业务低峰期，将应用连接数强制限制在16以下后，CPU使用率和load average立即恢复正常，队列积压（OB-014）消失。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调应用团队调整连接池配置，并评估数据库线程池配置是否需要联动调整。",
+        "actions_taken": [
+          "1. 要求应用团队立即将每台应用服务器的数据库连接池最大大小（maxPoolSize）从20下调至6，确保总连接数峰值（18）略高于线程池工作线程数（16），预留少量缓冲。",
+          "2. 建议应用优化查询，减少长连接持有时间，考虑使用连接池空闲超时机制。",
+          "3. 监控调整后的线程池队列等待情况，评估是否需要适当增加`thread_pool_attr`中的工作线程数，但需注意CPU核心数限制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

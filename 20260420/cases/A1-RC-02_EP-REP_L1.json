@@ -1,0 +1,120 @@
+{
+  "case_id": "A1-RC-02_EP-REP_L1",
+  "rc_node": {
+    "id": "A1-RC-02",
+    "canonical_name": "网络分区致多数派DN失联"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-02",
+        "type": "RC",
+        "canonical_name": "网络分区致多数派DN失联",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-02",
+        "to": "OB-039",
+        "mechanism": "数据中心核心交换机发生故障，导致部署在不同机柜的多数派DN节点（例如3个DN中的2个）与主DN之间的网络链路中断。CM（Cluster Manager）无法通过心跳检测到这些DN，连续报告心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-034",
+        "mechanism": "由于多数派DN失联，集群无法满足多数派存活的要求，CM判定集群进入不可用状态并停止主DN对外服务。主DN的WAL sender进程因无法与多数派备DN建立或维持连接而停止发送WAL，导致主备复制链路中断，从监控视角看复制延迟持续增长至无穷大。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "核心交换机故障导致GaussDB分布式集群多数派DN失联与复制中断",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "replconninfo1": "localhost=192.168.1.10 localport=5433 remotehost=192.168.1.11 remoteport=5433",
+        "replconninfo2": "localhost=192.168.1.10 localport=5433 remotehost=192.168.1.12 remoteport=5433",
+        "enable_ssl": "off"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控平台告警，显示生产环境GaussDB集群的主备复制延迟（sent_lsn与replay_lsn差值）持续升高，且增长曲线陡峭，已超过10GB。同时，应用侧开始报告数据库连接超时错误。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过gsql连接主CN，查询复制状态和集群状态。发现无法连接。尝试使用cm_ctl工具查询集群状态。",
+        "commands_run": [
+          "gsql -h 192.168.1.10 -p 5432 -d postgres -c \"SELECT * FROM pg_stat_replication;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "gsql命令连接超时失败。cm_ctl命令返回集群状态为“Unavailable”，并显示DN1（主）状态为“Primary”，但DN2和DN3的状态为“Unknown”，且最后的心跳时间已过去数分钟。",
+        "observed_obs": [
+          "OB-039",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-03",
+          "A1-RC-04",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03：登录DN2、DN3所在服务器，检查磁盘SMART状态和dmesg日志，未发现硬件错误或坏块报告。",
+          "A1-RC-04：尝试在DN2、DN3本地启动gsql连接其本地实例（绕过CM），连接成功且简单查询可执行，初步排除数据文件损坏导致进程崩溃。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "排除存储和进程问题后，重点排查网络。从主DN所在服务器向失联的备DN发起网络诊断。同时联系基础设施团队确认网络设备状态。",
+        "confirmed_rc": "A1-RC-02",
+        "evidence": "1. 在主DN服务器执行 `ping -c 5 192.168.1.11` (DN2) 和 `ping -c 5 192.168.1.12` (DN3) 均100%丢包。\n2. 执行 `traceroute 192.168.1.11` 显示在到达核心交换机下一跳后中断。\n3. 基础设施团队确认，连接DN2、DN3所在机柜的核心交换机模块发生故障，导致这两个网段与其他网段隔离，形成网络分区。这直接导致主DN与这两个备DN之间的心跳和复制连接中断，符合多数派（3个DN中的2个）失联的条件。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络基础设施，恢复集群服务。",
+        "actions_taken": [
+          "1. 配合网络团队修复核心交换机故障模块。",
+          "2. 网络恢复后，观察cm_ctl query显示DN2、DN3状态逐渐从‘Unknown’变为‘Standby’，心跳恢复。",
+          "3. 集群状态自动从‘Unavailable’恢复为‘Normal’。主备复制延迟开始下降并最终归零。",
+          "4. 通知应用团队恢复业务访问。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

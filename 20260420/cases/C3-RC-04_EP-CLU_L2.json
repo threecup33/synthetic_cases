@@ -1,0 +1,136 @@
+{
+  "case_id": "C3-RC-04_EP-CLU_L2",
+  "rc_node": {
+    "id": "C3-RC-04",
+    "canonical_name": "备份文件未定期清理"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-04",
+        "type": "RC",
+        "canonical_name": "备份文件未定期清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-04",
+        "to": "OB-024",
+        "mechanism": "备份文件（物理备份、逻辑备份、WAL归档备份）未按策略清理，持续占用磁盘空间，导致数据盘使用率不断攀升直至超过告警阈值（如95%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-037",
+        "mechanism": "数据盘空间耗尽后，数据库进程尝试执行WAL归档命令（如cp, scp）时，因目标路径或临时路径无剩余空间，导致归档命令执行失败，返回非零退出码。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-041",
+        "mechanism": "在GaussDB主备模式下，WAL归档失败会阻塞主库的WAL日志回收。当未归档的WAL日志积累到`max_size_for_xlog_prune`（或类似机制）阈值时，主库为防止数据丢失，会主动停止服务，导致整个集群进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备份文件堆积致磁盘满，引发主库归档失败与集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/wal_archive/%f",
+        "max_size_for_xlog_prune": "64GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群状态告警，显示数据库主节点状态为“不可用”（Down）。通过gs_ctl query命令确认主库进程已停止，备库处于等待恢复状态，业务连接全部中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库服务器，首先检查数据库日志（`/gaussdb/data/pg_log/postgresql-*.log`）。发现大量`ERROR`日志，内容为“archive command failed with exit code 1”。随后日志中出现“WARNING: could not archive file... No space left on device”，紧接着是“FATAL: the xlog prune size exceeds the limit, database will be shutdown”。这表明归档失败最终导致了数据库关闭。",
+        "commands_run": [
+          "tail -100 /gaussdb/data/pg_log/postgresql-$(date +%Y-%m-%d).log",
+          "gs_ctl query -D /gaussdb/data"
+        ],
+        "findings": "数据库日志明确显示归档命令因“No space left on device”失败，并因此触发了数据库关闭。",
+        "observed_obs": [
+          "OB-037",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01：检查`pg_stat_archiver`视图，发现`last_failed_time`很近，但`last_archived_time`也很近，归档进程本身并未长期阻塞，是单次命令执行失败。",
+          "C3-RC-06：检查主备复制状态`select * from pg_stat_get_wal_senders();`，备库`replay_lsn`与主库`flush_lsn`几乎一致，复制延迟极小，排除因备库延迟导致WAL堆积。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "既然错误是磁盘空间不足，使用`df -h`命令检查备份目录所在磁盘。发现`/backup`分区使用率100%。进一步使用`du -sh /backup/*`和`ls -lht /backup/wal_archive/`排查，发现除了近期的WAL归档文件，还存在大量数月前的完整物理备份文件（由`gs_basebackup`生成）和逻辑备份文件（由`gs_dump`生成），这些文件均未被清理。检查备份策略文档，确认应有定期清理旧备份的脚本，但该脚本因crontab配置错误已停止运行超过三个月。",
+        "commands_run": [
+          "df -h /backup",
+          "du -sh /backup/*",
+          "ls -lht /backup/wal_archive/ | head -20",
+          "crontab -l | grep -i cleanup"
+        ],
+        "confirmed_rc": "C3-RC-04",
+        "evidence": "1. `/backup`分区使用率100%。2. 目录中存在大量历史备份文件，时间戳远超过保留策略（如超过30天）。3. 用于清理旧备份的cron任务不存在或已失效。这直接证明了根因是备份文件未定期清理，耗尽了磁盘空间。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理过期备份文件以释放空间，恢复数据库服务，并修复备份清理策略。",
+        "actions_taken": [
+          "紧急操作：手动删除`/backup`目录下超过保留期限的备份文件（如`find /backup -name \"*.tar\" -mtime +30 -delete`），确保磁盘使用率降至安全水位（如80%以下）。",
+          "启动数据库：使用`gs_ctl start -D /gaussdb/data -M primary`启动主库。",
+          "验证恢复：使用`gsql`连接数据库，执行简单查询验证服务正常；检查`pg_stat_archiver`视图确认归档恢复成功。",
+          "根本解决：修复crontab中的备份清理脚本配置，并添加磁盘空间监控告警，确保备份目录空间使用率超过85%时及时告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

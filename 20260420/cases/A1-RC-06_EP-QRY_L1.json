@@ -1,0 +1,122 @@
+{
+  "case_id": "A1-RC-06_EP-QRY_L1",
+  "rc_node": {
+    "id": "A1-RC-06",
+    "canonical_name": "shared_buffers与work_mem静态配置超物理内存上限"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-06",
+        "type": "RC",
+        "canonical_name": "shared_buffers与work_mem静态配置超物理内存上限",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-06",
+        "to": "OB-019",
+        "mechanism": "shared_buffers和work_mem配置值之和远超物理内存总量，导致数据库进程启动后，其常驻内存（RSS）迅速超过系统可用内存，触发Linux内核的OOM Killer机制，强制终止数据库进程以释放内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-004",
+        "mechanism": "OOM Killer强制终止了主DN进程，导致集群短暂失去主节点。虽然CM（Cluster Manager）会尝试触发备DN接管，但在接管完成前，客户端连接请求无法得到处理，表现为查询超时和响应时间急剧升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "静态内存配置超限致DN进程被OOM Killer杀死引发查询超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "64GB",
+        "work_mem": "1GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控告警显示，多个业务查询出现超时，平均响应时间从正常的几十毫秒飙升至数秒。DBA通过gsql连接数据库执行简单查询（如 SELECT 1;）也出现明显延迟。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先检查集群状态和数据库活动会话。发现主DN（node1）的gsql连接非常缓慢，但备DN（node2, node3）状态正常。通过CM工具检查集群状态，发现主DN状态异常。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h node1 -p 26000 -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\"",
+          "ssh node1 \"tail -100 /gaussdb/data/db1/pg_log/postgresql-*.log\""
+        ],
+        "findings": "1. cm_ctl显示集群状态为“Degraded”，主DN（node1）状态为“Down”。2. 尝试连接node1的gsql命令超时。3. 查看node1的数据库日志，发现关键信息：`LOG: server process (PID 12345) was terminated by signal 9: Killed` 以及内核日志中对应的OOM Killer记录 `oom-kill:constraint=CONSTRAINT_MEMCG ... killed process 12345 (gaussdb)`。",
+        "observed_obs": [
+          "OB-043",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-05",
+          "A1-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (DN工作负载内存突增超出上限): 排除。日志显示进程在启动后不久即被杀死，并非在业务高峰运行期间。检查系统监控，在进程被杀前，系统内存使用率已接近100%。",
+          "A1-RC-05 (DN进程内存泄漏累积): 排除。进程是全新启动后很快被杀死，没有长时间运行积累内存泄漏的条件。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录node1主机，检查系统内存和数据库内存配置。计算数据库进程的预期内存占用。",
+        "confirmed_rc": "A1-RC-06",
+        "evidence": "1. 主机物理内存为64GB。2. 检查postgresql.conf配置：`shared_buffers = 64GB`, `work_mem = 1GB`, `max_connections = 1000`。3. 估算静态内存需求：仅shared_buffers一项就试图独占全部物理内存（64GB）。work_mem是会话级参数，在最大连接数下可能申请高达1TB的内存，远超物理内存。这种配置导致gaussdb进程一启动，其常驻内存（RSS）就试图占用远超系统可用内存的空间，立即触发OOM Killer。"
+      },
+      {
+        "phase": "resolution",
+        "description": "调整数据库内存参数，重启DN进程，并验证集群恢复。",
+        "actions_taken": [
+          "在node1上修改postgresql.conf: `shared_buffers = 16GB` (约为物理内存的1/4), `work_mem = 64MB`。",
+          "使用`gs_ctl restart -D /gaussdb/data/db1`重启node1的DN进程。",
+          "通过`cm_ctl switchover -n node1`或等待CM自动将node1重新加入集群作为备库。",
+          "观察应用监控，确认查询响应时间恢复正常。",
+          "制定参数审核流程，避免静态内存配置超过物理内存的70%。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

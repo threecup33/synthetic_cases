@@ -1,0 +1,167 @@
+{
+  "case_id": "A1-RC-04_EP-QRY_L3",
+  "rc_node": {
+    "id": "A1-RC-04",
+    "canonical_name": "DN数据文件损坏"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-04",
+        "type": "RC",
+        "canonical_name": "DN数据文件损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-04",
+        "to": "OB-056",
+        "mechanism": "DN进程在尝试读取或写入损坏的数据文件时，遇到不可恢复的I/O错误或数据页校验失败，导致进程崩溃并异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳机制监控DN状态。当DN进程异常退出后，CM无法收到该DN的心跳响应，连续超时后，CM会检测并标记该DN为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式部署中，多数派DN下线导致集群无法满足数据一致性和可用性要求，CM将集群状态切换为不可用（Unavailable），拒绝所有读写请求。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-042",
+        "mechanism": "集群进入不可用状态后，CN节点（协调节点）会拒绝所有新的客户端连接请求，并断开现有连接，以保护数据一致性。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-004",
+        "mechanism": "客户端应用无法建立新的数据库连接，所有查询请求在连接阶段即失败或超时，从应用视角表现为查询响应时间急剧升高直至完全不可用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "通过检查DN进程退出前的系统日志（`/var/log/gaussdb/pg_log/dn_xxxx/postgresql-xxxx-xx-xx_xxxxxx.log`），未发现与内存不足（OOM）相关的内核日志或数据库的`Out of memory`错误。同时，检查操作系统监控历史，在DN崩溃前，节点的内存使用率并未达到峰值，且`/proc/meminfo`历史数据也未显示内存耗尽。排除了内存突增导致进程被OOM Killer终止的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因DN数据文件损坏导致集群不可用及查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_dcf": "on",
+        "replconninfo1": "localhost=192.168.1.11 localport=5433 localheartbeatport=5434 remotehost=192.168.1.12 remoteport=5433 remoteheartbeatport=5434",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警显示，核心交易服务的数据库查询响应时间（P99）从正常的50ms内飙升至5秒以上，随后大量请求超时。应用日志中频繁出现数据库连接失败的错误。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA尝试通过gsql连接数据库，发现连接被拒绝。立即登录到集群管理节点，使用cm_ctl工具检查集群状态。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "cm_ctl check",
+          "gsql -h 192.168.1.10 -p 5432 -U monitor -d postgres -c \"select * from pg_stat_activity;\""
+        ],
+        "findings": "`cm_ctl query`显示集群状态为`Unavailable`。`cm_ctl check`详细输出显示，DN实例`dn_6001`状态为`Down`，其他DN和CN状态正常。通过gsql连接CN失败，确认客户端连接被拒绝。",
+        "observed_obs": [
+          "OB-041",
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01 (通过检查系统内存监控和DN日志，未发现OOM证据)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "登录到运行`dn_6001`的物理节点，检查数据库进程和日志。发现gaussdb进程已不存在。检查数据库日志文件，发现关键错误信息。",
+        "commands_run": [
+          "ps aux | grep gaussdb",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-2024-*.log",
+          "dmesg | tail -20"
+        ],
+        "confirmed_rc": "A1-RC-04",
+        "evidence": "在DN日志中发现以下连续错误：`PANIC: invalid page in block 12345 of relation base/16384/54321`，随后进程终止。这表明数据库进程在访问特定数据文件（OID为54321的表或索引）的某个数据页时，遇到了页面头信息无效或校验和（checksum）错误，属于典型的数据文件损坏。操作系统dmesg中没有硬件I/O错误，初步排除存储硬件故障（A1-RC-03）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是单DN故障且集群已不可用，采取紧急恢复措施。",
+        "actions_taken": [
+          "1. 使用cm_ctl停止整个集群：`cm_ctl stop`。",
+          "2. 从最近的物理备份中，恢复损坏的DN（dn_6001）的数据目录。",
+          "3. 启动集群：`cm_ctl start`。",
+          "4. 验证集群状态和数据一致性。",
+          "5. 事后分析：调查数据文件损坏的原因（如：异常断电、文件系统bug、备份恢复过程中的错误等）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

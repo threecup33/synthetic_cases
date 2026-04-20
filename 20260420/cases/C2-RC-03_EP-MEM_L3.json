@@ -1,0 +1,165 @@
+{
+  "case_id": "C2-RC-03_EP-MEM_L3",
+  "rc_node": {
+    "id": "C2-RC-03",
+    "canonical_name": "长连接内存泄漏未释放"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-03",
+        "type": "RC",
+        "canonical_name": "长连接内存泄漏未释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-022",
+        "type": "OB",
+        "canonical_name": "进程other内存使用率高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-03",
+        "to": "OB-022",
+        "mechanism": "应用层长连接会话（如连接池）存在内存泄漏，导致数据库后端进程的私有内存（如palloc分配的内存）持续增长，无法被释放，表现为进程的‘other’内存使用率不断攀升。"
+      },
+      {
+        "from": "OB-022",
+        "to": "OB-020",
+        "mechanism": "多个数据库后端进程的私有内存持续增长，导致系统物理内存（RAM）被大量占用。当物理内存不足时，操作系统开始将不活跃的内存页交换（swap）到磁盘，以腾出物理内存空间，导致swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-028",
+        "mechanism": "频繁的内存页交换（swap in/out）产生了大量的磁盘I/O操作，这些I/O操作与正常的数据库读写I/O产生竞争，导致磁盘I/O队列变长，平均等待时间（await）持续升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "磁盘I/O等待时间升高，导致所有依赖磁盘I/O的数据库操作（如读取数据页、写入WAL日志）变慢，进而使得SQL查询的整体响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-019",
+        "mechanism": "系统内存持续被泄漏进程占用，swap已无法缓解压力。当系统物理内存和swap空间均接近耗尽时，内核的OOM Killer被触发，选择并杀死占用内存最多的进程（通常是泄漏最严重的数据库后端进程），以回收内存防止系统崩溃。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C2-RC-01",
+      "wrong_rc_name": "shared_buffers配置过高挤占OS cache",
+      "supporting_obs": [
+        "OB-020",
+        "OB-028"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，使用 `SHOW shared_buffers;` 命令查看，其值为 '16GB'。而服务器总物理内存为64GB，shared_buffers占比25%，符合GaussDB最佳实践（通常建议为总内存的25%-40%）。同时，查询 `dbe_perf.session_memory` 和 `dbe_perf.session_memory_detail` 视图，发现大量会话的‘used memory’和‘peak memory’持续增长，且与连接建立时间正相关，而shared_buffers是全局共享且大小固定的，不会导致单个进程内存持续增长。这排除了shared_buffers配置过高的问题。"
+    }
+  ],
+  "narrative": {
+    "title": "应用长连接内存泄漏导致主库OOM触发与查询性能劣化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "16GB",
+        "work_mem": "64MB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警：1）主库节点物理内存使用率超过95%；2）swap使用率在30分钟内从5%上升至60%；3）随后收到‘进程被OOM Killer终止’的告警，被杀的进程PID为 gaussdb 数据库主进程。同时，业务侧反馈部分查询响应时间显著变慢。",
+        "observed_obs": [
+          "OB-019",
+          "OB-020",
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "登录主库节点进行排查。首先检查系统内存概况，然后检查数据库配置和内存使用情况。",
+        "commands_run": [
+          "free -h",
+          "vmstat 2 5",
+          "gsql -d postgres -c \"SHOW shared_buffers;\"",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start DESC LIMIT 10;\""
+        ],
+        "findings": "1. `free -h` 显示内存几乎耗尽，swap持续写入。`vmstat` 显示si/so（swap in/out）持续非零，wa（I/O等待）指标高达50%。2. `SHOW shared_buffers` 结果为16GB。3. `pg_stat_activity` 显示大量长时间运行的查询，状态为‘active’。初步怀疑是shared_buffers过大或大量并发查询导致内存压力。",
+        "observed_obs": [
+          "OB-020",
+          "OB-028",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01 (shared_buffers配置过高挤占OS cache)：shared_buffers为16GB，在64GB总内存中占比合理，且是静态分配，不会动态增长导致swap持续上升。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "深入分析数据库进程级别的内存使用。重点排查是否存在内存泄漏。",
+        "confirmed_rc": "C2-RC-03",
+        "evidence": "1. 使用 `top` 命令按内存排序，发现多个 `gaussdb` 后端进程的 `RES` 内存远高于正常水平（数百MB至数GB），且 `SHR` 部分较小，说明是私有内存占用高。2. 通过 gsql 查询 GaussDB 内存视图：`SELECT * FROM dbe_perf.session_memory_detail WHERE sessid IN (SELECT pid FROM pg_stat_activity WHERE application_name = 'MyAppPool') ORDER BY totalsize DESC;`。发现来自应用连接池（'MyAppPool'）的会话，其 `used_memory` 和 `peak_memory` 异常高，且与连接持续时间（通过 `pg_stat_activity.backend_start` 计算）呈强正相关。一个已连接超过48小时的会话，其 `used_memory` 达到了1.2GB，而新建连接仅几十MB。3. 进一步分析应用日志，发现该版本的应用连接池在特定业务逻辑路径下，存在未正确释放查询中间结果内存的bug。这确认了根因是应用长连接存在内存泄漏，导致数据库后端进程私有内存持续增长，最终耗尽系统内存触发OOM。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复内存泄漏问题并重启受影响连接以释放内存。",
+        "actions_taken": [
+          "1. 协调应用团队，紧急修复连接池内存泄漏的代码缺陷。",
+          "2. 在业务低峰期，通过 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'MyAppPool' AND state = 'idle';` 谨慎终止泄漏严重的空闲长连接，快速回收内存。",
+          "3. 临时调整连接池配置，缩短连接最大存活时间（maxLifetime），强制定期重建连接以释放泄漏的内存。",
+          "4. 加强监控，对 `dbe_perf.session_memory` 中会话内存使用设置告警阈值，以便早期发现类似问题。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

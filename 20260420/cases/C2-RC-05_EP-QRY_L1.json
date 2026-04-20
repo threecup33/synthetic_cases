@@ -1,0 +1,121 @@
+{
+  "case_id": "C2-RC-05_EP-QRY_L1",
+  "rc_node": {
+    "id": "C2-RC-05",
+    "canonical_name": "大量并发hash join同时持有内存"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-05",
+        "type": "RC",
+        "canonical_name": "大量并发hash join同时持有内存",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-05",
+        "to": "OB-020",
+        "mechanism": "多个并发查询同时执行Hash Join操作，每个Hash Join根据其work_mem配置在内存中构建哈希表，导致总内存需求远超物理内存容量，触发操作系统大量使用swap交换空间。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-004",
+        "mechanism": "由于大量内存页被交换到磁盘，当查询需要访问这些数据时，会产生严重的磁盘I/O等待，导致查询执行时间从毫秒级骤增至秒级甚至分钟级，响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "并发报表查询触发内存交换导致响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "上午10点业务高峰时段，DBA收到应用监控告警，显示多个核心报表查询响应时间从平时的1-2秒飙升至30秒以上，大量用户操作超时。通过gsql连接到CN节点，查询dbe_perf.session_history发现大量活跃查询状态为‘active’，但执行时间远超历史基线。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先怀疑是锁等待或I/O瓶颈。检查锁信息，未发现大量阻塞。检查磁盘I/O，发现await指标在部分时段偏高，但并非持续。随后检查操作系统资源，发现一个关键现象。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT query, state, duration FROM dbe_perf.session_history WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted FROM pg_locks WHERE NOT granted;\"",
+          "iostat -x 1 5",
+          "free -h",
+          "vmstat 1 5"
+        ],
+        "findings": "1. 大量活跃查询的执行计划都包含Hash Join。2. 操作系统free命令显示可用内存极低，swap使用率从平时的1%快速上升到60%并持续增长。3. vmstat显示si（swap in）和so（swap out）活动频繁。",
+        "observed_obs": [
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-02",
+          "C4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-02：锁等待不是主要原因，pg_locks视图显示无大量未授予的锁。",
+          "C4-RC-01：磁盘I/O等待是结果而非原因，iostat显示await高发生在swap活动之后。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入分析具体查询的内存使用。通过系统视图检查当前会话的内存使用情况，并结合查询执行计划确认。",
+        "confirmed_rc": "C2-RC-05",
+        "evidence": "1. 执行 `gsql -d postgres -c \"SELECT pid, query_start, query, (pg_stat_get_backend_memory_contexts(pid)).* FROM pg_stat_activity WHERE state='active' AND query LIKE '%JOIN%';\"` 发现超过20个会话正在执行包含大表Hash Join的复杂报表查询。\n2. 通过 `EXPLAIN (ANALYZE, BUFFERS) ` 分析其中一个慢查询，显示其Hash Join节点预估需要构建超过50MB的哈希表。\n3. 计算并发内存消耗：20个查询 * 64MB (work_mem) = 1.28GB，这仅是work_mem部分，实际Hash表可能更大，加上shared_buffers和其他内存，总需求远超物理内存，直接导致操作系统启用swap。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时措施是终止部分消耗内存大的查询以快速恢复业务。长期方案是调整work_mem配置、优化查询、增加物理内存。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE state='active' AND query LIKE '%特定报表%' AND pid <> pg_backend_pid();` 终止部分并发报表查询，立即降低内存压力。",
+          "监控显示swap使用率下降，查询响应时间逐渐恢复正常。",
+          "后续优化：1. 将报表系统的work_mem从64MB调整为16MB，并设置语句级内存限制。2. 对频繁使用的报表查询，优化SQL或增加索引，引导优化器使用Merge Join或Nested Loop替代Hash Join。3. 规划业务错峰执行报表任务。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

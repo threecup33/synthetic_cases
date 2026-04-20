@@ -1,0 +1,136 @@
+{
+  "case_id": "A1-RC-07_EP-CLU_L2",
+  "rc_node": {
+    "id": "A1-RC-07",
+    "canonical_name": "文件系统损坏未完成fsck"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-07",
+        "type": "RC",
+        "canonical_name": "文件系统损坏未完成fsck",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-054",
+        "type": "OB",
+        "canonical_name": "DN启动时数据目录I/O错误",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-07",
+        "to": "OB-054",
+        "mechanism": "文件系统元数据损坏（如inode表、超级块）导致数据库进程在启动时尝试读取或写入数据目录（如pg_xlog, base目录）时，底层文件系统驱动返回I/O错误（如EIO），进程无法正常初始化数据文件句柄，启动失败。"
+      },
+      {
+        "from": "OB-054",
+        "to": "OB-040",
+        "mechanism": "DN进程因I/O错误启动失败后，CM（Cluster Manager）通过定期心跳检测（如gs_ctl query）发现该DN进程不存在或状态异常，连续多次心跳超时后，CM将该DN标记为下线状态，并更新集群状态视图。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式（一主两备）或多数派主备架构中，当超过半数的DN（本例中为2个）因相同原因被CM检测为下线时，集群无法满足数据一致性和高可用性所需的最小副本数要求，CM将集群整体状态置为不可用（Unavailable），拒绝所有读写请求以保护数据一致性。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "文件系统损坏导致多DN启动失败及集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "data_directory": "/gaussdb/data/dn1",
+        "enable_dcf": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。通过gsql连接任意CN节点均失败，返回“FATAL: The cluster is unavailable.”错误。CM管理界面显示集群状态为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录CM主节点，使用cm_ctl查询集群详细状态。发现DN1和DN2状态为“Down”，DN3状态为“Normal”。尝试在主机上手动启动故障的DN进程。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "gs_ctl start -D /gaussdb/data/dn1 -M standby",
+          "gs_ctl start -D /gaussdb/data/dn2 -M standby",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "tail -100 /gaussdb/data/dn2/pg_log/postgresql-*.log"
+        ],
+        "findings": "cm_ctl显示DN1和DN2状态异常。手动启动命令均失败。日志中显示大量类似“PANIC: could not open file \"/gaussdb/data/dn1/base/16384/12345\": Input/output error”和“FATAL: could not open relation mapping file \"global/pg_filenode.map\": Input/output error”的错误。错误集中在读取数据文件或目录时发生。DN3日志正常。",
+        "observed_obs": [
+          "OB-040",
+          "OB-054"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-03",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03（存储介质硬件故障）：检查两个故障DN所在主机的磁盘SMART信息（smartctl -a /dev/sdb），未报告任何关键错误或预警。同时，运行在同一物理磁盘上的其他非数据库服务文件访问正常，初步排除磁盘物理坏道。",
+          "A1-RC-04（DN数据文件损坏）：数据文件损坏通常具有随机性，且pg_verify_checksums工具可检测。但当前错误表现为对多个不同数据文件和元数据文件的广泛I/O错误，指向更底层的存储访问问题，而非个别文件损坏。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "由于错误信息指向底层文件系统I/O，且涉及两个独立DN实例（但共享存储或相同文件系统？），怀疑是文件系统层面问题。检查文件系统挂载点和状态。尝试对数据库数据目录执行简单的文件系统操作。",
+        "confirmed_rc": "A1-RC-07",
+        "evidence": "执行命令 `ls -la /gaussdb/data/dn1/global/` 时，命令卡住并最终返回“Input/output error”。执行 `dmesg | grep -i error` 发现内核日志中有大量关于文件系统（ext4）的错误：“EXT4-fs error (device sdb1): ext4_find_entry: reading directory #xxxxxx block”。确认两个故障DN的数据目录均位于同一个未正确修复的ext4文件系统分区（/dev/sdb1）上。该分区在之前一次异常断电后，文件系统损坏，但未执行fsck检查修复。数据库进程尝试访问损坏的元数据区域时触发持续I/O错误，导致DN无法启动。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 协调业务停机窗口。2. 从健康的DN3备份中恢复数据（需评估数据完整性）。3. 对损坏的文件系统分区进行卸载、fsck修复、重新挂载。4. 使用gs_basebackup从DN3重建DN1和DN2的数据目录。5. 启动DN1和DN2，并通过cm_ctl将集群恢复至正常状态。",
+        "actions_taken": [
+          "umount /gaussdb",
+          "fsck -y /dev/sdb1",
+          "mount /dev/sdb1 /gaussdb",
+          "gs_basebackup -D /gaussdb/data/dn1 -h <DN3_IP> -p <PORT> -U replica -M standby -v",
+          "gs_basebackup -D /gaussdb/data/dn2 -h <DN3_IP> -p <PORT> -U replica -M standby -v",
+          "cm_ctl start -n <node1_id>",
+          "cm_ctl start -n <node2_id>",
+          "cm_ctl query -Cvd"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

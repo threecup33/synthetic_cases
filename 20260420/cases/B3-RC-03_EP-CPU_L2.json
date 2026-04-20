@@ -1,0 +1,130 @@
+{
+  "case_id": "B3-RC-03_EP-CPU_L2",
+  "rc_node": {
+    "id": "B3-RC-03",
+    "canonical_name": "锁获取顺序不一致致死锁"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-03",
+        "type": "RC",
+        "canonical_name": "锁获取顺序不一致致死锁",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-03",
+        "to": "OB-011",
+        "mechanism": "两个或多个并发事务以不同的顺序请求同一组行锁，形成循环等待，数据库死锁检测器检测到后，会终止其中一个事务并记录死锁信息到日志。"
+      },
+      {
+        "from": "OB-011",
+        "to": "OB-004",
+        "mechanism": "死锁发生后，被选为牺牲品的事务被强制回滚，其关联的客户端应用通常会立即重试该事务。大量事务因死锁回滚和重试，导致相同业务逻辑被重复执行，整体查询响应时间显著升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-016",
+        "mechanism": "查询响应时间升高意味着单个查询处理时间变长，单位时间内需要处理的事务量（TPS）可能不变甚至因重试而增加，导致数据库进程（如gaussdb）持续处于高计算负载状态，CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "并发转账业务死锁引发CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "deadlock_timeout": "1s",
+        "max_connections": "500"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示数据库主节点CPU使用率持续在95%以上，持续时间超过10分钟。通过gsql连接数据库，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先排查是否有大量慢查询或全表扫描。使用gsql连接数据库，查询当前活跃会话和等待事件。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state != 'idle';\"",
+          "gsql -d postgres -p 26000 -c \"SELECT datname, usename, client_addr, state, count(*) FROM dbe_perf.session GROUP BY datname, usename, client_addr, state ORDER BY count DESC;\"",
+          "top -c -p `pidof gaussdb`"
+        ],
+        "findings": "发现大量会话状态为 'active'，但 wait_event 多为 'ClientRead' 或空，并非典型的I/O或锁等待。top命令显示gaussdb进程CPU占用率极高，用户态占比高。同时，业务侧反馈核心转账接口响应时间从平时的50ms飙升到2秒以上。",
+        "observed_obs": [
+          "OB-004",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02: 高并发短查询CPU争抢。证据：检查pg_stat_statements，未发现大量新的或执行计划突变的短查询模板。",
+          "B1-RC-10: 连接数过高致资源争抢。证据：当前连接数（约120）远低于max_connections配置（500），且会话状态多为活跃查询而非空闲。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑存在锁竞争或死锁导致事务重试，进而推高CPU。检查数据库日志，寻找死锁或锁超时记录。",
+        "confirmed_rc": "B3-RC-03",
+        "evidence": "在数据库日志目录（/var/log/gaussdb/用户名/pg_log/）下，使用grep搜索最近半小时的日志，发现大量 'deadlock detected' 记录。分析其中一条典型的死锁日志，显示两个事务都在更新账户表（accounts），事务A先更新账户1，再请求更新账户2；事务B先更新账户2，再请求更新账户1。这形成了典型的锁顺序不一致导致的循环等待死锁。业务代码中的转账逻辑（从A账户扣款，向B账户加款）在并发执行时，如果不同事务对(A, B)账户的更新顺序随机（例如有的先A后B，有的先B后A），就会触发此问题。"
+      },
+      {
+        "phase": "resolution",
+        "description": "解决死锁问题以降低CPU负载和恢复接口性能。",
+        "actions_taken": [
+          "1. 短期措施：联系开发团队，紧急优化转账业务逻辑，确保在任何情况下，对多个账户的更新都遵循固定的顺序（例如，始终按照账户ID升序进行加锁）。",
+          "2. 验证：部署优化后的代码，观察监控，CPU使用率在5分钟内从95%下降至正常水平（约30%），接口响应时间恢复。",
+          "3. 长期建议：在代码评审中增加对锁顺序一致性的检查；考虑对这类高频更新场景使用更细粒度的锁或乐观锁机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

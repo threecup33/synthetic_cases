@@ -1,0 +1,206 @@
+{
+  "case_id": "B4-RC-01_EP-QRY_L4",
+  "rc_node": {
+    "id": "B4-RC-01",
+    "canonical_name": "线程池大小配置不足"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-01",
+        "type": "RC",
+        "canonical_name": "线程池大小配置不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "C1-RC-02",
+        "type": "RC",
+        "canonical_name": "高并发短查询CPU争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-01",
+        "to": "OB-015",
+        "mechanism": "线程池最大线程数（thread_pool_size）配置过低，无法容纳突增的并发连接，导致活跃线程数迅速达到上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "活跃线程数达到上限后，新到达的查询请求无法立即获得线程资源，只能进入等待队列，导致线程池队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-005",
+        "mechanism": "查询请求在队列中长时间等待，无法开始执行，从应用视角看，语句状态为‘running’但实际无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "查询在队列中等待的时间计入总响应时间，导致应用端感知的查询响应时间异常升高。"
+      },
+      {
+        "from": "C1-RC-02",
+        "to": "OB-016",
+        "mechanism": "大量并发短查询（如点查）同时执行，每个查询都需要解析、优化、执行，导致CPU密集型操作集中，CPU使用率持续高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-017",
+        "mechanism": "CPU持续高利用率导致运行队列中的进程数增加，系统负载平均值（load average）随之升高并超过物理CPU核数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-012",
+        "mechanism": "高系统负载导致进程调度延迟增加，持有锁的事务可能因CPU调度不及时而延迟释放锁，其他等待该锁的事务等待时间变长，超过lock_timeout。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-004",
+        "mechanism": "查询因等待锁超时而失败或重试，以及锁等待本身消耗的时间，都直接导致了查询响应时间的异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-02",
+      "wrong_rc_name": "大量慢查询长期占用线程",
+      "supporting_obs": [
+        "OB-005",
+        "OB-014"
+      ],
+      "refutation_evidence": "通过查询 `dbe_perf.session_history` 或 `pg_stat_activity`，发现长时间运行的会话（state='active'）其当前正在执行的SQL并非复杂查询，且 `pg_stat_statements` 视图显示这些SQL的历史平均执行时间均在毫秒级，不符合‘慢查询’特征。队列积压主要由大量短时查询堆积导致。"
+    },
+    {
+      "wrong_rc_id": "B4-RC-03",
+      "wrong_rc_name": "长事务持有线程不释放",
+      "supporting_obs": [
+        "OB-012",
+        "OB-005"
+      ],
+      "refutation_evidence": "检查 `pg_stat_activity` 视图，设置 `state_change` 条件过滤长时间空闲事务。发现虽然存在锁等待（OB-012），但持有锁的事务本身执行时间并不长，且 `backend_xid` 和 `backend_xmin` 显示没有长时间未提交的事务。锁等待主要由高负载下的调度延迟引起，而非长事务持锁不释放。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发场景下线程池配置不足与CPU争抢共同导致查询响应飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "50",
+        "max_connections": "1000",
+        "lock_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示核心交易服务的数据库查询平均响应时间从平时的50ms飙升至5秒以上，大量请求超时，用户投诉激增。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录其中一个CN节点，使用gsql连接数据库，检查当前活动会话和系统负载。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE node_name = current_node();\"",
+          "top -b -n 1 | head -20"
+        ],
+        "findings": "发现 `pg_stat_activity` 中大量会话状态为‘active’，且 `dbe_perf.thread_wait_status` 显示线程池活跃线程数已达50（与配置一致），队列中有大量等待线程。操作系统层面，CPU使用率高达95%，load average为12（机器为8核）。",
+        "observed_obs": [
+          "OB-015",
+          "OB-014",
+          "OB-016",
+          "OB-017"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-02",
+          "B4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-02 — 未发现典型慢查询证据",
+          "B4-RC-03 — 未发现长事务证据"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步分析，DBA确认了线程池瓶颈和CPU资源争抢是两个相互加剧的独立根因。",
+        "confirmed_rc": "B4-RC-01, C1-RC-02",
+        "evidence": "1. 线程池配置证据：`gs_guc reload -Z coordinator -N all -I all -c 'thread_pool_size=50'` 确认配置值。结合业务高峰期的并发连接数（通过 `pg_stat_activity` 估算约300+），50个线程严重不足。2. CPU争抢证据：`pg_stat_statements` 显示TOP SQL均为简单SELECT，但调用频率极高。`vmstat 1` 显示CPU的us和sy占比都很高，符合短查询密集型特征。两个根因共同作用：线程池队列（OB-014）导致查询延迟，高CPU负载（OB-016/017）又加剧了锁释放和查询执行的延迟，最终汇聚成响应时间飙升（OB-004）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时扩容与配置优化相结合的修复措施。",
+        "actions_taken": [
+          "临时方案：在业务低峰期，使用 `gs_guc reload` 命令动态调整 `thread_pool_size` 从50增加到150，并适度调整 `lock_timeout` 避免大量超时。",
+          "根本优化：与业务侧协调，优化应用连接池配置，避免瞬时过高并发冲击。同时，评估硬件资源，考虑为CN节点增加CPU核心或进行读写分离，分散查询压力。",
+          "监控加固：增加对 `dbe_perf.thread_pool_status` 和系统负载的监控告警，提前发现资源瓶颈。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

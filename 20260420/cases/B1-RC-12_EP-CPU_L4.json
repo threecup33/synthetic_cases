@@ -1,0 +1,234 @@
+{
+  "case_id": "B1-RC-12_EP-CPU_L4",
+  "rc_node": {
+    "id": "B1-RC-12",
+    "canonical_name": "Hint或Plan guide失效"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-12",
+        "type": "RC",
+        "canonical_name": "Hint或Plan guide失效",
+        "role": "root_cause"
+      },
+      {
+        "id": "C1-RC-04",
+        "type": "RC",
+        "canonical_name": "不合理并行查询配置",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-12",
+        "to": "OB-003",
+        "mechanism": "应用层使用的/*+ indexscan(tbl idx) */ Hint因索引损坏（但未失效）导致优化器无法使用该索引，转而选择全表扫描，执行计划发生突变。"
+      },
+      {
+        "from": "C1-RC-04",
+        "to": "OB-003",
+        "mechanism": "全局参数max_parallel_workers_per_gather设置过高，导致优化器为大量中等规模查询生成了并行执行计划，改变了原有的串行执行路径。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "执行计划突变后，原本使用索引的查询改为对大型表进行全表扫描，以获取所有数据行。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要读取大量数据页，导致单个查询的响应时间从毫秒级骤增至秒级。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-005",
+        "mechanism": "新生成的并行执行计划在协调多个worker进程时产生额外开销，且部分worker因资源争抢而阻塞，导致语句长时间处于running状态但无实际进展。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-018",
+        "mechanism": "查询响应时间变慢，导致单位时间内完成的事务减少，大量查询积压在系统中，pg_stat_activity中显示大量状态为‘active’的会话。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-018",
+        "mechanism": "长时间running的语句持续占用数据库连接和后台进程，增加了活跃会话的数量。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-017",
+        "mechanism": "大量活跃的数据库进程（包括并行worker）争抢CPU资源，导致操作系统进程队列长度（load average）持续超过CPU物理核数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-016",
+        "mechanism": "高负载的进程队列使得CPU始终处于繁忙状态，系统监控显示所有CPU核心的使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "使用gsql连接数据库，通过`\\d+ tbl_order`命令确认目标表上存在复合索引`idx_order_time_user`。进一步使用`SELECT * FROM dbe_perf.statement WHERE query LIKE '%tbl_order%' ORDER BY start_time DESC LIMIT 5;`查看历史执行计划，发现故障前该查询一直使用该索引（Index Scan），排除了缺少索引的可能性。"
+    },
+    {
+      "wrong_rc_id": "B1-RC-02",
+      "wrong_rc_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+      "supporting_obs": [
+        "OB-003"
+      ],
+      "refutation_evidence": "检查`postgresql.conf`，确认`autovacuum`和`autoanalyze`均为开启状态。查询`pg_catalog.pg_stat_user_tables`，确认目标表`tbl_order`的`last_analyze`和`last_autoanalyze`时间均在1小时内，且`n_mod_since_analyze`变化不大。统计信息是最新的，排除了因统计信息滞后导致计划突变的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "Hint失效与并行配置不当叠加导致CPU持续高负载",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "32GB",
+        "max_parallel_workers_per_gather": "8"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示业务区所有CN节点的CPU使用率持续超过95%，load average达到48（机器为16核）。业务侧反馈核心订单查询接口响应缓慢且超时率飙升。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录其中一个CN节点，使用gsql连接数据库，首先查看当前活动会话和慢查询。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT pid, query_start, state, query FROM dbe_perf.session WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "top -c -u gaussdb"
+        ],
+        "findings": "`pg_stat_activity`（在GaussDB中为`dbe_perf.session`）显示大量状态为‘active’的会话，执行的SQL多为`SELECT * FROM tbl_order WHERE create_time > ? AND user_id = ?`。top命令显示多个gaussdb进程CPU占用率很高。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (通过检查表索引排除)",
+          "B1-RC-02 (通过检查统计信息时间排除)",
+          "B1-RC-10 (连接数未达上限，且问题表现为单类查询慢，非全局争抢)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+20m",
+        "description": "针对泛滥的订单查询，抓取一个典型会话的当前执行计划，并与历史正常计划进行对比。同时检查系统参数。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"EXPLAIN (ANALYZE, VERBOSE) SELECT * FROM tbl_order WHERE create_time > '2024-10-14' AND user_id = '10086';\"",
+          "gsql -d postgres -p 25308 -c \"SHOW max_parallel_workers_per_gather;\""
+        ],
+        "findings": "1. 当前执行计划显示为`Parallel Seq Scan on tbl_order`，而故障前该查询的计划（从历史视图`dbe_perf.statement`中回顾）为`Index Scan using idx_order_time_user on tbl_order`。执行计划发生突变。2. 参数`max_parallel_workers_per_gather`被设置为8。当前计划使用了6个并行worker。",
+        "observed_obs": [
+          "OB-003",
+          "OB-001",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-09",
+          "B1-RC-12",
+          "C1-RC-04"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "深入分析计划突变原因。联系应用开发人员，确认其SQL中使用了`/*+ indexscan(tbl_order idx_order_time_user) */`优化器Hint。检查索引状态，并分析为何Hint未生效。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pg_catalog.pg_index WHERE indexrelid = 'idx_order_time_user'::regclass;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.global_statement_history WHERE query LIKE '%tbl_order%' AND query LIKE '%indexscan%' ORDER BY start_time DESC LIMIT 1;\""
+        ],
+        "confirmed_rc": "B1-RC-12, C1-RC-04",
+        "evidence": "1. 索引`idx_order_time_user`的状态`indisvalid`为`t`，但`indisready`为`f`。调查发现约在告警前1小时，有运维人员对该索引执行了`REINDEX CONCURRENTLY`，但操作被意外中断，导致索引处于`INVALID`状态（在GaussDB中表现为`indisready=false`）。优化器无法使用此索引，导致Hint失效。2. 由于全局并行度参数`max_parallel_workers_per_gather`设置过高（8），在索引不可用后，优化器倾向于为这个全表扫描生成并行计划。两个因素叠加：Hint失效导致全表扫描，高并行度配置导致大量并行进程被拉起，共同引发了CPU资源的急剧消耗和系统负载飙升。"
+      },
+      {
+        "phase": "resolution",
+        "description": "分两步进行修复：首先紧急降低并行度以减少资源消耗，然后修复索引状态以根治问题。",
+        "actions_taken": [
+          "1. 在业务低峰期，使用`gs_guc reload -Z coordinator -N all -I all -c 'max_parallel_workers_per_gather=2'`动态降低所有CN节点的并行度，立即缓解CPU压力。",
+          "2. 在维护窗口，对`idx_order_time_user`索引重新执行完整的`REINDEX INDEX CONCURRENTLY idx_order_time_user;`操作，确保索引恢复正常状态(`indisready=true`)。",
+          "3. 审核并规范`REINDEX CONCURRENTLY`操作流程，避免中断。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

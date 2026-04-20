@@ -1,0 +1,155 @@
+{
+  "case_id": "C3-RC-04_EP-BKP_L3",
+  "rc_node": {
+    "id": "C3-RC-04",
+    "canonical_name": "备份文件未定期清理"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-04",
+        "type": "RC",
+        "canonical_name": "备份文件未定期清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-04",
+        "to": "OB-024",
+        "mechanism": "备份文件（如 gs_basebackup 产生的全量备份、gs_dump 的逻辑备份）在备份目标目录（/data/backup）中长期累积，占用了大量磁盘空间，导致该分区的使用率持续上升并超过告警阈值（如 90%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-051",
+        "mechanism": "备份目标目录所在磁盘分区使用率过高，导致剩余可用空间不足以容纳新一次备份任务所需的空间。gs_basebackup 等工具在启动时会检查目标路径的可用空间。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-053",
+        "mechanism": "由于目标路径空间不足，备份进程（如 gs_basebackup）在写入备份文件时因磁盘空间耗尽而提前终止，导致生成的备份文件不完整，文件大小远小于预期或为空文件。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程（如 gs_basebackup）因磁盘空间不足而写入失败，进程异常退出，返回非零的退出码（例如，gs_basebackup 返回错误码 1）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-037"
+      ],
+      "refutation_evidence": "检查 pg_stat_archiver 视图，发现 last_failed_time 为 NULL，且 archived_count 持续增长，表明归档进程近期并未失败。同时，检查 pg_xlog（或 pg_wal）目录大小正常，未发现因归档失败导致的WAL日志堆积。归档命令失败日志（OB-037）是由于备份进程失败后，清理临时WAL文件的步骤触发了归档检查，但归档本身功能正常。"
+    }
+  ],
+  "narrative": {
+    "title": "备份任务因磁盘空间不足失败，根因为历史备份文件未清理",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /data/backup/wal_archive/%f",
+        "backup_directory": "/data/backup/full"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "凌晨定时备份任务失败告警。监控系统显示，在 /data/backup/full 目录下执行 gs_basebackup 的脚本返回退出码 1，备份任务失败。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主节点，首先检查备份日志。发现 gs_basebackup 日志末尾报错 'could not write to file \"/data/backup/full/backup_20250101/base.tar\": No space left on device'。同时，日志中有一条关于归档命令检查的警告信息。",
+        "commands_run": [
+          "tail -100 /var/log/gaussdb/backup.log",
+          "gs_basebackup --version"
+        ],
+        "findings": "备份日志明确提示目标路径磁盘空间不足。同时发现一条关于归档的警告，需要进一步排查是否归档问题导致了空间不足。",
+        "observed_obs": [
+          "OB-051",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01 (归档阻塞) - 初步怀疑归档失败导致WAL堆积占用了空间。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "深入排查磁盘空间占用和归档状态。首先检查磁盘使用情况，发现 /data 分区使用率已达 98%。然后分析空间占用明细，发现 /data/backup/full 目录下存在大量历史全量备份文件，时间跨度超过一年。接着验证归档功能，确认其运行正常，WAL目录大小合理。",
+        "confirmed_rc": "C3-RC-04",
+        "evidence": "1. 执行 `df -h /data` 确认使用率 98%（OB-024）。2. 执行 `du -sh /data/backup/full/* | sort -rh | head -10` 发现多个超过 100GB 的历史备份文件，总大小占用了 /data 分区大部分空间。3. 执行 `gsql -c \"SELECT * FROM pg_stat_archiver;\"` 显示 last_failed_time 为 NULL，归档成功。4. 检查备份策略文档，确认没有设置自动清理过期备份文件的机制。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理过期备份文件以释放磁盘空间，并建立定期清理机制。",
+        "actions_taken": [
+          "1. 根据备份保留策略（例如保留最近30天），手动删除 /data/backup/full/ 目录下过期的备份文件：`find /data/backup/full -name 'backup_*' -mtime +30 -exec rm -rf {} \\;`。",
+          "2. 验证磁盘空间释放：`df -h /data` 显示使用率下降至 65%。",
+          "3. 重新执行失败的备份任务 `gs_basebackup -D /data/backup/full/backup_new -h 127.0.0.1 -p 5432`，成功完成。",
+          "4. 将备份文件清理命令加入备份脚本或配置独立的定时清理任务（crontab）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

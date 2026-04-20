@@ -1,0 +1,136 @@
+{
+  "case_id": "A4-RC-03_EP-CLU_L2",
+  "rc_node": {
+    "id": "A4-RC-03",
+    "canonical_name": "CN与DN连接中断"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-03",
+        "type": "RC",
+        "canonical_name": "CN与DN连接中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-03",
+        "to": "OB-039",
+        "mechanism": "CN节点与DN节点之间的网络链路中断，导致CN无法向DN发送心跳包，也无法接收DN的响应，CM（Cluster Manager）在连续多次探测后判定心跳超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM根据心跳超时策略，在连续多个检测周期内均未收到DN的有效心跳响应后，判定该DN节点已下线，并更新集群状态信息。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式架构下，当CM检测到超过半数或关键数量的DN节点下线后，为了保护数据一致性，会主动将集群状态置为不可用，拒绝所有新的读写请求，以防止脑裂或数据不一致。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点网络异常导致分布式集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "thread_pool_attr": "'16,128,64'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出集群状态告警，提示集群状态为不可用。通过业务应用日志确认，所有新发起的数据库连接均失败，已建立的连接上执行的查询也全部超时或报错。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录到集群管理节点，使用cm_ctl工具查询集群状态。发现集群状态为“Unavailable”。进一步查询各节点详细状态，发现三个DN节点（DN1, DN2, DN3）的状态均为“Down”。尝试通过gsql直连这些DN节点均失败。同时，CN节点状态显示为“Normal”，但日志中有大量连接DN失败的报错。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl query -cvd",
+          "gsql -h 192.168.1.101 -p 15400 -d postgres -U omm -W '********' -c \"select 1;\"",
+          "tail -100 /gaussdb/data/log/cm/cm_agent.log",
+          "tail -100 /gaussdb/data/log/pg_log/dn_*/postgresql-*.log"
+        ],
+        "findings": "1. 集群状态为 Unavailable。2. DN1, DN2, DN3 三个节点被CM标记为 Down。3. CN节点日志显示大量 'could not connect to server: Connection timed out' 错误，目标地址为上述三个DN。4. 直接连接DN的IP和端口超时。",
+        "observed_obs": [
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-01",
+          "A4-RC-02",
+          "A4-RC-03",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-01 (CN进程OOM崩溃): CN节点进程运行正常，内存使用率平稳，无OOM日志。",
+          "A4-RC-02 (CN磁盘满致WAL写入失败): CN节点磁盘空间充足，系统日志无相关报错。",
+          "A1-RC-02 (网络分区致多数派DN失联): 从CN节点无法ping通三个DN，但从集群内其他管理节点可以ping通这三个DN，且DN之间通信正常，排除了DN侧网络完全中断的可能，问题定位在CN到DN的网络路径上。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "聚焦于CN节点到DN节点的网络连通性。在CN节点上执行 traceroute 和 mtr 命令，发现数据包在到达连接DN的接入交换机后丢失。联系网络团队检查该交换机配置，发现由于误操作，针对CN节点所在端口的ACL（访问控制列表）规则被修改，阻断了CN节点IP段到DN节点IP段的所有TCP端口通信。",
+        "confirmed_rc": "A4-RC-03",
+        "evidence": "1. 在CN节点上执行 `ping` 和 `telnet DN_IP 15400` 均失败，但从同网段其他主机操作成功，证明是CN节点出口网络问题。2. 网络设备配置审计日志显示，在故障发生前有对相关交换机端口的ACL变更记录。3. 临时在CN节点添加静态路由，通过另一张正常网卡访问DN，集群状态立即恢复。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调网络团队回滚错误的交换机ACL配置，恢复CN节点到DN节点的网络通信。",
+        "actions_taken": [
+          "网络团队登录故障交换机，删除或修正错误的ACL规则。",
+          "在CN节点上验证到各DN节点15400端口的连通性 (`telnet DN_IP 15400`)。",
+          "使用 `cm_ctl start -n dn1,dn2,dn3` 命令启动被CM标记为下线的DN节点。",
+          "使用 `cm_ctl query -Cv` 确认集群状态恢复为 \"Normal\"。",
+          "通知业务方验证应用连接和查询功能。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,127 @@
+{
+  "case_id": "B1-RC-13_EP-QRY_L1",
+  "rc_node": {
+    "id": "B1-RC-13",
+    "canonical_name": "绑定变量偏斜（bind peeking）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-13",
+        "type": "RC",
+        "canonical_name": "绑定变量偏斜（bind peeking）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-13",
+        "to": "OB-003",
+        "mechanism": "应用使用绑定变量执行查询，首次执行时传入了一个高选择性的参数值（例如 `status=1`，仅占总数据量的0.1%），优化器基于此值生成并缓存了使用索引扫描的高效执行计划。后续当传入一个低选择性的参数值（例如 `status=0`，占总数据量的99.9%）时，由于绑定变量计划缓存机制，数据库仍沿用之前为高选择性值生成的索引扫描计划，导致执行计划与当前数据分布严重不匹配。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-004",
+        "mechanism": "对于低选择性的参数值，错误的索引扫描计划需要回表访问海量数据行，产生大量随机I/O，而全表扫描（Seq Scan）配合并行计算或顺序I/O可能更高效。这种计划突变导致查询执行时间从毫秒级骤增至数十秒甚至分钟级，响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "绑定变量参数偏斜导致关键订单查询性能周期性劣化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "plan_cache_mode": "auto",
+        "enable_auto_analyze": "on",
+        "autovacuum": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，称核心订单查询接口在业务高峰时段（上午10点）响应时间从平时的~50ms飙升至15-20秒，大量请求超时，用户投诉激增。监控系统显示数据库主节点QPS正常，但平均查询响应时间（`pg_stat_database`中的`tup_returned`/`xact_commit`估算）异常升高。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库，使用gsql连接数据库，首先检查当前活跃会话和慢查询。发现大量会话在执行同一条SQL模板，状态为‘active’，且已运行较长时间。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT pid, usename, application_name, client_addr, state, query, query_start, now()-query_start as duration FROM pg_stat_activity WHERE state='active' AND query NOT LIKE '%pg_stat_activity%' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT datname, xact_commit, tup_returned, tup_returned/NULLIF(xact_commit,0) as avg_tup_per_tx FROM pg_stat_database WHERE datname='order_db';\""
+        ],
+        "findings": "发现大量会话在执行 `SELECT * FROM orders WHERE status = $1 AND create_time > $2 LIMIT 100;`，且传入的 `$1` 参数值多为 `0`。这些会话已运行超过10秒。数据库整体事务提交数正常，但平均每事务返回行数异常高，表明有查询正在处理大量数据。",
+        "observed_obs": [
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-06",
+          "B1-RC-11"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01（缺少必要索引）：检查表结构发现 `(status, create_time)` 上存在复合索引。",
+          "B1-RC-06（autovacuum追不上）：检查 `pg_stat_user_tables`，目标表的 `n_dead_tup` 不高，`last_autovacuum` 为近期时间。",
+          "B1-RC-11（统计信息偏差）：手动执行 `ANALYZE orders;` 后问题依旧，排除统计信息过时或采样偏差。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA怀疑是执行计划问题。查询GaussDB的plan cache视图，并对比不同参数值下的实际执行计划。",
+        "commands_run": [
+          "gsql -d order_db -p 5432 -c \"SELECT query, planid, query_plan FROM dbe_perf.global_plancache_status WHERE query LIKE '%orders WHERE status%';\"",
+          "gsql -d order_db -p 5432 -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 0 AND create_time > '2024-01-01' LIMIT 100;\"",
+          "gsql -d order_db -p 5432 -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 1 AND create_time > '2024-01-01' LIMIT 100;\"",
+          "gsql -d order_db -p 5432 -c \"SELECT status, COUNT(*) FROM orders GROUP BY status ORDER BY status;\""
+        ],
+        "confirmed_rc": "B1-RC-13",
+        "evidence": "1. 从 `dbe_perf.global_plancache_status` 发现该查询只有一个缓存的执行计划（planid）。2. 当传入 `status=1`（已完成订单，约占总量0.1%）时，执行计划显示使用索引 `idx_order_status_time` 进行索引扫描，速度快（<10ms）。3. 当传入 `status=0`（进行中订单，约占总量99.9%）时，执行计划**同样**显示使用相同的索引扫描，但需要回表访问巨量数据行，导致速度极慢（>15s）。4. 表数据分布统计证实 `status=0` 的行数占绝对多数。这表明优化器在首次（或某次）使用高选择性参数（status=1）生成计划并缓存后，后续即使传入低选择性参数（status=0），也错误地复用了该计划，导致性能劣化。这是典型的绑定变量窥探（Bind Peeking）引发的计划缓存副作用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时规避与长期优化方案。",
+        "actions_taken": [
+          "【临时恢复】在业务低峰期，使用 `gsql` 执行 `DISCARD PLANS;` 清空当前会话的计划缓存，强制下次执行时重新生成计划。观察确认传入 `status=0` 时生成了正确的全表扫描或并行扫描计划，性能恢复。",
+          "【应用优化】建议应用层对 `status=0` 和 `status=1` 的查询使用不同的SQL语句或Hint，例如为 `status=0` 的查询添加 `/*+ SeqScan(orders) */` 提示。",
+          "【参数调整】评估并测试修改数据库参数 `plan_cache_mode` 为 `force_generic_plan` 或使用 `prepare` 语句时指定 `generic plan` 选项的可行性，以牺牲高选择性查询性能为代价换取稳定性。",
+          "【架构建议】对于数据分布极度不均的列，考虑使用分区表或表达式索引，引导优化器做出更稳定的选择。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

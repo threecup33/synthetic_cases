@@ -1,0 +1,246 @@
+{
+  "case_id": "B1-RC-12_EP-DSK_L4",
+  "rc_node": {
+    "id": "B1-RC-12",
+    "canonical_name": "Hint或Plan guide失效"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-12",
+        "type": "RC",
+        "canonical_name": "Hint或Plan guide失效",
+        "role": "root_cause"
+      },
+      {
+        "id": "C3-RC-03",
+        "type": "RC",
+        "canonical_name": "表/索引膨胀致空间持续增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-12",
+        "to": "OB-003",
+        "mechanism": "由于Hint失效，优化器选择了与预期不同的执行计划，导致计划突变。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "突变的执行计划错误地选择了全表扫描，而不是使用高效的索引扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "全表扫描需要从磁盘读取大量数据页，导致磁盘I/O负载急剧增加，I/O等待时间（await）持续升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "高I/O等待时间导致依赖这些I/O操作的查询响应时间显著变慢。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-024",
+        "mechanism": "大量慢查询积压，导致数据库整体处理能力下降，但数据写入仍在继续，WAL日志和数据文件持续增长，最终耗尽磁盘空间。"
+      },
+      {
+        "from": "C3-RC-03",
+        "to": "OB-007",
+        "mechanism": "由于autovacuum配置不当，清理速度跟不上写入速度，导致表中死元组比例持续超过健康阈值。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-027",
+        "mechanism": "死元组未被及时清理，导致表和索引物理文件持续膨胀，数据库总大小异常增长。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库文件（数据文件、索引文件）的异常增长直接导致磁盘使用率超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "使用 `\\d+ sales_orders` 命令检查表结构，发现 `order_date` 和 `customer_id` 字段上均存在索引。通过 `EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM sales_orders WHERE order_date > '2024-01-01' AND customer_id = 100;` 确认优化器在理论上可以使用索引，但实际执行计划却未使用。"
+    },
+    {
+      "wrong_rc_id": "B1-RC-02",
+      "wrong_rc_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+      "supporting_obs": [
+        "OB-003",
+        "OB-001"
+      ],
+      "refutation_evidence": "查询 `SELECT name, setting FROM pg_settings WHERE name LIKE '%autovacuum%' OR name LIKE '%analyze%';` 确认 `autovacuum` 和 `autoanalyze` 均已开启。查询 `SELECT schemaname, relname, last_autoanalyze, last_analyze FROM pg_stat_all_tables WHERE relname = 'sales_orders';` 显示该表在最近1小时内刚执行过 `autoanalyze`，统计信息是最新的。"
+    }
+  ],
+  "narrative": {
+    "title": "Hint失效与表膨胀共同导致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "maintenance_work_mem": "2GB",
+        "autovacuum_vacuum_scale_factor": "0.2"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘使用率超过90%的告警，告警对象为主数据库节点（Primary）。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主节点，首先检查数据库总体大小和表空间使用情况。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "gsql -d postgres -c \"SELECT pg_database_size('myapp_db');\"",
+          "gsql -d myapp_db -c \"SELECT schemaname, tablename, pg_total_relation_size(schemaname||'.'||tablename) as size FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY size DESC LIMIT 5;\""
+        ],
+        "findings": "数据目录 `/gaussdb/data` 使用率达92%。数据库 `myapp_db` 总大小在过去一周内增长了约300GB。最大的表是 `sales_orders`，占用了近200GB空间。",
+        "observed_obs": [
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+30m",
+        "description": "DBA检查 `sales_orders` 表的膨胀情况和业务查询性能。发现业务方抱怨核心订单查询变慢。",
+        "commands_run": [
+          "gsql -d myapp_db -c \"SELECT n_live_tup, n_dead_tup, (n_dead_tup::float/(n_live_tup+n_dead_tup)) as dead_ratio FROM pg_stat_all_tables WHERE relname = 'sales_orders';\""
+        ],
+        "findings": "`sales_orders` 表的死元组比例（dead_ratio）高达45%，远超健康阈值（通常<20%），确认存在严重表膨胀。同时，应用日志显示涉及 `sales_orders` 的查询响应时间从平均100ms升高到10s以上。",
+        "observed_obs": [
+          "OB-007",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01",
+          "B1-RC-02"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+60m",
+        "description": "DBA抓取一个典型慢查询的执行计划，并与历史正常计划对比。同时检查系统资源。",
+        "commands_run": [
+          "gsql -d myapp_db -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM sales_orders WHERE order_date > '2024-01-01' AND customer_id = 100 ORDER BY order_date DESC LIMIT 100;\"",
+          "iostat -x 1 5",
+          "top -b -n 1 | head -20"
+        ],
+        "findings": "1. 当前执行计划显示对 `sales_orders` 进行了全表扫描（Seq Scan），而一周前的计划快照显示使用的是 `idx_order_date_customer` 索引扫描。2. 磁盘 `await` 指标持续在100ms以上，I/O等待严重。3. CPU使用率正常，但I/O是瓶颈。",
+        "observed_obs": [
+          "OB-001",
+          "OB-028",
+          "OB-003"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-12"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+90m",
+        "description": "DBA审查应用代码和数据库中的Plan guide（GaussDB/openGauss中的Hint或plan hint table）。",
+        "commands_run": [
+          "gsql -d myapp_db -c \"SELECT * FROM pg_hint_plan_plan_queries WHERE query_string LIKE '%sales_orders%';\"",
+          "gsql -d myapp_db -c \"SELECT * FROM pg_hint_plan_hints WHERE query_string LIKE '%sales_orders%';\""
+        ],
+        "confirmed_rc": "B1-RC-12, C3-RC-03",
+        "evidence": "1. 在 `pg_hint_plan_hints` 表中找到了为该查询设置的 `IndexScan(idx_order_date_customer)` Hint。但通过 `EXPLAIN` 验证，该Hint未生效。进一步检查发现，由于最近一次数据库小版本升级（5.0.0 Patch3），`pg_hint_plan` 扩展的兼容性出现问题，导致存储的Hint格式解析错误，优化器忽略了该Hint。2. 结合之前发现的死元组比例45%，确认 `autovacuum_vacuum_scale_factor=0.2` 的阈值对于这个频繁更新的大表来说过高，导致autovacuum触发不及时，清理速度远低于死元组产生速度，造成持续的表膨胀。两个根因（Hint失效导致全表扫描增加I/O负载、表膨胀占用大量空间）共同作用，最终触发了磁盘空间告警。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取短期和长期措施解决磁盘空间和性能问题。",
+        "actions_taken": [
+          "1. 紧急清理磁盘空间：在业务低峰期，对 `sales_orders` 表执行 `VACUUM FULL`（需锁表，已申请窗口）。",
+          "2. 修复Hint失效问题：联系研发团队，更新应用SQL，暂时移除失效的Hint，改用明确的查询重写。同时，向华为提交 `pg_hint_plan` 扩展的兼容性问题工单。",
+          "3. 优化autovacuum配置：针对 `sales_orders` 表，单独调低其autovacuum阈值：`ALTER TABLE sales_orders SET (autovacuum_vacuum_scale_factor = 0.05);`",
+          "4. 增加磁盘监控：对表膨胀率和关键查询计划增加监控项。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

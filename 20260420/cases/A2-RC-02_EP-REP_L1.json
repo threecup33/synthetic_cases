@@ -1,0 +1,125 @@
+{
+  "case_id": "A2-RC-02_EP-REP_L1",
+  "rc_node": {
+    "id": "A2-RC-02",
+    "canonical_name": "少数派DN磁盘故障"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A2-RC-02",
+        "type": "RC",
+        "canonical_name": "少数派DN磁盘故障",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A2-RC-02",
+        "to": "OB-056",
+        "mechanism": "备DN所在节点的磁盘发生物理故障（如坏道），导致数据库进程在尝试读写数据文件或WAL日志时遭遇I/O错误，进程因无法继续运行而异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-034",
+        "mechanism": "备DN进程异常退出后，主DN上的WAL sender进程因无法向备DN发送WAL日志而断开。主库产生的WAL日志无法被该备库接收和回放，导致该备库的replay_lsn停滞不前，与主库的sent_lsn差距（即复制延迟）持续增大。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备DN磁盘故障导致主备复制延迟持续升高",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)",
+        "wal_sender_timeout": "60s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示集群中一个数据分片（DN）的主备复制延迟持续升高，且无恢复迹象。告警显示备DN `dn_6002_standby` 的延迟已超过30分钟。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主DN节点，检查复制状态和备库进程。",
+        "commands_run": [
+          "gsql -p 26000 -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication WHERE application_name LIKE '%dn_6002%';\"",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM dbe_perf.global_replication_status WHERE remote_name LIKE '%dn_6002%';\"",
+          "ssh standby_node \"cm_ctl query -Cv -d /gaussdb/data/dn1\"",
+          "ssh standby_node \"ps aux | grep gaussdb | grep dn_6002\""
+        ],
+        "findings": "1. 主DN `dn_6001` 上查询 `pg_stat_replication`，发现对应 `dn_6002_standby` 的WAL sender进程不存在。2. `dbe_perf.global_replication_status` 显示 `dn_6002` 的 `replay_lsn` 长时间未更新。3. 在备节点上通过 `cm_ctl query` 发现 `dn_6002` 实例状态为 `Down`。4. 在备节点上未找到 `dn_6002` 的数据库进程。",
+        "observed_obs": [
+          "OB-035",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A2-RC-03",
+          "A2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A2-RC-03。初步怀疑是网络中断导致备DN失联。但检查备节点网络（`ping`、`ss -tn`）发现与主DN网络连通性正常，且同节点其他服务网络正常，初步排除网络问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "检查备DN `dn_6002` 的日志文件，定位进程退出的原因。",
+        "commands_run": [
+          "ssh standby_node \"tail -n 100 /gaussdb/data/dn_6002/pg_log/postgresql-$(date +%Y-%m-%d).log\"",
+          "ssh standby_node \"dmesg | tail -50\"",
+          "ssh standby_node \"smartctl -a /dev/sdb\""
+        ],
+        "confirmed_rc": "A2-RC-02",
+        "evidence": "1. 备DN日志 (`pg_log`) 中最后几条记录显示大量 `could not read block XXX in file \"base/16384/12345\": read only 0 of 8192 bytes` 和 `FATAL:  could not open file \"pg_xlog/0000000100000001000000A2\": No such file or directory` 错误，表明进程在读取数据文件时遭遇I/O错误。2. 操作系统 `dmesg` 日志中发现对应磁盘 `/dev/sdb` 有 `I/O error` 和 `medium error` 报告。3. 使用 `smartctl` 检查磁盘 `/dev/sdb` 的SMART状态，确认多项错误计数激增，判定为磁盘硬件故障。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是少数派DN故障，集群仍可降级运行（`synchronous_commit` 设置为 `remote_apply` 的会话会等待，但设置为 `on` 的会话在 `ANY 1` 策略下仍可提交）。立即进行故障恢复。",
+        "actions_taken": [
+          "1. 联系基础设施团队，更换故障磁盘硬件。",
+          "2. 使用 `gs_dropnode` 移除故障的备DN节点（需评估数据分片冗余）。",
+          "3. 在新磁盘上重新初始化数据目录，使用 `gs_ctl build -b full` 从当前主DN `dn_6001` 重建备DN `dn_6002`。",
+          "4. 重建完成后，通过 `cm_ctl start` 启动新的备DN，并验证主备复制状态恢复正常。",
+          "5. 检查集群状态 `cm_ctl query -Cvd`，确认所有DN实例状态为 `Normal`。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

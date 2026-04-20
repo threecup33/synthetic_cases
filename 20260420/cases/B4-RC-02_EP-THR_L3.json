@@ -1,0 +1,179 @@
+{
+  "case_id": "B4-RC-02_EP-THR_L3",
+  "rc_node": {
+    "id": "B4-RC-02",
+    "canonical_name": "大量慢查询长期占用线程"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-02",
+        "type": "RC",
+        "canonical_name": "大量慢查询长期占用线程",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-02",
+        "to": "OB-005",
+        "mechanism": "应用端多个报表查询因缺少索引和统计信息滞后，执行计划不佳，导致查询执行时间极长，长时间处于running状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-015",
+        "mechanism": "多个长时间运行的慢查询持续占用数据库工作线程，导致活跃线程数达到线程池配置的上限，新连接无法立即获得工作线程。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "由于活跃线程数已达上限，新到达的查询请求无法立即执行，必须在队列中等待，导致这些查询的端到端响应时间（包含等待时间）显著升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-018",
+        "mechanism": "响应时间升高的查询在等待线程或执行期间，其会话状态在pg_stat_activity视图中持续显示为'active'，导致该视图中积压了大量活跃会话记录。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-014",
+        "mechanism": "大量活跃查询占满了所有工作线程，导致后续到达的查询请求无法被立即处理，只能在线程池的等待队列中积压，监控系统检测到队列长度持续增长并触发告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-014",
+        "OB-015"
+      ],
+      "refutation_evidence": "DBA检查了数据库参数`thread_pool_attr`，发现其配置为`'16,2,(cpubindinfo:0-15)'`，即16个工作组，每组2个线程，共32个线程。对比历史业务高峰期的并发连接数（平均20-25），此配置是充足的。问题出现时，实际并发连接数并未超过30，因此配置不足不是主要原因。"
+    }
+  ],
+  "narrative": {
+    "title": "报表查询性能劣化导致线程池队列积压",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "'16,2,(cpubindinfo:0-15)'",
+        "max_connections": "500"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库集群的‘线程池等待队列长度’指标持续超过阈值（>50），并有少量应用报错提示‘连接超时’或‘获取连接失败’。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到其中一个CN节点，首先检查集群状态和线程池使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session group by state;\"",
+          "gsql -d postgres -c \"SHOW thread_pool_attr;\""
+        ],
+        "findings": "1. 会话状态显示大量'active'状态的会话（约30个）。2. 线程池配置为32个线程。初步怀疑是线程池配置不足（B4-RC-01）。",
+        "observed_obs": [
+          "OB-018",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "通过对比配置与历史并发量，排除了B4-RC-01。具体见red_herrings。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "排除配置问题后，DBA深入分析当前正在执行的SQL，以确定是什么占用了线程。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query, application_name FROM dbe_perf.session WHERE state = 'active' ORDER BY query_start LIMIT 10;\""
+        ],
+        "findings": "发现多个来自同一报表应用的会话，执行时间都超过了1小时，查询语句涉及多张大表的关联和聚合，且没有使用索引（显示为Seq Scan）。这些慢查询是线程的主要占用者。",
+        "observed_obs": [
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA进一步分析这些慢查询的执行计划，并检查相关表的统计信息。",
+        "commands_run": [
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) <其中一个慢查询SQL>\""
+        ],
+        "confirmed_rc": "B4-RC-02",
+        "evidence": "执行计划显示关键查询路径发生了全表扫描（OB-001），且`n_tup_ins`远大于`n_live_tup`，表明统计信息严重滞后（OB-006），导致优化器生成了低效的执行计划。多个此类查询并发执行，每个都长时间占用一个工作线程，最终导致线程池资源被耗尽，新请求在队列中积压。根本原因是‘大量慢查询长期占用线程’（B4-RC-02），而慢查询的根源是缺少索引和统计信息滞后。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取短期和长期措施缓解问题并防止复发。",
+        "actions_taken": [
+          "1. 短期：通过`pg_terminate_backend()`终止部分运行时间过长的报表查询，快速释放线程池资源。",
+          "2. 中期：为报表查询涉及的关键表添加合适的索引。",
+          "3. 长期：调整`autovacuum`相关参数（`autovacuum_vacuum_scale_factor`, `autovacuum_analyze_scale_factor`），降低触发阈值，确保统计信息及时更新。",
+          "4. 优化：建议业务方对报表查询进行分页或限制数据范围，并考虑使用物化视图。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

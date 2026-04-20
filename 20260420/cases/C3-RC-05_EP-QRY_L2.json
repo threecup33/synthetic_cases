@@ -1,0 +1,158 @@
+{
+  "case_id": "C3-RC-05_EP-QRY_L2",
+  "rc_node": {
+    "id": "C3-RC-05",
+    "canonical_name": "日志文件无限增长"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-05",
+        "type": "RC",
+        "canonical_name": "日志文件无限增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-05",
+        "to": "OB-024",
+        "mechanism": "由于日志文件（如 pg_log/ 下的运行日志）未配置日志轮转或日志级别设置不当（如 log_min_duration_statement=0），导致日志文件持续写入且无限增长，快速消耗磁盘空间。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-031",
+        "mechanism": "当数据盘（通常与日志文件同盘）使用率超过95%后，文件系统剩余空间不足，导致数据库进程（如 backend、checkpointer）在写入WAL、数据文件或临时文件时，I/O操作因等待可用块分配而排队，磁盘I/O等待时间（await）急剧上升。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-004",
+        "mechanism": "存储读写延迟（await）的持续高位，导致所有依赖磁盘I/O的数据库操作（如全表扫描、索引扫描、WAL写入、checkpoint刷脏）都变得缓慢，最终表现为应用层感知的查询响应时间普遍升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "日志文件无限增长导致磁盘满，引发查询性能全面劣化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "log_directory": "pg_log",
+        "log_min_duration_statement": "0",
+        "log_rotation_age": "0",
+        "log_rotation_size": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示多个核心业务查询的响应时间（P99）从平时的毫秒级飙升至数秒甚至数十秒，用户投诉页面加载超时。通过 gsql 连接到主库，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "初步怀疑是SQL性能问题或资源争抢。首先检查数据库活动会话和锁情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state='active' LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid FROM pg_locks l JOIN dbe_perf.session s ON l.pid = s.pid WHERE NOT granted;\""
+        ],
+        "findings": "活动会话中并未发现大量锁等待（wait_event_type 多为 IO），且查询本身并不复杂。排除了锁竞争（B3）和语句Hang（B2）的常见原因。",
+        "observed_obs": [],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01（未发现大量未授权的锁等待）",
+          "B2-RC-02（会话状态为active而非idle in transaction，且I/O等待是现象而非原因）"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "转向检查系统资源。使用操作系统命令检查数据库所在服务器的磁盘和I/O状态。",
+        "commands_run": [
+          "df -h /data",
+          "iostat -x 1 5",
+          "du -sh /data/gaussdb/data/pg_log/"
+        ],
+        "findings": "发现 /data 分区使用率已达98%。iostat显示磁盘 await 指标持续在200ms以上，util接近100%。进一步发现 /data/gaussdb/data/pg_log/ 目录大小异常，达到200GB，且内部有大量巨大的 .log 文件。",
+        "observed_obs": [
+          "OB-024",
+          "OB-031"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-01",
+          "C3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（检查主要业务表大小无异常膨胀）",
+          "C3-RC-01（检查WAL目录 pg_xlog 大小正常，且归档状态正常）"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "深入分析日志配置和增长原因。检查数据库日志相关参数，并查看最新日志内容。",
+        "commands_run": [
+          "gsql -d postgres -c \"SHOW log_min_duration_statement; SHOW log_rotation_age; SHOW log_rotation_size;\"",
+          "tail -n 100 /data/gaussdb/data/pg_log/postgresql-2024-*.log | head -20"
+        ],
+        "confirmed_rc": "C3-RC-05",
+        "evidence": "关键证据：1. 参数 `log_min_duration_statement=0`，导致所有SQL语句无论执行时间长短都被记录。2. 参数 `log_rotation_age` 和 `log_rotation_size` 均为0，意味着日志文件永不轮转。3. 查看日志内容，充满了大量执行时间极短（<1ms）的简单查询记录。这证实了由于配置不当，运行日志记录了海量冗余信息且无限增长，最终撑满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘并修正日志配置，防止问题复发。",
+        "actions_taken": [
+          "1. 紧急清理：使用 `find /data/gaussdb/data/pg_log -name '*.log' -mtime +7 -delete` 删除7天前的历史日志文件（保留近期用于排查）。",
+          "2. 立即释放空间：清理后，磁盘使用率下降至70%。",
+          "3. 动态调整配置：通过 gsql 执行 `ALTER SYSTEM SET log_min_duration_statement TO 1000;` (记录超过1秒的语句)。",
+          "4. 配置日志轮转：`ALTER SYSTEM SET log_rotation_age TO '1d'; ALTER SYSTEM SET log_rotation_size TO '100MB';`。",
+          "5. 重载配置：`SELECT pg_reload_conf();`。",
+          "6. 监控验证：观察磁盘I/O await 指标迅速回落至正常水平（<10ms），应用查询响应时间恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

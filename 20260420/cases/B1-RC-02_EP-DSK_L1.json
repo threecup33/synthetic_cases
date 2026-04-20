@@ -1,0 +1,119 @@
+{
+  "case_id": "B1-RC-02_EP-DSK_L1",
+  "rc_node": {
+    "id": "B1-RC-02",
+    "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-02",
+        "type": "RC",
+        "canonical_name": "autoanalyze被禁用或阈值过高致analyze长期未执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-02",
+        "to": "OB-003",
+        "mechanism": "由于autoanalyze被禁用，核心业务表在经历大规模数据导入后，统计信息严重滞后。优化器基于过时的统计信息（如行数、数据分布）生成了错误的执行计划，导致原本使用索引的查询变为全表扫描。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-024",
+        "mechanism": "执行计划突变为全表扫描后，大量并发查询对同一张大表进行顺序读，产生了远超预期的磁盘I/O负载。持续的高I/O压力导致数据库进程（如backend、bgwriter）写入WAL日志和脏数据页的速度变慢，大量脏页积压在内存中，最终在checkpoint时集中刷盘，瞬时I/O压力剧增，系统监控显示磁盘使用率（IOPS/吞吐）持续超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因autoanalyze禁用导致统计信息滞后，引发全表扫描与磁盘I/O告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_analyze_threshold": "50",
+        "autovacuum_analyze_scale_factor": "0.1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点所在服务器的磁盘I/O使用率持续超过95%阈值，告警持续15分钟未恢复。同时，业务侧反馈多个关键查询响应变慢。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主节点，首先排除系统级问题。使用iostat确认磁盘await和%util指标异常高。随后连接数据库，检查当前活跃会话和慢查询。",
+        "commands_run": [
+          "iostat -x 1 5",
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT query, total_time, calls FROM dbe_perf.statement ORDER BY total_time DESC LIMIT 10;\""
+        ],
+        "findings": "iostat显示磁盘await高达数百毫秒。数据库会话中发现大量状态为‘active’的查询，其wait_event_type多为‘IO’，且执行的SQL语句都涉及同一张核心订单表（orders）。慢查询视图显示这些查询的总耗时和调用次数在近期急剧上升。",
+        "observed_obs": [
+          "OB-018",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-02",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01 (随机读负载突增)：检查发现当前并无新的随机读密集型业务上线。C4-RC-02 (checkpoint)：检查pg_stat_bgwriter，近期checkpoint并未异常频繁。B1-RC-01 (缺少索引)：确认orders表在查询条件字段上已存在索引。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "针对orders表的慢查询，获取其执行计划，并与历史正常计划对比。同时检查该表的统计信息情况。",
+        "confirmed_rc": "B1-RC-02",
+        "evidence": "1. 执行 `gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE create_date > '2024-01-01';\"`，发现执行计划从‘Index Scan’突变为‘Seq Scan’。\n2. 执行 `gsql -d postgres -c \"SELECT schemaname, tablename, last_analyze, last_autoanalyze, n_mod_since_analyze FROM pg_stat_all_tables WHERE tablename = 'orders';\"`，发现last_autoanalyze时间为两周前，而n_mod_since_analyze（自上次analyze后的修改行数）高达200万行。\n3. 检查autoanalyze配置：`gsql -d postgres -c \"SHOW autovacuum; SHOW autovacuum_analyze_threshold; SHOW autovacuum_analyze_scale_factor;\"`，发现autovacuum为on，但autovacuum_analyze_threshold被误设置为5000（默认50），autovacuum_analyze_scale_factor为0.5（默认0.1）。这意味着表数据变化需要超过 (5000 + 0.5 * 表大小) 行才会触发autoanalyze，阈值过高，导致近期的大批量数据导入后未及时更新统计信息。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即手动更新统计信息以快速恢复，并修正错误的autoanalyze配置以防止复发。",
+        "actions_taken": [
+          "1. 在业务低峰期，对orders表执行手动analyze：`gsql -d postgres -c \"ANALYZE VERBOSE orders;\"`。",
+          "2. 将autovacuum_analyze_threshold和autovacuum_analyze_scale_factor参数恢复为推荐值或默认值：`gsql -d postgres -c \"ALTER SYSTEM SET autovacuum_analyze_threshold TO 50; ALTER SYSTEM SET autovacuum_analyze_scale_factor TO 0.1;\"`，并重启数据库使配置生效。",
+          "3. 观察磁盘I/O使用率在手动analyze后迅速回落至正常水平，业务查询恢复使用索引扫描，响应时间恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

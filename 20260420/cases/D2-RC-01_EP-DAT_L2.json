@@ -1,0 +1,129 @@
+{
+  "case_id": "D2-RC-01_EP-DAT_L2",
+  "rc_node": {
+    "id": "D2-RC-01",
+    "canonical_name": "硬件故障致数据页损坏"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-01",
+        "type": "RC",
+        "canonical_name": "硬件故障致数据页损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-054",
+        "type": "OB",
+        "canonical_name": "DN启动时数据目录I/O错误",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-01",
+        "to": "OB-054",
+        "mechanism": "存储介质（如SSD/HDD）出现物理坏块或固件错误，导致数据库进程在读取或写入数据文件时，底层文件系统或驱动返回I/O错误。"
+      },
+      {
+        "from": "OB-054",
+        "to": "OB-056",
+        "mechanism": "GaussDB DN进程在启动或运行中，尝试读取损坏的数据页以进行恢复或正常查询，遭遇不可恢复的I/O错误，导致进程保护性崩溃（panic）并退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-048",
+        "mechanism": "DN进程崩溃后，集群管理组件（CM）或运维人员尝试重启该DN。在启动的恢复阶段，数据库会读取WAL日志并重放以应用更改，同时会校验数据页的checksum。当读取到硬件故障损坏的页面时，checksum校验失败，阻止数据库完成启动，并在日志中报错。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备集群备DN因磁盘坏块导致启动失败并报checksum错误",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "data_checksums": "on",
+        "page_verification": "checksum"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示，集群备节点（Standby）状态异常，由“Normal”变为“Unknown”。同时，数据库日志巡检脚本捕获到备节点pg_log中有大量“invalid page in block”的PANIC级别错误日志。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到管理节点，使用cm_ctl查询集群状态，确认备DN已下线。尝试通过gs_ctl手动启动备库，启动过程很快失败。检查备库最新的启动日志（pg_log）。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "gs_ctl start -D /gaussdb/data/dn1 -M standby",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-2024-*.log"
+        ],
+        "findings": "1. cm_ctl显示备DN状态为Down。2. gs_ctl启动命令迅速返回失败。3. 日志末尾显示：`PANIC: invalid page in block 41943 of relation base/16384/52001` 和 `page verification failed, calculated checksum 12345 but expected 67890`。这表明在数据页恢复或读取时checksum校验失败。",
+        "observed_obs": [
+          "OB-056",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-04 (存储层静默错误)。虽然症状类似，但静默错误可能在无I/O错误的情况下发生。后续排查发现了明确的I/O错误日志，指向硬件故障。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "为了定位问题根源，DBA进一步搜索了在备DN进程首次异常退出前的系统日志（/var/log/messages）和数据库日志。",
+        "confirmed_rc": "D2-RC-01",
+        "evidence": "在备DN首次崩溃时间点附近的数据库日志中，发现早于checksum错误的日志条目：`ERROR: could not read block 41943 in file \"/gaussdb/data/dn1/base/16384/52001\": Input/output error`。同时，操作系统日志（/var/log/messages）中在同一时间戳附近有磁盘驱动报错：`sd 0:0:0:0: [sda] Uncorrectable sector error`。这明确将数据页损坏与底层磁盘硬件故障关联起来。损坏发生在主库数据同步到备库的过程中或备库自身写入时，被损坏的页面在后续读取时触发了I/O错误（OB-054），导致进程退出（OB-056），最终在重启恢复时被checksum机制捕获（OB-048）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "确认故障盘后，进行硬件更换和数据重建。",
+        "actions_taken": [
+          "1. 联系硬件运维团队，根据系统日志定位故障磁盘并安排更换。",
+          "2. 由于是备节点，采用重建方式恢复：a) 在更换新盘后，清理原备DN数据目录。b) 使用gs_basebackup工具从当前主节点拉取一份全新的全量备份：`gs_basebackup -D /gaussdb/data/dn1_new -h <primary_ip> -p <port> -U replica -W`。c) 配置新的recovery.conf并启动备库。",
+          "3. 监控主备复制延迟直至追平，集群恢复一主一备正常状态。",
+          "4. 建议对生产环境磁盘增加更频繁的SMART健康检查。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

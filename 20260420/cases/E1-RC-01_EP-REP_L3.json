@@ -1,0 +1,159 @@
+{
+  "case_id": "E1-RC-01_EP-REP_L3",
+  "rc_node": {
+    "id": "E1-RC-01",
+    "canonical_name": "网络带宽不足致同步延迟"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-01",
+        "type": "RC",
+        "canonical_name": "网络带宽不足致同步延迟",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-01",
+        "to": "OB-032",
+        "mechanism": "主备节点间网络带宽不足，导致WAL数据传输速率受限，网络接口带宽使用率持续饱和。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络带宽饱和导致数据包在交换机/网卡缓冲区排队，队列满后引发丢包，网络设备丢包率上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-035",
+        "mechanism": "网络丢包导致TCP重传超时，主库的WAL sender进程与备库的WAL receiver进程之间的TCP连接不稳定，频繁断开重连。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-025",
+        "mechanism": "WAL sender进程频繁断开重连期间，已生成的WAL日志无法持续发送给备库，在主库的pg_xlog/pg_wal目录下持续堆积，导致目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-034",
+        "mechanism": "主库WAL日志堆积，备库接收和回放的LSN位置（replay_lsn）与主库当前LSN位置（sent_lsn）之间的差距持续拉大，表现为复制延迟持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E1-RC-02",
+      "wrong_rc_name": "备库I/O能力不足（apply lag）",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "通过gsql连接备库，查询dbe_perf.replay_stat视图，发现replay_lag_time（回放延迟时间）远小于receive_lag_time（接收延迟时间）。同时，使用iostat检查备库磁盘I/O，发现磁盘utilization和await值均处于正常水平，排除了备库I/O瓶颈导致apply lag的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "主备复制延迟持续升高，根因为网络带宽不足",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_sender_timeout": "60s",
+        "replconninfo1": "localhost=192.168.1.10 localport=5432 remotehost=192.168.1.11 remoteport=5432"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主备复制延迟（replication lag）持续升高，已超过10分钟，且延迟曲线呈线性增长趋势。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查复制状态和WAL发送情况。",
+        "commands_run": [
+          "gsql -p 5432 -d postgres -c \"SELECT pid, state, sent_location, write_location, flush_location, replay_location FROM pg_stat_get_wal_senders();\"",
+          "gsql -p 5432 -d postgres -c \"SELECT * FROM dbe_perf.replication_slots;\"",
+          "du -sh /gaussdb/data/db1/pg_xlog/"
+        ],
+        "findings": "发现主库WAL sender进程状态在‘startup’和‘streaming’间频繁切换，sent_location增长缓慢。pg_xlog目录大小已达50GB，远超正常水平。",
+        "observed_obs": [
+          "OB-035",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-02",
+          "E1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-02 (通过检查备库I/O和回放状态排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "排除备库I/O问题后，怀疑网络问题。检查主备节点间的网络状况。",
+        "confirmed_rc": "E1-RC-01",
+        "evidence": "在主库节点执行 `sar -n DEV 1 10`，发现主备互联网卡（eth1）的rxkB/s和txkB/s持续接近1Gbps（网卡上限），且`rxdrop/s`和`txdrop/s`有计数。在备库节点执行 `ping -f -c 1000 192.168.1.10`，发现有约2%的丢包率。结合网络监控历史数据，发现告警前业务进行了大规模数据迁移，占用了大量跨节点带宽，导致主备同步带宽不足。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时限制数据迁移任务的带宽，并规划扩容主备间网络带宽。",
+        "actions_taken": [
+          "与业务方协调，将正在进行的大数据迁移任务限速至500Mbps。",
+          "监控复制延迟，确认延迟开始下降并恢复稳定。",
+          "提交网络扩容工单，将主备间链路从1Gbps升级至10Gbps。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

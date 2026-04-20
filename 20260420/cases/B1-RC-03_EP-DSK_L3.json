@@ -1,0 +1,161 @@
+{
+  "case_id": "B1-RC-03_EP-DSK_L3",
+  "rc_node": {
+    "id": "B1-RC-03",
+    "canonical_name": "autovacuum被禁用或配置不当"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum被禁用或配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-03",
+        "to": "OB-007",
+        "mechanism": "autovacuum进程被禁用或配置的清理阈值过高，导致无法及时清理UPDATE/DELETE操作产生的死元组，死元组在表中持续累积。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-003",
+        "mechanism": "表中死元组比例过高，导致优化器基于统计信息估算的行数严重失真，原本使用索引的计划成本估算变高，从而选择了全表扫描计划。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "执行计划从高效的索引扫描（Index Scan）突变为低效的全表扫描（Seq Scan），导致需要读取的数据页数量剧增。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "大量全表扫描操作需要从磁盘读取海量数据页，导致磁盘I/O请求队列积压，磁盘await时间（I/O等待时间）持续升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-024",
+        "mechanism": "磁盘I/O等待时间高，导致数据库进程（如autovacuum、查询）执行缓慢，数据写入和清理效率降低，表空间无法及时回收，磁盘使用率持续增长直至超过阈值。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-003"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到数据库，使用 `\\d+` 命令检查了业务核心表，确认相关查询字段上已存在B-tree索引。进一步使用 `EXPLAIN (ANALYZE, BUFFERS) SELECT ...` 分析慢查询，发现执行计划显示‘Seq Scan on table_name’，但‘Index Cond:’部分为空，且‘Rows Removed by Filter:’数量巨大，表明优化器评估后主动放弃了索引扫描，而非索引缺失。同时查询 `dbe_perf.statement` 视图，发现同一SQL的历史执行计划曾使用过索引扫描，排除了索引不存在的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "因autovacuum配置不当导致死元组堆积、计划劣化与磁盘空间耗尽",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "off",
+        "autovacuum_vacuum_scale_factor": "0.5"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点数据盘使用率超过90%阈值，且仍在持续增长。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主节点，首先检查数据库总体大小和表空间使用情况，发现业务主库大小异常。同时，业务方反馈多个核心查询响应时间从几分钟延长到数十分钟，应用出现超时。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pg_database_size('业务库名');\"",
+          "gsql -d 业务库名 -c \"SELECT schemaname, tablename, pg_total_relation_size(schemaname||'.'||tablename) as size FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY size DESC LIMIT 5;\""
+        ],
+        "findings": "业务数据库总大小在过去一周内增长了约40%，远超业务数据增量预期。几个核心业务表物理尺寸巨大。同时，通过 `top` 和 `iostat -x 1` 命令观察到数据库进程磁盘读await时间持续在100ms以上，CPU iowait较高。",
+        "observed_obs": [
+          "OB-027",
+          "OB-028",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (已通过检查索引存在性和分析历史执行计划排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "排除索引缺失后，DBA开始分析表膨胀和查询计划劣化的原因。检查表的死元组情况和autovacuum状态。",
+        "confirmed_rc": "B1-RC-03",
+        "evidence": "1. 执行 `gsql -d 业务库名 -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, round(n_dead_tup::numeric/(n_live_tup+n_dead_tup),2) as dead_ratio FROM pg_stat_user_tables WHERE n_live_tup > 0 ORDER BY dead_ratio DESC LIMIT 5;\"`，发现多个核心表的死元组比例（dead_ratio）超过30%，严重超标。\n2. 执行 `gsql -d postgres -c \"SHOW autovacuum; SHOW autovacuum_vacuum_scale_factor;\"`，发现 `autovacuum` 参数被设置为 `off`，且 `autovacuum_vacuum_scale_factor` 为0.5（意味着死元组占比超过50%才会触发清理，阈值过高）。\n3. 查询 `dbe_perf.thread_wait_status` 视图，未发现活跃的autovacuum worker进程。结合高死元组比例，确认autovacuum机制未生效。\n4. 对高死元比例的表手动执行 `VACUUM ANALYZE` 后，再次执行问题SQL，执行计划恢复为索引扫描，响应时间恢复正常。这证实了死元组堆积是计划劣化和I/O压力的直接原因，而根本原因是autovacuum被禁用且阈值配置不当。"
+      },
+      {
+        "phase": "resolution",
+        "description": "启用autovacuum并调整参数，立即清理膨胀表，并设置监控。",
+        "actions_taken": [
+          "1. 通过gsql执行 `ALTER SYSTEM SET autovacuum = on;` 和 `ALTER SYSTEM SET autovacuum_vacuum_scale_factor = 0.05;`（调整为5%）。",
+          "2. 执行 `SELECT pg_reload_conf();` 使配置生效。",
+          "3. 在业务低峰期，对死元组比例最高的表使用 `VACUUM FULL` 命令回收物理空间。",
+          "4. 将表死元组比例和autovacuum活动状态加入日常监控。",
+          "5. 建议开发规范，避免在事务中长时间持有大量更新/删除操作。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,162 @@
+{
+  "case_id": "A5-RC-02_EP-REP_L3",
+  "rc_node": {
+    "id": "A5-RC-02",
+    "canonical_name": "倒换脚本配置错误"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-02",
+        "type": "RC",
+        "canonical_name": "倒换脚本配置错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-02",
+        "to": "OB-035",
+        "mechanism": "容灾倒换脚本中错误配置了备库的复制连接参数（如replconninfo），导致主库的WAL sender进程无法与备库建立或维持稳定的复制连接，从而频繁断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-044",
+        "mechanism": "WAL sender进程的持续断开被集群管理组件（CM）感知，CM误判主库异常，触发了选主流程。但由于备库也因配置问题无法正常参与，选主流程无法选出新的主节点。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-043",
+        "mechanism": "选主流程长时间未完成，导致集群无法形成有效多数派，CM将集群状态标记为降级运行，部分服务受限。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-055",
+        "mechanism": "在降级状态下，CM尝试提升一个备DN为主DN以恢复服务。但该备DN因接收到的复制参数错误，其WAL receiver进程无法正常工作，导致其数据落后且状态不健康，因此拒绝CM发起的接管请求。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-034",
+        "mechanism": "备DN拒绝接管后，主备复制关系实际上已中断。虽然旧的WAL sender进程可能间歇性尝试重连，但无法成功，导致sent_lsn不再增长，而备库的replay_lsn停滞，从监控视角看复制延迟持续线性升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA使用 `ping` 和 `traceroute` 命令检查主备节点间网络，确认网络连通性正常，无丢包和延迟异常。同时，检查操作系统防火墙规则和 GaussDB 的 `pg_hba.conf` 配置，确认复制所需的端口和IP访问权限均正确，排除了网络层中断的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换脚本参数错误导致主备复制中断与集群降级",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_6002, dn_6003)",
+        "replconninfo1": "localhost=192.168.1.101 localport=26001 localheartbeatport=26002 remotehost=192.168.1.102 remoteport=26001 remoteheartbeatport=26002"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示生产集群（一主两备）中，备DN_6002与主DN_6001间的复制延迟持续升高，已超过10分钟，且延迟值不断增长。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主DN_6001节点，首先检查复制状态。使用gsql连接数据库，查询 `pg_stat_replication` 视图，发现到备DN_6002的WAL sender进程状态为 `startup` 或频繁在 `startup` 与 `catchup` 间切换，`state` 不稳定，且 `sent_lsn` 长时间不更新。同时，CM管理界面显示集群状态异常。",
+        "commands_run": [
+          "gsql -p 26000 -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication WHERE application_name='dn_6002';\"",
+          "cm_ctl query -Cvd",
+          "tail -100 /gaussdb/data/dn_6001/pg_log/postgresql-$(date +%Y-%m-%d).log | grep -E 'sender|startup|terminating'"
+        ],
+        "findings": "1. `pg_stat_replication` 中对应备DN_6002的行，state字段异常，sent_lsn停滞。2. CM查询结果显示集群状态为“Degraded”。3. 主DN日志中出现大量“FATAL: terminating wal sender process due to replication timeout”或“could not connect to the primary server: invalid connection info string”的错误。",
+        "observed_obs": [
+          "OB-035",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过检查网络和基础连接配置排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "排除网络问题后，DBA怀疑是复制配置问题。检查主DN的 `postgresql.conf` 中 `replconninfo` 配置，发现指向备DN_6002的配置项中 `remotehost` 的IP地址被错误地配置为了一个不存在的地址（如192.168.1.103）。经与运维团队核实，该错误配置源于前一天晚上执行的容灾演练倒换脚本。该脚本在修改复制配置以模拟切换时，错误地写入了测试环境的IP，且脚本执行后未进行有效性校验。",
+        "confirmed_rc": "A5-RC-02",
+        "evidence": "1. 主DN配置文件 `postgresql.conf` 中 `replconninfo` 参数包含错误的备库IP。2. 与变更记录核对，确认该配置变更是由自动化倒换脚本 `/opt/scripts/failover_test.sh` 在特定时间点执行。3. 检查该脚本，发现其中硬编码了错误的IP变量 `STANDBY_IP='192.168.1.103'`，而实际的备DN_6002 IP应为192.168.1.102。CM日志也显示因复制中断触发了选主，但因备库状态异常导致流程未完成。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 立即停止错误的倒换脚本后续计划任务。2. 手动更正主DN_6001的 `postgresql.conf` 中的 `replconninfo` 参数，将 `remotehost` 修正为正确的备DN_6002 IP (192.168.1.102)。3. 执行 `gs_ctl reload -D /gaussdb/data/dn_6001` 重载配置。4. 观察 `pg_stat_replication`，确认WAL sender进程状态恢复为 `streaming`，sent_lsn开始推进。5. 在CM界面确认集群状态从“Degraded”恢复为“Normal”。6. 修订倒换脚本，增加配置修改后的连接测试和参数校验步骤。",
+        "actions_taken": [
+          "停止错误脚本",
+          "修正replconninfo配置",
+          "重载数据库配置",
+          "验证复制状态恢复",
+          "修复自动化脚本"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

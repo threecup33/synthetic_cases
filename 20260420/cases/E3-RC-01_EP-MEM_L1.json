@@ -1,0 +1,121 @@
+{
+  "case_id": "E3-RC-01_EP-MEM_L1",
+  "rc_node": {
+    "id": "E3-RC-01",
+    "canonical_name": "前置环境条件检查未通过"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-01",
+        "type": "RC",
+        "canonical_name": "前置环境条件检查未通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-01",
+        "to": "OB-015",
+        "mechanism": "运维人员执行在线扩容操作（如增加CN节点或调整DN线程池参数），但操作脚本的前置检查逻辑存在缺陷，未正确评估当前系统负载和资源余量，导致在业务高峰期并发连接数已接近线程池上限时，仍允许执行了会增加线程池容量的配置变更。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-019",
+        "mechanism": "线程池容量被动态调高后，数据库进程（如gaussdb）尝试fork更多工作线程来处理新连接。由于未考虑OS剩余内存，大量新线程的创建瞬间消耗了所有可用内存，导致系统内存耗尽，触发Linux OOM Killer，强制终止了数据库主进程或其他关键进程以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "在线扩容操作触发OOM，集群节点宕机",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "thread_pool_attr": "'16,128,128'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出告警，显示集群中一个CN节点的数据库进程（gaussdb）突然消失，该节点上的所有客户端连接中断。同时，操作系统日志（/var/log/messages）中出现'OOM killer'关键字，显示gaussdb进程因内存不足被强制终止。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录故障节点，首先检查数据库日志（$GAUSSLOG/pg_log/）。发现日志在进程终止前有大量新连接建立的记录，但无错误或崩溃堆栈。随后检查系统资源历史，发现故障前瞬间内存使用率从70%飙升至100%。通过`dmesg | grep -i oom`确认OOM Killer行为。同时，使用`cm_ctl query -Cvid`确认该CN节点状态为Down。",
+        "commands_run": [
+          "tail -100 $GAUSSLOG/pg_log/postgresql-*.log",
+          "dmesg | grep -i oom",
+          "cm_ctl query -Cvid",
+          "free -h",
+          "gsql -p 25308 postgres -c \"SELECT count(*) FROM dbe_perf.session_stat;\""
+        ],
+        "findings": "1. 数据库日志无异常错误，进程是突然被OS杀死的。2. dmesg显示OOM Killer因内存不足杀死了gaussdb进程。3. 故障发生前，通过gsql查询到的活跃会话数接近128个（线程池工作线程上限）。",
+        "observed_obs": [
+          "OB-019",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-02",
+          "C2-RC-05",
+          "E3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-02 (work_mem过大致并发内存消耗)：检查postgresql.conf，work_mem配置为64MB，属于合理范围，且故障前并无大量复杂查询执行记录。",
+          "C2-RC-05 (大量并发hash join同时持有内存)：查询dbe_perf.session_stat和dbe_perf.operator_history，未发现故障时刻有异常多的Hash操作。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步排查故障时间点附近的运维操作记录。发现运维团队在故障发生前约2分钟，通过自动化平台对一个DN节点执行了'在线调整线程池'的操作，旨在将`thread_pool_attr`从'16,128,128'调整为'32,256,256'。检查该自动化操作的执行日志，发现其前置检查脚本仅检查了目标DN节点的配置文件和进程状态，但未检查当前系统的内存使用率、活跃连接数以及整个集群的负载情况。",
+        "confirmed_rc": "E3-RC-01",
+        "evidence": "1. 运维平台操作日志明确显示执行了`gs_guc reload -Z datanode -N <node> -I <instance> -c \"thread_pool_attr='32,256,256'\"`命令。2. 该操作的'前置检查'模块日志显示'Check Passed'，但其检查项列表中没有'系统剩余内存'和'当前活跃线程数占比'。3. 结合故障时间点与操作时间点完全吻合，以及故障表现为瞬间内存耗尽，确认是此次未通过充分前置检查的运维操作直接导致了线程池扩容，进而引发OOM。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 立即修复自动化运维脚本的前置检查逻辑，增加对系统剩余内存、当前活跃连接/线程数占线程池上限比例等关键资源的检查，并设置安全阈值。2. 对于此类在线变更，强制要求在业务低峰期执行。3. 重启故障CN节点（`cm_ctl start -n <node> -D <data_dir>`），集群恢复正常。",
+        "actions_taken": [
+          "修改运维平台脚本，增加内存和连接数检查：`free -m | awk '/^Mem:/{if ($7 < 2048) exit 1}'` 和 `gsql -c \"SELECT count(*) FROM dbe_perf.session_stat WHERE pid != pg_backend_pid();\"` 并与阈值比较。",
+          "执行 `cm_ctl start -n cn1 -D /gaussdb/data/cn1` 重启故障CN节点。",
+          "在集群管理规范中明确在线资源调整的操作窗口和审批流程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

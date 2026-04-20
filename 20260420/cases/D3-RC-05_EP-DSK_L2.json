@@ -1,0 +1,134 @@
+{
+  "case_id": "D3-RC-05_EP-DSK_L2",
+  "rc_node": {
+    "id": "D3-RC-05",
+    "canonical_name": "资源限制触发（statement_timeout/memory limit）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-05",
+        "type": "RC",
+        "canonical_name": "资源限制触发（statement_timeout/memory limit）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-05",
+        "to": "OB-005",
+        "mechanism": "由于statement_timeout参数被设置为0（无限制），一个执行计划错误的批量UPDATE语句（缺少WHERE条件）开始执行，导致全表更新。该语句因需要修改海量数据而长时间运行，无法自动终止。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-027",
+        "mechanism": "长时间运行的UPDATE语句持续生成大量新元组（新版本行），同时产生大量死元组。由于事务未提交，这些死元组无法被清理，导致表文件物理大小（pg_database_size）在短时间内急剧增长。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库数据目录（pgdata）所在的磁盘分区，因表文件（数据文件）的异常快速膨胀，可用空间迅速耗尽，触发磁盘使用率超过预设的90%告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因statement_timeout未设限导致误操作语句耗尽磁盘空间",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "statement_timeout": "0",
+        "autovacuum": "on",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）所在服务器的 /data 分区磁盘使用率达到 92%，超过 90% 的告警阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录服务器，确认磁盘使用情况，并定位到是数据库数据目录占用空间异常增长。随后连接数据库，检查数据库总体大小和活跃会话。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/pgdata/base/* | sort -rh | head -10",
+          "gsql -p 26000 -d postgres -c \"SELECT pg_database.datname, pg_size_pretty(pg_database_size(pg_database.datname)) AS size FROM pg_database ORDER BY pg_database_size(pg_database.datname) DESC;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT pid, query_start, state, query, application_name FROM dbe_perf.session WHERE state = 'active' ORDER BY query_start;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum FROM pg_stat_user_tables WHERE n_dead_tup > 100000 ORDER BY n_dead_tup DESC LIMIT 5;\""
+        ],
+        "findings": "1. /data/pgdata/base/16384 目录（业务数据库）大小在过去一小时内增长了约 200GB。2. 数据库总大小显示业务库异常增大。3. 发现一个已运行超过50分钟的活跃UPDATE会话，其SQL文本为 `UPDATE large_table SET status = 'processed';`，该表有数亿行数据，且没有WHERE条件。4. 该large_table的n_dead_tup已超过5000万，但last_autovacuum为空，因为更新事务未提交，autovacuum无法清理死元组。",
+        "observed_obs": [
+          "OB-027",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "B1-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03: 表/索引膨胀致空间持续增长。排除原因：空间增长是近一小时内发生的，而非长期缓慢膨胀，且n_dead_tup激增与一个明确的长时间运行UPDATE语句直接相关。",
+          "B1-RC-06: autovacuum清理速率追不上写入产生死元组速率。排除原因：当前问题是单个事务产生巨量死元组且未提交，autovacuum进程因无法获得锁而根本未启动，而非速率问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA检查数据库参数配置，并分析该问题语句为何能长时间运行而不被终止。",
+        "confirmed_rc": "D3-RC-05",
+        "evidence": "执行 `gsql -p 26000 -d postgres -c 'SHOW statement_timeout;'`，结果显示 `statement_timeout` 参数值为 `0`，表示语句执行没有时间限制。结合调查阶段发现的、缺少WHERE条件的误操作UPDATE语句，确认根因为：资源限制（statement_timeout）未被设置，导致一个本应被及时终止的误操作语句长时间运行，持续产生死元组并占用磁盘空间。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先终止问题会话以阻止空间进一步增长，然后清理死元组回收空间，最后修正配置防止类似问题。",
+        "actions_taken": [
+          "1. 使用 `SELECT pg_terminate_backend(pid);` 终止长时间运行的UPDATE会话。",
+          "2. 在业务低峰期，对 `large_table` 执行 `VACUUM FULL` 以回收物理空间。",
+          "3. 修改数据库参数，设置合理的 `statement_timeout`（例如 `10min`）：`gs_guc reload -Z datanode -N all -I all -c \"statement_timeout=600000\"`。",
+          "4. 建议开发规范中增加对无WHERE条件的UPDATE/DELETE语句的审核要求，并在测试环境设置更短的statement_timeout。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

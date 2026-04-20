@@ -1,0 +1,120 @@
+{
+  "case_id": "A4-RC-02_EP-DSK_L1",
+  "rc_node": {
+    "id": "A4-RC-02",
+    "canonical_name": "CN磁盘满致WAL写入失败"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-02",
+        "type": "RC",
+        "canonical_name": "CN磁盘满致WAL写入失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-02",
+        "to": "OB-025",
+        "mechanism": "CN节点磁盘空间耗尽，导致WAL日志文件无法被归档进程清理或回收，WAL目录（pg_xlog）持续累积，无法释放空间。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL日志文件是数据库运行的关键组件，其目录（pg_xlog）的异常增长直接占用了大量磁盘空间，最终导致整个磁盘分区的使用率超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点磁盘满导致WAL写入失败引发磁盘告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示集群中一个CN节点的磁盘使用率达到98%，超过预设的90%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录告警CN节点，首先检查磁盘空间占用最大的目录。发现pg_xlog目录（WAL日志目录）占用异常巨大。同时，尝试连接该CN节点的数据库实例失败，提示无法分配WAL文件。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/gaussdb/data/pg_xlog/* | sort -rh | head -10",
+          "gsql -p 25308 -d postgres -c \"SELECT 1;\""
+        ],
+        "findings": "1. 磁盘/data分区使用率98%。2. /data/gaussdb/data/pg_xlog目录占用超过分区总容量的80%。3. 使用gsql连接数据库失败，报错信息包含\"could not write to file 'pg_xlog/...': No space left on device\"。",
+        "observed_obs": [
+          "OB-024",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表/索引膨胀）：通过gsql连接失败，无法执行查询表大小的SQL，且告警是突发的，与膨胀的渐进性不符。",
+          "C3-RC-05（日志文件无限增长）：检查了pg_log目录，其大小正常，非问题根源。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步检查归档配置和进程状态。发现配置的归档目录（/archive）所在磁盘也已满，导致archive_command持续失败。由于WAL日志无法被成功归档，且wal_keep_segments设置较大，数据库保留了大量旧的WAL文件，最终耗尽CN节点磁盘空间。",
+        "confirmed_rc": "A4-RC-02",
+        "evidence": "1. 执行 `ls -l /archive` 发现最近无新归档文件，且该目录空间使用率100%。2. 查询数据库日志（pg_log）发现大量 'archive command failed' 错误，且与磁盘空间告警时间吻合。3. 根因是CN节点（协调节点）的磁盘空间管理不善，归档目标盘满导致WAL积压，进而写满数据盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理归档目录释放空间，并临时清理部分已归档的旧WAL文件以恢复数据库服务，随后优化存储监控与告警策略。",
+        "actions_taken": [
+          "1. 清理归档目录（/archive）下的过期备份文件，释放空间。",
+          "2. 在确保归档目录可用后，手动执行 `gs_ctl archive -D /data/gaussdb/data` 触发归档。",
+          "3. 观察WAL目录（pg_xlog）空间开始释放，数据库连接恢复。",
+          "4. 扩容归档目录存储，并设置更严格的磁盘使用率监控与自动清理任务。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

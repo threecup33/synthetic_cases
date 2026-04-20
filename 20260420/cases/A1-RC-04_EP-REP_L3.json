@@ -1,0 +1,169 @@
+{
+  "case_id": "A1-RC-04_EP-REP_L3",
+  "rc_node": {
+    "id": "A1-RC-04",
+    "canonical_name": "DN数据文件损坏"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-04",
+        "type": "RC",
+        "canonical_name": "DN数据文件损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-04",
+        "to": "OB-056",
+        "mechanism": "DN进程在尝试读取或写入损坏的数据文件时，遇到无法处理的I/O错误或校验失败，导致进程崩溃并异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳机制监控DN进程状态。当DN进程异常退出后，CM连续多次心跳检测失败，判定该DN节点下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式（CN/DN）架构下，多数派DN下线导致集群无法满足数据一致性要求（如多数派写入），CM将集群状态标记为不可用，阻止新的读写请求。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-035",
+        "mechanism": "集群进入不可用状态后，主DN上的WAL sender进程可能因内部状态机错误或主动停止复制流程而断开与备DN的连接。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-034",
+        "mechanism": "WAL sender进程断开导致主库产生的WAL日志无法发送到备库，备库的replay_lsn停止增长，而主库的sent_lsn持续前进，复制延迟（sent_lsn - replay_lsn）因此持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "通过检查DN进程退出前的系统日志（/var/log/messages）和GaussDB日志（pg_log/），未发现OOM Killer记录或内存不足的告警。同时，查询系统历史监控（如sar -r）显示，在DN崩溃前，系统可用内存充足，内存使用率曲线平稳，未出现突增。使用gs_ctl query命令查询崩溃DN的最后一个检查点信息，也未发现因内存不足导致的检查点异常。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因DN数据文件损坏导致复制延迟告警及集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_thread_pool": "on",
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "wal_level": "logical"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：集群主备复制延迟持续升高，且延迟值已超过阈值（10GB）。同时，应用侧反馈部分查询超时。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主CN节点，首先检查复制状态。发现其中一个DN（dn_6002）的WAL sender进程状态异常。进一步检查集群整体状态，发现集群已不可用。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pg_stat_get_wal_senders();\"",
+          "cm_ctl query -Cvd",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.global_replication_status;\""
+        ],
+        "findings": "1. 查询pg_stat_get_wal_senders发现，发往备集群对应DN的sender进程状态为‘NULL’，连接已断开。2. cm_ctl query显示集群状态为‘Unavailable’，且DN节点‘dn_6002’状态为‘Down’。3. 全局复制状态显示，备集群的replay_lsn远落后于主集群的flush_lsn。",
+        "observed_obs": [
+          "OB-035",
+          "OB-041",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01：检查了系统日志和内存监控，排除了内存突增导致OOM崩溃的可能。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于已下线的dn_6002节点。登录该节点服务器，检查GaussDB日志。发现进程在崩溃前有数据页读取错误。尝试手动启动该DN进程失败，报错指向特定数据文件。使用gs_check工具进行数据文件校验，确认文件损坏。",
+        "commands_run": [
+          "tail -n 100 /gaussdb/data/dn_6002/pg_log/postgresql-*.log",
+          "gs_ctl start -D /gaussdb/data/dn_6002 -Z datanode",
+          "gs_check -i CheckDataFile -U omm -L"
+        ],
+        "confirmed_rc": "A1-RC-04",
+        "evidence": "1. DN日志中存在关键错误：'PANIC: could not read block 41943 in file \"base/16384/123456.1\": read only 0 of 8192 bytes' 和 'invalid page in block 41943 of relation base/16384/123456'。2. 手动启动DN时，日志重复上述错误并启动失败。3. gs_check工具报告数据文件'/gaussdb/data/dn_6002/base/16384/123456.1'存在校验和错误或物理损坏。结合日志和检查结果，确认为DN数据文件损坏。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是单DN文件损坏且集群已不可用，采取从健康备DN重建故障DN的策略。",
+        "actions_taken": [
+          "1. 使用cm_ctl工具将损坏的dn_6002节点从集群中删除：`cm_ctl set --param --agent --node=node2 --datanode=dn_6002 --operation=delete`。",
+          "2. 清理损坏节点旧数据目录：`rm -rf /gaussdb/data/dn_6002/*`。",
+          "3. 使用gs_basebackup从当前健康的主DN（dn_6001）进行全量备份，恢复到dn_6002的数据目录：`gs_basebackup -D /gaussdb/data/dn_6002 -h <primary_ip> -p <port> -U omm --nodename=dn_6002 -c fast`。",
+          "4. 使用cm_ctl将重建后的dn_6002重新加入集群：`cm_ctl set --param --agent --node=node2 --datanode=dn_6002 --operation=add`。",
+          "5. 监控集群状态恢复至‘Normal’，并确认复制延迟降为0。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

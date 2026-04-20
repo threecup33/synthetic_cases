@@ -1,0 +1,131 @@
+{
+  "case_id": "D2-RC-01_EP-CLU_L2",
+  "rc_node": {
+    "id": "D2-RC-01",
+    "canonical_name": "硬件故障致数据页损坏"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-01",
+        "type": "RC",
+        "canonical_name": "硬件故障致数据页损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-01",
+        "to": "OB-048",
+        "mechanism": "存储介质（如SSD/HDD）出现物理坏块或位翻转，导致数据库从磁盘读取数据页时，其内容与写入时计算并存储的checksum值不匹配，触发checksum校验失败错误。"
+      },
+      {
+        "from": "OB-048",
+        "to": "OB-056",
+        "mechanism": "当GaussDB DN进程在读取关键系统表（如pg_class, pg_database）或事务控制文件（如pg_xact）的数据页时遇到checksum校验失败，进程会认为数据已损坏且无法继续安全运行，为防止数据进一步不一致，进程会主动崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式GaussDB集群中，一个DN节点进程异常退出后，CM（Cluster Manager）会检测到该节点下线。如果该DN是主DN，且其所在的多数派副本集因网络或其他问题无法及时选出新的主DN，或者备DN因同步延迟等原因拒绝接管，将导致该分片数据不可用，进而使整个集群进入不可用状态（部分或全部数据无法访问）。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "存储硬件故障导致数据页损坏引发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 9,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "data_checksums": "on",
+        "max_connections": "5000",
+        "enable_thread_pool": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群状态告警，显示集群状态为“不可用”。应用侧反馈所有业务连接均失败，报错“无法连接到服务器”。通过gsql尝试连接任意CN节点均被拒绝。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到集群管理节点，使用cm_ctl工具检查集群状态。发现一个DN分片（例如dn_6001_6002）的状态为“Down”，其主备节点均显示异常。进一步查看该DN主节点的日志文件（$GAUSSLOG/pg_log/dn_6001/postgresql-*.log）。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "tail -n 100 $GAUSSLOG/pg_log/dn_6001/postgresql-2024-*.log"
+        ],
+        "findings": "cm_ctl显示分片‘dn_6001_6002’状态为‘Unavailable’。DN主节点（dn_6001）的日志末尾显示进程异常退出的记录，退出前有PANIC级别的错误信息。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-04",
+          "D2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-04 (DN数据文件损坏)：虽然现象符合，但需要区分是软件逻辑错误还是硬件故障导致的物理损坏。优先检查日志中的具体错误信息。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "详细分析dn_6001的崩溃日志，寻找具体的错误码和描述。同时，检查操作系统日志（如/var/log/messages）是否有硬件相关的报错。",
+        "confirmed_rc": "D2-RC-01",
+        "evidence": "在dn_6001的postgresql日志中，发现明确的错误信息：“PANIC: invalid page in block 123 of relation base/16384/1259”。结合上下文，该错误由数据页checksum校验失败触发。同时，在操作系统日志中发现同一时间段该服务器对应的磁盘控制器报告了介质错误（Media Error）或LBA（Logical Block Address）读取失败的记录。这两者结合确认了根本原因是底层存储硬件故障，导致物理数据块损坏，进而引发数据库进程读取时校验失败并崩溃。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是硬件故障导致的物理数据损坏，需要隔离故障盘并使用备份进行恢复。",
+        "actions_taken": [
+          "1. 通过硬件管理界面或运维平台，将报告错误的物理磁盘标记为故障并下线。",
+          "2. 更换新的物理磁盘。",
+          "3. 由于主DN数据文件已损坏，且备DN可能因主DN崩溃而未同步完所有数据，决策使用最近的物理全量备份和WAL归档日志进行PITR（Point-in-Time Recovery）恢复该DN分片。",
+          "4. 使用gs_basebackup从健康的同分片备DN（如果可用）拉取基础备份，或者从归档备份中恢复。",
+          "5. 配置恢复参数（recovery.conf或postgresql.auto.conf），指向WAL归档位置，进行恢复。",
+          "6. 恢复完成后，启动该DN进程，并通过cm_ctl将其重新加入集群。",
+          "7. 验证集群状态恢复正常，并验证业务数据一致性。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

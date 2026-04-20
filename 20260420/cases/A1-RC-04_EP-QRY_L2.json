@@ -1,0 +1,137 @@
+{
+  "case_id": "A1-RC-04_EP-QRY_L2",
+  "rc_node": {
+    "id": "A1-RC-04",
+    "canonical_name": "DN数据文件损坏"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-04",
+        "type": "RC",
+        "canonical_name": "DN数据文件损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-04",
+        "to": "OB-056",
+        "mechanism": "DN进程在读取损坏的数据文件时，遇到无法解析或校验失败的页面，触发内部错误保护机制，导致进程崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳机制监控DN进程状态。当DN进程异常退出后，CM连续多次心跳检测失败，判定该DN节点下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-004",
+        "mechanism": "在分布式架构下，CN节点将查询请求路由到所有DN。当一个DN下线，CN需要等待该DN查询超时或重试，导致整体查询响应时间显著升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群因DN数据文件损坏导致查询响应异常升高",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控告警显示，核心业务查询接口平均响应时间从毫秒级飙升至10秒以上，大量请求超时。用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录CN节点，通过gsql连接数据库，查询当前活跃会话和集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.session_stat_activity WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM pg_catalog.pgxc_node;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "发现大量查询状态为‘active’，但执行时间远超正常范围。pgxc_node视图显示DN3节点状态为‘unknown’。cm_ctl查询显示DN3节点状态为‘Down’，CM已将其标记为下线。",
+        "observed_obs": [
+          "OB-004",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02：网络分区致多数派DN失联。排除原因：检查其他DN节点间网络通信正常，且CM与DN3的物理网络链路ping测试正常，非网络分区。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "登录DN3节点主机，检查数据库进程和日志，定位DN进程退出的原因。",
+        "commands_run": [
+          "ps aux | grep gaussdb",
+          "tail -n 100 /gaussdb/data/dn3/pg_log/postgresql-*.log",
+          "grep -i 'PANIC\\|FATAL\\|ERROR' /gaussdb/data/dn3/pg_log/postgresql-*.log | tail -20"
+        ],
+        "confirmed_rc": "A1-RC-04",
+        "evidence": "在DN3的数据库日志中发现关键错误信息：\"PANIC: invalid page in block 12345 of relation base/16384/54321\"。这表明数据库进程在尝试读取特定数据文件（OID为54321的表）的第12345个数据块时，遇到了无效或损坏的页面，触发了PANIC级别的错误，直接导致DN进程异常退出。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是单个DN数据文件损坏，且集群为分布式多副本（假设为3副本），数据在其他DN上有冗余。",
+        "actions_taken": [
+          "1. 使用cm_ctl工具将损坏的DN3节点从集群中隔离：`cm_ctl set --node-id=3 --mode=maintenance`。",
+          "2. 在其他健康DN节点上，确认损坏表的数据副本完整。",
+          "3. 在维护模式下，对DN3节点进行数据目录的完整清理和重建：`gs_dropnode -U omm -G dbgrp -h dn3_host` 后，使用 `gs_expand` 或 `gs_sshexkey` 和 `gs_preinstall` 重新加入一个干净的DN节点。",
+          "4. 集群自动进行数据重分布，从健康副本同步数据到新DN3节点。",
+          "5. 数据同步完成后，将新DN3节点重新加入集群服务：`cm_ctl set --node-id=3 --mode=normal`。",
+          "6. 监控集群状态和业务查询响应时间，确认恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

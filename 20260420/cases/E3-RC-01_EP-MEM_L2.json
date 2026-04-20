@@ -1,0 +1,132 @@
+{
+  "case_id": "E3-RC-01_EP-MEM_L2",
+  "rc_node": {
+    "id": "E3-RC-01",
+    "canonical_name": "前置环境条件检查未通过"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-01",
+        "type": "RC",
+        "canonical_name": "前置环境条件检查未通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-01",
+        "to": "OB-024",
+        "mechanism": "运维人员在执行在线扩容（增加数据盘）操作前，未检查目标磁盘的挂载点是否已存在且被其他进程占用。扩容脚本直接向一个已挂载且正在被系统使用的目录写入大量数据，导致该磁盘空间被迅速占满。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-025",
+        "mechanism": "磁盘使用率达到100%后，数据库的WAL（Write-Ahead Logging）日志无法被正常归档和清理。由于归档命令因磁盘满而失败，WAL日志在pg_xlog目录下持续堆积，导致WAL目录大小异常增长，进一步加剧了磁盘空间压力。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-019",
+        "mechanism": "WAL日志无法写入，导致数据库后端进程（如backend、checkpointer）在尝试分配内存进行WAL缓冲或处理时，因系统内存压力过大而触发Linux内核的OOM Killer。OOM Killer选择并终止了占用内存较多的数据库进程以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "磁盘扩容前置检查缺失导致磁盘满与OOM",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /new_disk/pg_archivedir/%f",
+        "data_directory": "/data/openGauss/data"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出主机内存告警，随后数据库主节点出现连接中断。登录服务器后，在/var/log/messages中发现内核日志记录“Out of memory: Killed process xxx (gaussdb)”。数据库服务进程被OOM Killer终止，导致集群主节点宕机，触发主备切换。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "首先检查备库状态，确认备库已成功升主。然后登录原主节点，尝试重启数据库。使用gs_ctl start命令启动失败，日志显示无法创建新的WAL文件。检查系统资源。",
+        "commands_run": [
+          "df -h",
+          "du -sh /data/openGauss/data/pg_xlog/",
+          "tail -100 /data/openGauss/data/pg_log/postgresql-*.log",
+          "grep -i 'archive' /data/openGauss/data/postgresql.conf"
+        ],
+        "findings": "发现/data分区使用率为100%。其中，/data/openGauss/data/pg_xlog目录大小异常，占用了数十GB空间。数据库日志中频繁出现“could not archive file \"xxx\": No space left on device”错误。同时注意到，/new_disk目录（配置的归档路径）也显示100%使用率。",
+        "observed_obs": [
+          "OB-024",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01：归档进程阻塞通常表现为单个WAL文件无法归档，但不会导致整个归档目标盘被写满。检查发现归档命令本身并未挂起。",
+          "C3-RC-06：主备复制延迟确实会导致WAL保留，但当前备库已升主，原主库为独立节点，不存在复制关系，因此该原因不成立。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "调查/new_disk磁盘被写满的原因。发现该磁盘在约1小时前执行过在线扩容操作，以增加数据库存储空间。检查扩容脚本和操作记录。",
+        "confirmed_rc": "E3-RC-01",
+        "evidence": "查阅运维操作日志，发现执行扩容的脚本中，在将新的物理磁盘分区挂载到/new_disk之前，未检查该路径是否已被占用。实际上，/new_disk是数据库配置文件postgresql.conf中指定的archive_command的目标路径，且一直处于被归档进程使用的状态。扩容脚本直接格式化并挂载新分区到/new_disk，覆盖了原有的文件系统，但并未迁移或清理原归档目录下的历史WAL文件。随后，数据库持续产生WAL并尝试归档，与扩容脚本写入的数据共同迅速耗尽了该磁盘空间，最终引发连锁反应。这就是典型的前置环境条件（挂载点检查）未通过导致的故障。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理磁盘空间：首先在/new_disk上清理出部分空间（移走扩容测试数据）。2. 修正归档路径：临时修改原主库的archive_command，指向一个有足够空间的新目录。3. 启动数据库：使用gs_ctl start启动原主库，使其作为备库重新同步数据。4. 规范运维流程：修订扩容脚本，强制增加前置检查步骤，包括目标挂载点是否空闲、目标目录是否被关键进程使用等，并在操作前进行备份和确认。",
+        "actions_taken": [
+          "清理/new_disk上的非归档文件",
+          "修改postgresql.conf中的archive_command为临时路径",
+          "执行gs_ctl start -D /data/openGauss/data -M standby",
+          "审核并更新运维自动化脚本的检查清单"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

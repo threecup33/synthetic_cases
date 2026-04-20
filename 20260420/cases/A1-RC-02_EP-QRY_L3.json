@@ -1,0 +1,164 @@
+{
+  "case_id": "A1-RC-02_EP-QRY_L3",
+  "rc_node": {
+    "id": "A1-RC-02",
+    "canonical_name": "网络分区致多数派DN失联"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-02",
+        "type": "RC",
+        "canonical_name": "网络分区致多数派DN失联",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-02",
+        "to": "OB-039",
+        "mechanism": "网络交换机故障导致数据中心A与B之间的网络链路中断，形成网络分区。位于不同分区的DN节点之间无法交换心跳信息，导致心跳连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）持续监控DN心跳。当多个DN（超过半数）的心跳连续超时后，CM根据多数派原则，判定这些DN已下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "由于超过半数的DN被判定下线，集群无法满足多数派存活的要求，CM将集群状态标记为不可用（Unavailable），以保护数据一致性。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-042",
+        "mechanism": "集群进入不可用状态后，CM会通知所有CN节点停止接受新的客户端连接。CN上的监听进程会拒绝所有新的连接请求，返回连接被拒绝的错误。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-004",
+        "mechanism": "应用端连接池尝试重连失败，新的业务请求无法建立数据库连接，导致请求在应用层排队或超时。已建立的连接也可能因为集群状态异常而无法执行查询或执行极慢，从用户视角看就是查询响应时间异常升高或请求失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-004"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到尚可访问的CN，查询dbe_perf.session_memory和dbe_perf.session_stat视图，发现活跃会话的内存使用（process_memory, dynamic_used_memory）均在正常范围内，未观察到内存使用率突增的趋势。同时，检查操作系统监控，故障发生时段DN节点并无OOM事件或内存使用率飙升至100%的记录，排除了内存问题。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因网络分区导致多数派DN失联引发业务查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 9,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "参数名": "参数值"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示核心交易服务的数据库查询平均响应时间从正常的50ms飙升至超过5秒，大量请求超时失败。用户投诉无法完成交易。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试从运维终端连接数据库，发现连接非常缓慢，有时甚至失败。初步怀疑是集群负载或资源问题。\n1. 检查尚可连接的CN节点负载：使用gsql执行 `SELECT * FROM dbe_perf.session_stat WHERE usename NOT LIKE 'gs%';` 和 `SELECT * FROM dbe_perf.session_memory;`，发现活跃会话数正常，单个会话内存和CPU消耗无异常。\n2. 检查集群状态：执行 `cm_ctl query -Cvid` 和 `cm_ctl query -c`，输出显示集群状态为 **Unavailable**，且显示有多个DN实例状态为 **Down**。\n3. 深入查看DN状态：执行 `cm_ctl query | grep -E \"node_name|state\"`，确认9个DN中的5个（位于数据中心B）状态为 **Unknown** 或 **Down**。\n4. 检查网络连通性：在状态为Primary的CN上，尝试ping和telnet到状态Down的DN节点的IP和端口，均超时。同时检查同一数据中心内节点间通信正常。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE usename NOT LIKE 'gs%';\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_memory;\"",
+          "cm_ctl query -Cvid",
+          "cm_ctl query -c",
+          "cm_ctl query | grep -E 'node_name|state'",
+          "ping <down_dn_ip>",
+          "telnet <down_dn_ip> <port>"
+        ],
+        "findings": "集群状态为不可用（Unavailable），超过半数（5/9）的DN节点失联。应用连接被拒绝或异常缓慢。同一数据中心内节点通信正常，但跨数据中心通信失败。",
+        "observed_obs": [
+          "OB-040",
+          "OB-041",
+          "OB-042",
+          "OB-039"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01：通过检查会话内存和系统监控，未发现内存突增或OOM的证据。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA联合网络团队进行排查。\n1. 网络团队检查核心交换机日志，发现连接数据中心A和B的核心链路在故障时间点有端口`error-down`告警，导致链路中断。\n2. 该链路中断造成了网络分区，数据中心A的4个DN和CN与数据中心B的5个DN之间无法通信。\n3. 由于GaussDB分布式集群依赖多数派协议，当位于数据中心B的5个DN（构成多数派）与其他节点失联后，CM检测到心跳超时（OB-039），将其标记为下线（OB-040），进而宣布集群不可用（OB-041）。",
+        "confirmed_rc": "A1-RC-02",
+        "evidence": "网络交换机确认日志显示互联端口故障。结合CM查询结果（多数派DN状态异常）和跨数据中心网络测试失败（ping/telnet超时），确认为网络分区导致多数派DN失联。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 首要修复网络链路：网络团队修复核心交换机故障端口，恢复数据中心A与B之间的网络连通性。\n2. 恢复集群服务：网络恢复后，CM自动检测到DN节点恢复心跳，并逐步将其状态恢复为Normal。集群状态自动从Unavailable恢复为Available。\n3. 验证业务：通知应用团队重启连接池或重试请求，确认查询响应时间恢复正常，业务功能恢复。\n4. 后续优化：建议网络架构增加冗余链路，并配置数据库集群的节点分布策略，避免单一链路故障导致多数派同时失联。",
+        "actions_taken": [
+          "网络团队修复交换机故障端口",
+          "监控CM日志等待集群状态自动恢复为Available",
+          "应用重启连接池验证业务功能"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

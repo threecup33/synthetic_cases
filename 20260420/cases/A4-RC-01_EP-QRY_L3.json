@@ -1,0 +1,163 @@
+{
+  "case_id": "A4-RC-01_EP-QRY_L3",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN进程因内存泄漏或work_mem配置不当，内存使用量持续增长，最终超过操作系统限制，被OOM Killer强制终止。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer强制终止CN进程，导致该CN节点上的数据库服务进程异常退出，表现为单节点进程退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳检测发现CN进程异常退出，节点无法响应，因此判定该CN节点下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "在分布式架构中，一个CN节点下线后，集群无法提供完整的服务能力（例如部分数据分片的查询路由失效），集群状态自动切换为降级运行。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-004",
+        "mechanism": "集群降级后，剩余存活的CN节点需要处理原属于故障CN节点的查询请求，负载激增，同时部分跨节点查询可能因路由失败而重试或等待，导致整体查询响应时间显著升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-02",
+      "wrong_rc_name": "CN磁盘满致WAL写入失败",
+      "supporting_obs": [
+        "OB-024",
+        "OB-025"
+      ],
+      "refutation_evidence": "DBA通过 `df -h` 命令检查CN节点磁盘使用率，发现数据盘和WAL盘使用率均未超过80%。同时，检查 `pg_log` 目录下的数据库日志，未发现因磁盘满导致的 'could not write to WAL segment' 或 'No space left on device' 错误。因此排除磁盘满导致CN故障的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式集群CN节点OOM导致查询性能劣化",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "max_process_memory": "32GB",
+        "thread_pool_workers": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统告警，多个核心应用的数据库查询响应时间（P99）从正常的100ms内飙升至5秒以上，大量应用连接超时，用户投诉激增。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录集群管理节点，使用 `cm_ctl query -Cvid` 查看集群状态。发现集群状态为 `Degraded`，且有一个CN节点（cn3）状态为 `Down`。同时，通过 `gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.global_threadpool_status;\"` 发现存活CN节点的活跃线程数接近配置上限，队列中有积压。初步怀疑是CN节点故障导致负载转移。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.global_threadpool_status;\""
+        ],
+        "findings": "集群状态为降级（Degraded），节点cn3状态为Down。存活CN节点线程池繁忙。",
+        "observed_obs": [
+          "OB-043",
+          "OB-040",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-02",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-02 (通过磁盘检查排除)",
+          "A4-RC-03 (通过 `ping` 和 `ss` 命令检查网络连通性和端口状态，排除网络中断)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA登录故障CN节点（cn3），首先检查磁盘空间（排除A4-RC-02）。然后检查操作系统日志 `/var/log/messages`，发现关键条目：`kernel: gaussdb invoked oom-killer: gfp_mask=...` 和 `kernel: Killed process (gaussdb) ...`。这表明CN进程因内存不足被系统杀死。进一步检查数据库日志 `~/gaussdb/log/pg_log/postgresql-*.log`，发现在进程退出前，有大量复杂查询执行，且通过 `dbe_perf.session_memory` 视图（在故障前快照中）可观察到会话内存使用量异常高。结合 `work_mem=64MB` 的配置和当时高并发复杂查询（涉及大表Hash Join）的场景，推断是并发查询消耗的 `work_mem` 总量超出了 `max_process_memory` 限制，导致进程内存耗尽触发OOM。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 操作系统日志 `/var/log/messages` 明确记录gaussdb进程被OOM Killer杀死。2. 数据库日志显示进程退出前正在处理大量消耗内存的查询。3. 故障前监控显示该CN节点内存使用率持续攀升至接近100%。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 短期恢复：通过 `cm_ctl start -n cn3` 命令重启故障CN节点，使其重新加入集群，恢复完整服务能力。2. 长期优化：a) 调整 `work_mem` 参数至更合理的水平（如16MB），并设置 `statement_mem` 对单条语句进行限制。b) 优化问题查询，对参与Hash Join的大表增加合适的索引，避免全表扫描和内存哈希。c) 加强监控，对CN节点的内存使用率设置告警阈值。",
+        "actions_taken": [
+          "检查并清理操作系统日志确认OOM",
+          "使用cm_ctl重启cn3节点",
+          "调整数据库内存相关参数",
+          "优化高内存消耗的SQL语句"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

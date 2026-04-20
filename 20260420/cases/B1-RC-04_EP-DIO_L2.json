@@ -1,0 +1,130 @@
+{
+  "case_id": "B1-RC-04_EP-DIO_L2",
+  "rc_node": {
+    "id": "B1-RC-04",
+    "canonical_name": "work_mem不足致磁盘排序"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-04",
+        "type": "RC",
+        "canonical_name": "work_mem不足致磁盘排序",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-04",
+        "to": "OB-002",
+        "mechanism": "work_mem参数配置过低（如默认4MB），当并发执行的查询需要进行排序、哈希连接或聚合操作时，所需内存超出work_mem限制，优化器被迫将中间结果写入磁盘临时文件，导致大量temp files生成。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-004",
+        "mechanism": "由于排序/哈希操作需要频繁读写磁盘临时文件，相比纯内存操作，I/O延迟成为主要瓶颈，导致单个查询的响应时间显著增加，用户感知到查询变慢。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-028",
+        "mechanism": "大量并发查询同时因内存不足而进行磁盘排序，产生密集的临时文件I/O请求，导致存储设备的I/O队列深度增加，平均等待时间（await）持续处于高位，系统监控触发磁盘I/O等待率高的告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "work_mem配置过低导致并发排序查询引发磁盘I/O风暴",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "4MB",
+        "shared_buffers": "32GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点所在服务器的磁盘I/O等待率（await）持续超过50ms，远高于正常基线（<10ms）。同时，业务侧反馈多个报表查询响应时间变慢。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主节点，首先检查系统级I/O状态，确认是数据库进程导致的高I/O。然后排查数据库内部可能产生大量I/O的源头。",
+        "commands_run": [
+          "iostat -x 1",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_history WHERE state='active' ORDER BY query_start DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT datname, temp_files, temp_bytes FROM pg_stat_database WHERE datname NOT LIKE 'template%';\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_memory_detail ORDER BY used_memory DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"SHOW work_mem;\""
+        ],
+        "findings": "1. iostat显示磁盘util接近100%，await高达80ms。2. 活动会话中有多个涉及ORDER BY和GROUP BY的复杂报表查询。3. pg_stat_database显示当前数据库的temp_files和temp_bytes在过去一小时内激增。4. session_memory_detail显示多个会话的work_mem使用已接近上限。5. work_mem参数为默认的4MB。",
+        "observed_obs": [
+          "OB-002",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-02",
+          "B1-RC-04"
+        ],
+        "hypotheses_eliminated": "C4-RC-01（随机读负载突增）：检查pg_stat_statements，高负载查询主要是报表类分析查询，并非随机点查。C4-RC-02（checkpoint致I/O突发）：检查pg_stat_bgwriter，checkpoint写入频率和量在正常范围，且告警持续而非周期性，与checkpoint特征不符。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "结合temp_files激增和work_mem配置过低的现象，深入分析一个典型慢查询的执行计划，确认排序阶段使用了磁盘排序。",
+        "confirmed_rc": "B1-RC-04",
+        "evidence": "使用gsql对其中一个慢查询执行EXPLAIN (ANALYZE, BUFFERS)，在输出计划中观察到‘Sort Method: external merge Disk: 10240kB’的提示，明确显示排序因内存不足使用了外部归并排序到磁盘。同时，统计当前并发执行类似查询的数量，计算其总内存需求远超配置的work_mem * 并发数，证实work_mem不足是导致大量磁盘临时文件生成和I/O拥堵的根本原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时调整work_mem参数以缓解问题，并评估长期优化方案。",
+        "actions_taken": [
+          "在业务低峰期，使用gsql连接数据库，执行 SET work_mem TO '64MB'; （此为会话级调整，用于验证效果）。观察典型查询，磁盘排序消失，响应时间恢复正常。",
+          "根据服务器总内存和并发查询模式，评估并修改postgresql.conf中的work_mem参数为‘32MB’。使用gs_ctl reload使配置生效。",
+          "建议应用层对部分超大规模排序查询进行业务拆分或优化，并考虑为常用排序字段增加索引（B1-RC-01），从根源上减少排序开销。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

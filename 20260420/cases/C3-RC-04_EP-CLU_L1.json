@@ -1,0 +1,118 @@
+{
+  "case_id": "C3-RC-04_EP-CLU_L1",
+  "rc_node": {
+    "id": "C3-RC-04",
+    "canonical_name": "备份文件未定期清理"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-04",
+        "type": "RC",
+        "canonical_name": "备份文件未定期清理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-04",
+        "to": "OB-024",
+        "mechanism": "备份脚本配置了每日全量备份，但未配置清理旧备份的逻辑，导致备份目录（/data/backup/）下累积了超过30天的备份文件，占用了大量磁盘空间，最终使数据盘使用率达到100%。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-041",
+        "mechanism": "数据盘（/data）使用率达到100%后，数据库进程无法写入新的WAL日志、临时文件或更新数据文件，导致主DN（Data Node）进程因I/O错误而异常退出。集群管理器（CM）检测到主DN下线且无法自动恢复，将整个集群状态置为不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备份文件累积致磁盘满，引发主DN异常退出与集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "data_directory": "/data/gaussdb/data",
+        "archive_mode": "on",
+        "archive_command": "cp %p /data/backup/wal/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。通过gs_om工具查看集群状态，确认集群已停止服务，所有CN（Coordinator Node）均无法连接。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先尝试通过cm_ctl查询集群详细状态，发现主DN（dn_6001）状态为“Down”。登录主DN所在服务器，检查GaussDB进程和日志。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "ssh node1 \"tail -100 /data/gaussdb/data/pg_log/postgresql-2024-*.log\""
+        ],
+        "findings": "主DN日志最后显示大量 'could not write block xx of temporary file: No space left on device' 和 'PANIC: could not write to file \"pg_xlog/...\": No space left on device' 错误，随后进程终止。使用df -h命令检查磁盘空间，发现/data分区使用率为100%。",
+        "observed_obs": [
+          "OB-024",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05",
+          "C3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表膨胀）：通过gsql连接备DN（因主DN已挂）查询dbe_perf.stat_user_tables，未发现异常膨胀的表。C3-RC-05（日志无限增长）：检查pg_log目录大小正常，且日志已按策略轮转。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "定位占用/data分区空间的主要目录。发现备份目录/data/backup/体积异常庞大。",
+        "confirmed_rc": "C3-RC-04",
+        "evidence": "执行 `du -sh /data/backup/*` 发现该目录下存在大量以日期命名的全量备份文件（如 basebackup_2024-01-01.tar.gz），最早的文件可追溯到60天前。检查备份脚本（/opt/scripts/backup.sh），发现脚本只执行 `gs_basebackup -D /data/backup/basebackup_$(date +%Y-%m-%d)` 和打包操作，但没有任何删除旧备份文件的逻辑。结合磁盘空间耗尽的时间点与每日备份任务执行时间，确认是备份文件累积导致磁盘空间耗尽。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理过期的备份文件以释放磁盘空间。2. 启动主DN进程，恢复集群服务。3. 修改备份脚本，增加保留策略（如只保留最近7天的备份）。",
+        "actions_taken": [
+          "ssh node1 \"find /data/backup -name 'basebackup_*.tar.gz' -mtime +7 -delete\"",
+          "ssh node1 \"cm_ctl start -n dn_6001\"",
+          "修改 /opt/scripts/backup.sh，在备份命令后添加清理旧文件的命令"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

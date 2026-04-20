@@ -1,0 +1,138 @@
+{
+  "case_id": "B1-RC-03_EP-DSK_L2",
+  "rc_node": {
+    "id": "B1-RC-03",
+    "canonical_name": "autovacuum被禁用或配置不当"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum被禁用或配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-03",
+        "to": "OB-007",
+        "mechanism": "autovacuum进程被禁用或配置的触发阈值过高，导致其无法及时启动清理任务。数据库持续进行高频率的UPDATE/DELETE操作，产生大量死元组，这些死元组未被清理，导致死元组比例持续累积并超过健康阈值。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-027",
+        "mechanism": "死元组是逻辑上已删除但物理上仍占据空间的数据。当死元组比例过高且未被autovacuum清理时，表文件的实际物理大小（pg_database_size统计）会持续增长，因为数据库需要为新的数据行分配新的物理空间，而旧空间未被回收复用。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库文件（表、索引等）的物理大小持续异常增长，最终会耗尽数据目录所在分区的可用磁盘空间，导致磁盘使用率监控告警被触发。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因autovacuum配置不当导致死元组堆积引发的磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "off",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "autovacuum_analyze_scale_factor": "0.1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘使用率告警，显示主库数据目录 `/gaussdb/data` 所在分区使用率超过95%。告警信息为磁盘空间即将耗尽。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库，首先检查数据库总体大小和文件系统使用情况，确认是数据库文件导致的空间增长。",
+        "commands_run": [
+          "df -h /gaussdb/data",
+          "gsql -d postgres -c \"SELECT datname, pg_database_size(datname) FROM pg_database ORDER BY 2 DESC;\"",
+          "gsql -d postgres -c \"SELECT schemaname, tablename, pg_relation_size(schemaname||'.'||tablename) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY 3 DESC LIMIT 10;\""
+        ],
+        "findings": "文件系统使用率96%。数据库 `prod_db` 大小异常，达到800GB，远超日常基线（约300GB）。几个核心业务表物理尺寸巨大。",
+        "observed_obs": [
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-05 (日志文件无限增长)：检查 `pg_log` 和 `gs_profile` 目录大小正常，排除了日志膨胀。",
+          "C3-RC-03 (表/索引膨胀)：这是一个可能方向，但需要进一步确认膨胀的具体原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "DBA怀疑是表膨胀，进一步检查表的死元组情况和autovacuum状态。",
+        "commands_run": [
+          "gsql -d prod_db -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, round(n_dead_tup::numeric/(n_live_tup+n_dead_tup), 4) as dead_ratio FROM pg_stat_user_tables WHERE n_live_tup > 0 ORDER BY dead_ratio DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SHOW autovacuum;\"",
+          "gsql -d postgres -c \"SELECT name, setting FROM pg_settings WHERE name LIKE 'autovacuum%' AND name NOT LIKE '%max_workers%' ORDER BY name;\"",
+          "gsql -d prod_db -c \"SELECT relname, last_vacuum, last_autovacuum, last_analyze, last_autoanalyze FROM pg_stat_user_tables WHERE relname IN ('order_table', 'user_log_table');\""
+        ],
+        "confirmed_rc": "B1-RC-03",
+        "evidence": "关键发现：1) 多个核心表的死元组比例（dead_ratio）超过40%，远超10%的健康阈值（OB-007）。2) 参数 `autovacuum` 被设置为 `off`。3) `last_autovacuum` 和 `last_autoanalyze` 时间戳显示这些表在过去一周内从未被自动清理或分析过。结合业务存在高频的订单状态更新（UPDATE）和日志清理（DELETE）操作，确认根因为autovacuum被全局禁用，导致死元组无法被自动回收，引起表文件物理空间持续膨胀，最终耗尽磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "启用autovacuum并执行紧急手动清理以回收空间，后续调整监控和配置。",
+        "actions_taken": [
+          "在业务低峰期，对死元组比例最高的表执行手动VACUUM FULL：`gsql -d prod_db -c \"VACUUM FULL VERBOSE ANALYZE order_table;\"` （注：VACUUM FULL会锁表且需要额外空间，需谨慎评估）",
+          "动态修改参数启用autovacuum：`gsql -d postgres -c \"ALTER SYSTEM SET autovacuum = on;\"`",
+          "重新加载配置：`gsql -d postgres -c \"SELECT pg_reload_conf();\"`",
+          "将 `autovacuum_vacuum_scale_factor` 从默认的0.2调整为0.05，使autovacuum对死元组更敏感。",
+          "将autovacuum相关配置固化到 `postgresql.conf` 文件中并重启生效。",
+          "建立对表死元组比例的定期监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

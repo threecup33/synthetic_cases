@@ -1,0 +1,122 @@
+{
+  "case_id": "A3-RC-04_EP-QRY_L1",
+  "rc_node": {
+    "id": "A3-RC-04",
+    "canonical_name": "脑裂致多节点同时竞选"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-04",
+        "type": "RC",
+        "canonical_name": "脑裂致多节点同时竞选",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-04",
+        "to": "OB-045",
+        "mechanism": "网络分区导致集群分裂为两个或多个子集，每个子集内的节点无法感知对方状态，各自启动选主流程，但都无法获得多数派投票，导致整个集群长时间无法选出有效的主DN，集群进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-004",
+        "mechanism": "集群处于无主状态，所有DN节点均无法提供读写服务。客户端发起的查询请求无法被任何DN处理，连接被拒绝或长时间等待，导致应用层感知到的查询响应时间急剧升高直至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络分区引发脑裂，集群无主致查询全面超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "500",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用告警，多个业务模块报告数据库查询超时，响应时间从正常的毫秒级飙升到数十秒甚至超时。通过监控大盘查看，发现所有涉及该GaussDB集群的查询接口成功率均跌至0%。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接集群CN节点，发现连接缓慢且执行简单查询（如SELECT 1）也超时。转而通过cm_ctl工具检查集群状态。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl check",
+          "gsql -h cn1 -p 5432 -d postgres -U dbadmin -c \"SELECT * FROM dbe_perf.global_instance_time;\""
+        ],
+        "findings": "执行`cm_ctl query -Cv`命令显示，集群状态为`Unavailable`。详细输出显示，5个DN节点中，有3个显示为`Unknown`状态，另外2个显示为`Pending`状态。`cm_ctl check`报告集群仲裁失败，无法形成多数派。尝试连接CN节点的gsql命令最终失败，报告连接超时。",
+        "observed_obs": [
+          "OB-041",
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-02",
+          "A3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (网络抖动致选主超时)：检查网络监控，未发现大规模、持续的丢包或延迟抖动，且故障持续时间已远超典型选主超时时间。",
+          "A3-RC-02 (备DN同步落后超阈值致接管被拒)：在集群进入Unavailable状态前，监控未显示主备复制延迟(OB-034)有异常升高。且当前状态是多个DN同时异常，而非单个备库拒绝接管。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "登录到各个物理服务器，检查DN进程和CM Agent日志。发现日志中存在大量关于与其他节点心跳超时的记录。进一步分析网络设备日志和集群部署拓扑。",
+        "confirmed_rc": "A3-RC-04",
+        "evidence": "1. 在DN节点日志(pg_log/)中，发现故障时间点附近，节点1、2、3的日志显示与节点4、5的心跳全部超时(OB-039)，而节点4、5的日志显示与节点1、2、3的心跳超时。\n2. 网络交换机日志确认，在故障发生时刻，连接节点1-3的汇聚交换机与连接节点4-5的汇聚交换机之间的一条主干光纤出现间歇性中断，导致网络被分割成两个区域。\n3. CM日志显示，分区形成后，区域A（节点1,2,3）和区域B（节点4,5）内的CM都检测到与对方区域节点失联，各自启动了选主流程(OB-044)。但由于每个区域都无法获得3个节点（5节点集群的多数派）的投票，选主流程均未完成，集群始终无法产生有效主DN，陷入无主状态(OB-045)。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络分区，并手动介入恢复集群。",
+        "actions_taken": [
+          "1. 联系网络团队，紧急修复主干光纤链路，恢复网络连通性。",
+          "2. 网络恢复后，使用`cm_ctl switchover`命令，在恢复通信的集群中指定一个DN节点（如node1）强制提升为主节点。",
+          "3. 观察`cm_ctl query -Cv`输出，确认集群状态恢复为`Normal`，所有DN节点状态正常。",
+          "4. 通知应用团队重试业务，确认查询响应时间恢复正常。",
+          "5. 事后复盘，建议优化网络架构，增加冗余链路，并评估调整CM的仲裁超时参数以更快检测网络分区。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

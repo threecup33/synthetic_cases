@@ -1,0 +1,123 @@
+{
+  "case_id": "E3-RC-01_EP-QRY_L1",
+  "rc_node": {
+    "id": "E3-RC-01",
+    "canonical_name": "前置环境条件检查未通过"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-01",
+        "type": "RC",
+        "canonical_name": "前置环境条件检查未通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-01",
+        "to": "OB-039",
+        "mechanism": "运维人员执行在线扩容操作（gs_expansion），但未检查目标新节点与集群现有节点间的网络连通性。扩容脚本在添加新DN节点前，其前置环境检查（如网络ping、端口可达性）因网络防火墙规则未开放而失败，但脚本未正确中断，导致新DN节点进程启动后无法与集群内其他DN建立稳定心跳连接。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-004",
+        "mechanism": "由于新加入的DN节点心跳连续超时，集群协调管理器（CM）判定该节点状态异常。在分布式查询中，涉及该异常DN分片的查询请求会因等待节点响应或触发重试机制而长时间阻塞，导致整体查询响应时间从正常的毫秒级飙升至数秒甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "在线扩容因网络检查未通过导致集群部分DN失联及查询性能劣化",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 8,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_thread_pool": "on",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统触发告警，多个核心应用的数据库查询响应时间（P99）从平均50ms突增至5s以上，大量请求超时，用户投诉激增。通过gsql连接CN节点，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群状态和资源使用情况。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT nodename, node_type, node_state FROM pgxc_node;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.global_threadpool_status;\"",
+          "top -n 1 -b | head -20",
+          "df -h /data"
+        ],
+        "findings": "cm_ctl显示集群状态为Normal，但有一个DN（dn_8）的状态为Unknown。pgxc_node视图显示该节点类型为'd'（DN），但状态异常。线程池队列无积压，CPU和磁盘使用率正常，磁盘空间充足。",
+        "observed_obs": [
+          "OB-039"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C4-RC-01",
+          "A4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01（CPU使用率高）：top命令显示CPU使用率在60%左右，未达到瓶颈。",
+          "C4-RC-01（磁盘I/O时延高）：iostat显示磁盘await值正常。",
+          "A4-RC-03（CN与DN连接中断）：查询其他DN分片的数据正常，问题仅局限于涉及dn_8的查询。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "聚焦于状态为Unknown的dn_8。检查该节点的日志和扩容操作记录。",
+        "confirmed_rc": "E3-RC-01",
+        "evidence": "1. 查看dn_8的pg_log，发现大量'could not connect to server: Connection timed out'日志，指向集群内其他DN的IP和端口。\n2. 检查运维操作日志（/var/log/gaussdb/），发现约在告警前15分钟执行了gs_expansion操作，旨在添加两个新DN节点（dn_7, dn_8）。\n3. 查看gs_expansion的详细执行日志，发现脚本在'Preparing and checking environment'阶段，对dn_8节点的检查日志中有'WARNING: Cannot ping target node X.X.X.X from Y.Y.Y.Y'，但后续步骤依然继续。\n4. 手动从现有节点ping和telnet dn_8的数据库端口，均失败。进一步检查发现，新节点所在的宿主机防火墙规则未开放GaussDB集群内部通信所需的端口范围（例如，内部心跳端口），导致网络隔离。这正是前置环境检查本应捕获并终止操作的问题。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络配置，并清理异常节点。",
+        "actions_taken": [
+          "1. 协调基础设施团队，在集群所有节点（包括新节点）的防火墙规则中，双向开放GaussDB内部通信所需的IP和端口。",
+          "2. 由于扩容未成功，使用gs_dropnode工具将状态异常的dn_8节点从集群中移除：`gs_dropnode -U omm -G dbgrp -h dn_8_host`。",
+          "3. 移除后，观察cm_ctl状态和pgxc_node视图，确认dn_8已被删除，集群状态恢复完全Normal。",
+          "4. 业务查询响应时间立即恢复正常。",
+          "5. 修订运维SOP，强制要求在执行gs_expansion等变更前，必须通过独立脚本或工具完成包括网络连通性在内的全套前置检查，并且任何检查失败必须立即中止操作。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

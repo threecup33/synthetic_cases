@@ -1,0 +1,227 @@
+{
+  "case_id": "B4-RC-03_EP-THR_L4",
+  "rc_node": {
+    "id": "B4-RC-03",
+    "canonical_name": "长事务持有线程不释放"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-03",
+        "type": "RC",
+        "canonical_name": "长事务持有线程不释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "B3-RC-01",
+        "type": "RC",
+        "canonical_name": "长事务未及时提交持锁",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-013",
+        "type": "OB",
+        "canonical_name": "事务平均持续时间异常长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-03",
+        "to": "OB-013",
+        "mechanism": "应用端存在未提交的长事务，这些事务持续占用数据库连接和线程资源，导致统计信息中事务平均持续时间显著增加。"
+      },
+      {
+        "from": "B3-RC-01",
+        "to": "OB-010",
+        "mechanism": "长事务持有表锁或行锁，阻塞了其他并发事务对相同数据的访问，导致锁等待队列形成。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-012",
+        "mechanism": "被长事务阻塞的会话等待锁的时间持续累积，最终超过了数据库配置的 lock_timeout 参数值，但会话因等待锁而未被终止。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-005",
+        "mechanism": "由于锁等待超时但会话未结束，这些会话的查询状态持续显示为 'running'，但实际上在等待锁，没有任何执行进展。"
+      },
+      {
+        "from": "OB-013",
+        "to": "OB-015",
+        "mechanism": "长事务持续占用线程池中的工作线程，导致活跃线程数长时间维持在配置的最大值，新连接无法立即获得线程资源。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-015",
+        "mechanism": "大量因锁等待而卡住的查询同样长期占用其工作线程，进一步加剧了活跃线程数的饱和状态。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "新到达的查询请求因无法立即分配到空闲线程而进入排队状态，从客户端感知到的查询响应时间（包含排队时间）因此异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-014",
+        "mechanism": "查询响应时间变长导致单位时间内处理的请求数下降，而新请求持续到达，在线程池已满的情况下，请求开始在队列中积压，队列长度持续增长。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-015"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，查询 `SHOW max_connections;` 和 `SHOW thread_pool_size;`，并与 `dbe_perf.global_threadpool_status` 视图中的配置值对比，发现 `thread_pool_size` 配置为 64，`max_connections` 为 500，而业务高峰期的并发连接数监控历史显示从未超过 300。同时，检查 `gs_guc check` 确认近期未修改过相关参数，排除了配置突然变小的可能。因此，配置本身是充足的。"
+    },
+    {
+      "wrong_rc_id": "B4-RC-02",
+      "wrong_rc_name": "大量慢查询长期占用线程",
+      "supporting_obs": [
+        "OB-005",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过查询 `dbe_perf.session_stat_activity` 视图，筛选状态为 'active' 且执行时间较长的会话。发现大部分长时间运行的会话，其 `wait_event_type` 为 'Lock'，`wait_event` 显示为 'transactionid' 或 'tuple'。进一步使用 `pg_catalog.pg_locks` 视图关联查询，确认这些会话正在等待其他事务持有的锁，而非在进行复杂的计算或 I/O 操作（如 Seq Scan、Sort）。因此，根本原因是锁等待，而非查询本身执行慢。"
+    }
+  ],
+  "narrative": {
+    "title": "长事务与锁等待叠加导致线程池饱和与请求积压",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "500",
+        "thread_pool_size": "64",
+        "lock_timeout": "1min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：应用侧大量请求超时，数据库连接池出现排队。登录数据库管理界面，发现线程池队列长度（thread_pool_queue_size）持续超过 100，且有增长趋势。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查数据库整体状态和资源使用情况。使用 gsql 连接到 Coordinator Node (CN)，执行一系列诊断命令。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.global_threadpool_status;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT count(*), state FROM dbe_perf.session_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT datname, usename, pid, state, query_start, now()-query_start as duration, wait_event_type, wait_event, query FROM dbe_perf.session_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() ORDER BY duration DESC LIMIT 20;\"",
+          "gsql -d postgres -p 25308 -c \"SHOW max_connections; SHOW thread_pool_size;\"",
+          "top -b -n 1 | grep gaussdb"
+        ],
+        "findings": "1. `global_threadpool_status` 显示 `pooler_conn_cnt` 和 `thread_pool_busy_ratio` 接近 100%。2. `session_stat_activity` 中大量会话状态为 'active'，且 `duration` 很长，但 `wait_event_type` 多为 'Lock'。3. `max_connections` 和 `thread_pool_size` 配置值充足。4. 系统 CPU 使用率正常，未达到瓶颈。",
+        "observed_obs": [
+          "OB-015",
+          "OB-005",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01 (配置检查充足)",
+          "B4-RC-02 (慢查询实为锁等待)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于锁等待和长事务分析。尝试找出阻塞源头和长时间运行的事务。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT pg_blocking_pids(pid) as blocking_pids, pid as blocked_pid, state, wait_event_type, wait_event, now()-query_start as blocked_duration, query FROM dbe_perf.session_stat_activity WHERE wait_event_type = 'Lock' ORDER BY blocked_duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT pid, xact_start, now()-xact_start as xact_duration, query_start, state, query FROM dbe_perf.session_stat_activity WHERE pid IN (SELECT unnest(pg_blocking_pids(pid)) FROM dbe_perf.session_stat_activity WHERE wait_event_type = 'Lock') ORDER BY xact_duration DESC;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT schemaname, relname, pg_relation_size(schemaname||'.'||relname) as size, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_catalog.pg_stat_user_tables WHERE n_dead_tup > 1000 ORDER BY n_dead_tup DESC LIMIT 5;\""
+        ],
+        "findings": "1. 锁等待链条清晰，指向少数几个特定的 `blocking_pids`。2. 这些阻塞源会话的 `xact_start` 时间非常早，事务持续时间（`xact_duration`）已超过 30 分钟，且其执行的 SQL 是一个未提交的批量数据导入操作。3. 相关表的死元组比例不高，autovacuum 运行正常，排除因清理不及时导致的锁竞争加剧。",
+        "observed_obs": [
+          "OB-012",
+          "OB-013"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-03 (autovacuum正常)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "综合所有证据，确认根因。联系应用团队确认了在故障发生前，有一个后台数据同步任务启动，该任务使用了一个未设置超时和分批提交的事务。",
+        "confirmed_rc": "B4-RC-03, B3-RC-01",
+        "evidence": "1. 存在明确的事务源头（特定 PID），其 `xact_duration` 异常长（>30min），直接对应 `B4-RC-03`。2. 该长事务持有锁（通过 `pg_locks` 视图关联确认持有 ExclusiveLock），阻塞了大量后续对相同数据行的更新/删除操作，对应 `B3-RC-01`。3. 这两个根因共同作用：长事务占用线程（B4-RC-03）并持有锁（B3-RC-01）-> 引发锁等待和更多线程被占用 -> 线程池饱和 -> 新请求排队。证据链完整。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急恢复和长期预防措施。",
+        "actions_taken": [
+          "紧急措施：通过 `SELECT pg_terminate_backend(pid);` 终止了源头长事务的会话。观察线程池队列迅速下降，应用请求恢复。",
+          "长期措施：1. 与应用团队制定规范，禁止在业务库运行未设置超时和未分批的大事务。2. 在数据库层面，对特定业务用户设置 `idle_in_transaction_session_timeout` 参数。3. 加强监控，对长事务（`xact_duration > 10min`）和锁等待超时进行告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

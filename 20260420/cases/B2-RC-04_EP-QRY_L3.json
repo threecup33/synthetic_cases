@@ -1,0 +1,158 @@
+{
+  "case_id": "B2-RC-04_EP-QRY_L3",
+  "rc_node": {
+    "id": "B2-RC-04",
+    "canonical_name": "函数/存储过程内部死循环"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-04",
+        "type": "RC",
+        "canonical_name": "函数/存储过程内部死循环",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-04",
+        "to": "OB-005",
+        "mechanism": "存储过程内部的死循环逻辑导致该会话的SQL执行无法完成，一直处于运行状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-015",
+        "mechanism": "多个会话并发调用该有问题的存储过程，导致大量会话线程被死循环长期占用，无法释放，最终达到max_thread_pool_size上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "活跃线程数达到上限后，新的连接请求无法立即获得线程资源，只能在队列中等待，形成积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-018",
+        "mechanism": "线程池队列积压导致大量会话连接在等待，这些会话在pg_stat_activity中显示为active状态，等待线程分配。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-004",
+        "mechanism": "大量会话在队列中等待线程资源，导致新的业务查询请求无法被及时处理，整体查询响应时间显著升高，用户感知到应用超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B2-RC-01",
+      "wrong_rc_name": "等待行锁被其他事务阻塞",
+      "supporting_obs": [
+        "OB-005"
+      ],
+      "refutation_evidence": "通过gsql连接数据库，查询dbe_perf.wait_events视图，发现阻塞的会话并未等待任何锁事件（如‘Lock’、‘LWLock’）。进一步查询pg_locks视图，也未发现长时间持有且被其他会话等待的排他锁。排除了锁等待的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "存储过程死循环导致线程池耗尽与查询响应飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_thread_pool_size": "500",
+        "thread_pool_attr": "'16,2, (cpubindinfo:0-15)'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控平台触发大量超时告警，多个业务模块反馈查询响应时间从毫秒级飙升至数十秒甚至超时。DBA收到用户投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查数据库整体状态。发现大量活跃查询，且部分查询运行时间异常长。初步怀疑是锁竞争或资源瓶颈。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session_stat GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT now() - query_start as runtime, query, pid FROM dbe_perf.session_stat WHERE state='active' ORDER BY runtime DESC LIMIT 10;\""
+        ],
+        "findings": "发现超过300个会话状态为‘active’，其中数十个会话运行时间超过10分钟，执行的SQL均为‘CALL proc_calculate_batch(...)’。",
+        "observed_obs": [
+          "OB-018",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01。检查锁等待情况，未发现相关证据。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "排除锁等待后，检查线程池状态和存储过程逻辑。发现线程池已满，队列积压。分析问题存储过程的源代码，发现其中存在一个基于游标的循环，在特定边界条件下退出条件判断错误，导致无限循环。",
+        "confirmed_rc": "B2-RC-04",
+        "evidence": "1. 执行 `gsql -d postgres -c \"SELECT sum(used_count) FROM dbe_perf.threadpool_status;\"` 返回500，达到配置上限。`thread_pool_status`视图显示队列长度持续增长。\n2. 联系开发人员获取存储过程`proc_calculate_batch`的源码，经代码审查，发现其中一段PL/pgSQL代码为：`WHILE v_counter <= 0 LOOP ... END LOOP;`，而`v_counter`的初始值由输入参数决定，当传入参数值<=0时，循环条件恒为真，导致死循环。\n3. 应用日志证实，在故障发生前，恰好有一批参数异常的调度任务触发。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即终止问题会话，修复存储过程逻辑，并优化线程池监控。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(pid) FROM dbe_perf.session_stat WHERE query LIKE '%proc_calculate_batch%' AND state='active';` 终止所有执行该问题存储过程的会话。",
+          "联系开发人员修复存储过程`proc_calculate_batch`中的循环边界判断逻辑，并重新部署。",
+          "在数据库中增加对关键存储过程的执行超时控制，例如使用`statement_timeout`参数。",
+          "增强对`dbe_perf.threadpool_status`的监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

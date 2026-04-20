@@ -1,0 +1,190 @@
+{
+  "case_id": "B4-RC-04_EP-CLU_L3",
+  "rc_node": {
+    "id": "B4-RC-04",
+    "canonical_name": "连接数超过线程池容量"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-04",
+        "type": "RC",
+        "canonical_name": "连接数超过线程池容量",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-04",
+        "to": "OB-014",
+        "mechanism": "应用端连接池配置过大，并发连接请求瞬间超过线程池最大容量，导致新连接请求无法立即分配到工作线程，只能在队列中等待。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-015",
+        "mechanism": "线程池中所有工作线程已被活跃连接占用，处理现有请求，无法再分配新线程处理队列中的连接请求，导致活跃线程数持续处于配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "由于没有空闲线程，新到达的查询请求（包括心跳查询）必须在队列中长时间等待，导致其端到端响应时间急剧升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-039",
+        "mechanism": "集群管理器（CM）向各数据节点（DN）发送的心跳检测查询因无法获取线程而长时间排队等待，连续多次超时，CM判定多个DN失联。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "CM检测到多数派DN心跳超时，认为集群无法维持多数派健康状态，触发保护机制，将集群状态置为不可用（Unavailable），停止服务所有外部请求。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-014",
+        "OB-015"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库后（在故障前建立的连接），查询 `pg_catalog.gs_threadpool_status` 视图，显示线程池配置 `thread_pool_attr` 为 `'16, (nobind)'`，即16个线程绑定所有CPU核，此配置对于该8核32G的DN节点是合理的。同时，检查历史监控，在业务平稳期该配置下的线程利用率通常低于50%，排除了静态配置不足的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "应用连接池突增致线程池队列积压引发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "16, (nobind)",
+        "max_connections": "5000",
+        "cmserver_heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警，显示生产GaussDB集群状态为“不可用”。业务应用反馈所有数据库连接失败，报错“FATAL: sorry, too many clients already”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA通过运维平台紧急登录到集群管理节点（CM Server）。首先使用 `cm_ctl query -Cv` 确认集群状态为“Unavailable”。检查CM日志 `/var/log/cm/cm_server/run.log`，发现大量“DN heartbeat timeout”告警。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "tail -100 /var/log/cm/cm_server/run.log"
+        ],
+        "findings": "集群状态确认为不可用。CM日志显示在告警时间点附近，多个DN（如dn_6001, dn_6002, dn_6003）的心跳连续超时，触发了集群状态降级。",
+        "observed_obs": [
+          "OB-039",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02: 网络分区致多数派DN失联。通过 `ping` 和 `ssh` 测试，所有DN节点网络连通性正常，且CM与DN之间的管理网络链路无丢包，排除网络分区。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "尝试连接一个报告心跳超时的DN（dn_6001）进行深入检查。通过一个预先存在的管理连接（非线程池分配）登录。检查系统负载和连接情况。",
+        "commands_run": [
+          "gsql -p 26000 -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_catalog.gs_threadpool_status;\""
+        ],
+        "findings": "1. `pg_stat_activity` 显示活跃会话数高达480+，远超平时。2. `thread_wait_status` 显示大量线程状态为 `'wait cmd'` 或 `'latch wait'`，但更关键的是，`gs_threadpool_status` 显示 `current_queue_size`（当前队列长度）持续在100以上，`total_processed` 计数增长缓慢。活跃线程数 `working_thread_num` 稳定在16（即配置上限）。",
+        "observed_obs": [
+          "OB-014",
+          "OB-015",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01: 线程池大小配置不足。证据见 red_herrings 部分。",
+          "B4-RC-02: 大量慢查询长期占用线程。检查 `pg_stat_activity` 中运行时间，并未发现大量运行时间极长的查询，多数新查询处于 `'idle in transaction'` 或刚建立连接状态，并非计算密集型慢查询耗尽线程。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "结合线程池队列积压和超高连接数的现象，怀疑是瞬间涌入了大量连接。检查应用日志和数据库连接统计。",
+        "commands_run": [
+          "gsql -p 26000 -d postgres -c \"SELECT datname, usename, count(*) FROM pg_stat_activity GROUP BY 1,2 ORDER BY 3 DESC LIMIT 5;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT pg_sleep(1);\" -- 测试简单查询响应",
+          "分析应用侧发布的记录"
+        ],
+        "confirmed_rc": "B4-RC-04",
+        "evidence": "1. 连接分组统计显示，来自同一个应用服务（相同用户名和应用名）的连接数激增到450个。2. 即使在数据库内执行 `pg_sleep(1)` 这样的简单查询，也需等待近30秒才返回，证实请求在队列中等待极长时间。3. 与应用团队确认，在故障发生前，该应用服务进行了重启，且其连接池配置 `maxPoolSize` 被误从50修改为500，导致服务启动时瞬间尝试建立500个数据库连接。这远超过了DN线程池16个工作线程的即时处理能力，造成连接请求队列爆满。队列中的请求包括CM的心跳查询，导致心跳超时，进而触发集群不可用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急降低应用连接数，恢复集群，并修正配置。",
+        "actions_taken": [
+          "1. 协调应用团队立即重启该服务，并将数据库连接池最大大小修正回50。",
+          "2. 应用重启后，数据库连接数迅速下降。观察 `gs_threadpool_status`，队列长度归零，活跃线程数下降。",
+          "3. CM心跳迅速恢复，约1分钟后，`cm_ctl query -Cv` 显示集群状态自动恢复为 \"Normal\"。",
+          "4. 后续加固：在数据库层面，考虑使用 `pg_hba.conf` 或连接限制功能对特定用户设置最大并发连接数限制，并优化应用连接池的重连和伸缩策略。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

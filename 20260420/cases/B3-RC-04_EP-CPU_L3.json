@@ -1,0 +1,168 @@
+{
+  "case_id": "B3-RC-04_EP-CPU_L3",
+  "rc_node": {
+    "id": "B3-RC-04",
+    "canonical_name": "大批量更新未分批执行"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-04",
+        "type": "RC",
+        "canonical_name": "大批量更新未分批执行",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-04",
+        "to": "OB-010",
+        "mechanism": "一个会话执行大批量UPDATE（如UPDATE t SET col=val WHERE condition），该操作会获取并持有大量行锁（RowExclusiveLock），直到事务提交。其他并发会话尝试更新或删除同一张表的任意行时，都需要等待这些行锁被释放，从而产生广泛的锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-004",
+        "mechanism": "大量并发事务因等待行锁而被阻塞，无法继续执行。这些被阻塞的事务的查询响应时间会显著增加，因为大部分时间消耗在等待锁释放上，而非实际的数据处理。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-014",
+        "mechanism": "由于查询响应时间异常升高，每个查询占用数据库工作线程（backend）的时间变长。新的连接请求到达时，因没有空闲的工作线程可用，只能进入线程池的等待队列，导致队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-018",
+        "mechanism": "线程池队列中的连接请求最终会获得工作线程并开始执行查询。同时，那些因锁等待而阻塞的查询在pg_stat_activity中状态仍为‘active’。这两部分加起来，导致pg_stat_activity视图中显示大量处于‘active’状态的会话，远超出正常业务并发量。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量‘active’状态的查询（包括真正在执行的和在等待锁的）意味着数据库进程（postgres）有大量线程在并发运行。即使很多在等待I/O或锁，调度和上下文切换本身，以及那些正在执行计算的查询（如WHERE条件过滤、索引扫描），会持续消耗大量CPU资源，导致整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B3-RC-01",
+      "wrong_rc_name": "长事务未及时提交持锁",
+      "supporting_obs": [
+        "OB-010",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过查询`dbe_perf.wait_events`和`pg_stat_activity`，发现大量等待事件为`transactionid`或`tuple`的会话，其阻塞者（blocking_pid）指向同一个会话。进一步查询该阻塞会话的当前事务开始时间（xact_start）和最后活动时间（query_start），发现其事务持续时间并不长（仅几分钟），且正在执行一个明确的UPDATE语句，而非空闲长事务。这排除了‘长事务未提交持锁’的假设，锁的源头是当前正在执行的大批量更新操作本身。"
+    }
+  ],
+  "narrative": {
+    "title": "大批量更新引发锁竞争导致CPU饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "'16,2,64'",
+        "lockwait_timeout": "20min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示数据库主节点CPU使用率持续在95%以上，Load Average达到8（机器为4核）。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查数据库活动状态和等待事件。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT wait_event, count(*) FROM dbe_perf.wait_events WHERE wait_event <> '' GROUP BY wait_event ORDER BY count DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"SELECT pid, state, query, xact_start, query_start, wait_event FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 10;\""
+        ],
+        "findings": "发现大量（>200个）会话状态为‘active’。等待事件中`Lock`类型占绝大多数。进一步查看活动会话，发现许多会话的查询是简单的UPDATE或SELECT ... FOR UPDATE，且`wait_event`显示为等待`transactionid`或`tuple`。同时注意到一个会话（pid 8848）正在执行一个涉及数百万行记录的UPDATE语句，且无等待事件。",
+        "observed_obs": [
+          "OB-018",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01：初步怀疑是长事务持锁，但检查疑似阻塞源会话（pid 8848）的`xact_start`时间，发现事务才开始2分钟，并非‘长时间’未提交。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入分析锁等待链和问题会话的执行计划。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT w1.pid as waiting_pid, w1.wait_event, w2.pid as blocking_pid, w2.query as blocking_query FROM dbe_perf.wait_events w1 JOIN dbe_perf.session_stat_activity w2 ON w1.pid = w2.pid WHERE w1.wait_event_type = 'Lock' AND w2.wait_event is null AND w2.query LIKE '%UPDATE%large_table%';\"",
+          "gsql -d postgres -c \"EXPLAIN (VERBOSE, COSTS OFF) UPDATE large_table SET status = 'processed' WHERE create_time < '2024-10-20';\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup FROM pg_stat_user_tables WHERE relname = 'large_table';\""
+        ],
+        "confirmed_rc": "B3-RC-04",
+        "evidence": "锁等待链清晰显示，大量会话在等待行锁，而阻塞者正是pid 8848，其执行的是一条没有分批、没有限制的UPDATE语句：`UPDATE large_table SET status = 'processed' WHERE create_time < '2024-10-20';`。执行计划显示为全表扫描（Seq Scan），预计影响行数达850万。该UPDATE语句在一个事务中执行，持续获取和持有数百万行锁，导致所有并发修改此表的操作被阻塞。被阻塞的会话堆积并持续消耗CPU进行等待管理和上下文切换，最终引发CPU饱和告警。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即终止问题会话，并指导应用方修改批量更新逻辑。",
+        "actions_taken": [
+          "使用`SELECT pg_terminate_backend(8848);`终止正在执行大批量UPDATE的会话，立即解除锁等待链。",
+          "监控显示CPU使用率和活跃会话数在几分钟内迅速回落至正常水平。",
+          "与开发团队沟通，将该大批量更新任务重写为分批执行（例如使用PL/pgSQL循环，每次更新一定数量行并`COMMIT`释放锁），并建议在业务低峰期执行。",
+          "考虑对`WHERE`条件字段`create_time`建立索引，以加速定位需要更新的行，减少扫描和锁持有范围。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,134 @@
+{
+  "case_id": "A5-RC-01_EP-DAT_L2",
+  "rc_node": {
+    "id": "A5-RC-01",
+    "canonical_name": "容灾网络中断致数据未同步"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-01",
+        "type": "RC",
+        "canonical_name": "容灾网络中断致数据未同步",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-01",
+        "to": "OB-034",
+        "mechanism": "主集群与容灾备集群之间的网络中断，导致WAL日志无法通过网络传输到备集群，备集群的接收位置（receive_lsn）停滞不前，而主集群的发送位置（sent_lsn）持续增长，从而表现为复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-035",
+        "mechanism": "由于网络中断，主集群的WAL sender进程在尝试向备集群发送数据时，会因TCP连接超时或持续重传失败而最终断开连接。在pg_stat_replication视图中，该备库对应的sender进程状态会变为`async`或消失。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-048",
+        "mechanism": "容灾网络中断后，主集群在发生故障切换时，备集群因数据未同步（WAL sender已断开）而拒绝接管。运维人员强制启动备集群为独立主库后，其数据状态落后于原主库。当应用流量切回原主库后，原主库上已提交的事务在备库（现为独立主库）上不存在，导致后续从备库读取数据时，内存中的页与磁盘上的页内容不一致，触发checksum校验失败告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾网络中断导致备库数据落后，强制切换后引发数据页校验失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "'ANY 1 (node_standby)'",
+        "wal_level": "logical",
+        "data_replicate_buffer_size": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "数据库监控系统触发告警，显示主库（node_primary）上出现数据页checksum校验失败错误，错误信息为“invalid page in block XXX of relation base/XXX/XXX”。同时，应用侧报告部分查询返回异常数据或报错。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库，首先检查数据库日志（pg_log）确认checksum错误详情。随后检查集群状态和复制链路。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.check_observer();\"",
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"",
+          "gsql -d postgres -c \"SELECT slot_name, plugin, slot_type, database, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "1. `pg_stat_replication`视图中，备库（node_standby）对应的记录状态为`async`，但sent_lsn与flush_lsn的差值极大且不再变化，replay_lsn也停滞。2. `cm_ctl query`显示集群状态为Normal，但备库的同步状态异常。3. 进一步检查备库近期日志，发现存在大量网络超时错误“could not receive data from WAL stream: Connection timed out”，以及后续的“terminating walsender process due to replication timeout”。",
+        "observed_obs": [
+          "OB-034",
+          "OB-035"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "D2-RC-01（硬件故障致数据页损坏）：检查主备库磁盘SMART信息及操作系统dmesg日志，未发现硬件错误报告。",
+          "D2-RC-04（存储层静默错误）：仅主库出现checksum错误，且与特定时间点后的数据相关，不符合静默错误的随机性特征。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "深入排查网络和历史操作记录。联系网络团队并检查主备库之间的防火墙/交换机日志。同时，回顾故障时间线。",
+        "confirmed_rc": "A5-RC-01",
+        "evidence": "1. 网络团队确认，在T-24h至T-12h期间，主备库数据中心之间的专线因施工意外中断。2. 检查备库的pg_wal目录，发现WAL文件序列在中断时间点出现巨大断层。3. 查询备库的pg_last_xact_replay_timestamp()，显示最后回放的事务时间戳与网络中断开始时间吻合。4. 运维记录显示，在网络中断期间，曾因业务压力尝试进行容灾切换，但备库因数据差距过大告警，随后被强制以`gs_ctl start -D $PGDATA -M standby`启动为独立只读库，并短暂承接了部分读流量。网络恢复后，主备复制重建，但强制启动期间备库写入的数据与主库分叉，导致内存页与磁盘页不一致，最终在主库触发checksum校验。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复数据不一致并重建容灾链路。",
+        "actions_taken": [
+          "1. 暂停主库相关业务。",
+          "2. 使用gs_dump从主库导出数据不一致的相关schema。",
+          "3. 在备库上停止数据库服务，清空数据目录。",
+          "4. 使用gs_basebackup从主库重新搭建备库。",
+          "5. 重新配置主备复制参数并启动备库。",
+          "6. 协调网络团队加固容灾链路，并设置更严格的复制延迟监控与切换审批流程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

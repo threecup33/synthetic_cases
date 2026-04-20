@@ -1,0 +1,206 @@
+{
+  "case_id": "C2-RC-05_EP-MEM_L4",
+  "rc_node": {
+    "id": "C2-RC-05",
+    "canonical_name": "大量并发hash join同时持有内存"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-05",
+        "type": "RC",
+        "canonical_name": "大量并发hash join同时持有内存",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-05",
+        "to": "OB-020",
+        "mechanism": "大量并发查询执行hash join操作，每个连接的工作内存（work_mem）用于构建hash表，累积内存需求远超物理内存，导致操作系统开始使用swap空间，swap使用率持续上升。"
+      },
+      {
+        "from": "B1-RC-10",
+        "to": "OB-004",
+        "mechanism": "应用端连接池配置过大，瞬间建立大量数据库连接并发执行复杂报表查询，导致数据库服务端CPU和内存资源被严重争抢，查询排队等待，整体响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "由于资源争抢和排队，部分查询在获得执行机会后，因等待CPU或内存资源，长时间处于‘running’状态但无法完成执行计划中的任何一步。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-012",
+        "mechanism": "长时间运行的查询可能持有表锁，后续对同一表的DML操作（如UPDATE）需要获取行锁或表锁，因前序查询未完成而长时间等待，最终超过lock_timeout设置。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-016",
+        "mechanism": "操作系统内存严重不足，大量页面被交换到swap，当进程需要访问这些数据时，会产生大量缺页中断并触发磁盘I/O，CPU需要花费大量时间处理中断和等待I/O，导致CPU使用率（尤其是sys和iowait）持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-017",
+        "mechanism": "高CPU使用率意味着大量进程处于可运行状态（R状态）或在不可中断睡眠（D状态，等待I/O），导致系统负载平均值（load average）持续超过CPU物理核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-019",
+        "mechanism": "系统负载极高，内存严重不足且swap频繁读写，最终触发Linux内核的OOM Killer机制，选择并终止占用内存较大的进程（通常是某个或某几个GaussDB的backend进程）以释放内存，防止系统完全僵死。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C2-RC-01",
+      "wrong_rc_name": "shared_buffers配置过高挤占OS cache",
+      "supporting_obs": [
+        "OB-020",
+        "OB-019"
+      ],
+      "refutation_evidence": "通过gsql连接数据库，查询 `SHOW shared_buffers;`，显示值为 `16GB`。服务器总内存为 `128GB`。计算得出shared_buffers仅占总内存的12.5%，远未达到挤占操作系统缓存的程度。同时检查 `/proc/meminfo`，发现 `Cached` 字段仍有较大数值，表明OS文件缓存依然存在，排除了此假设。"
+    },
+    {
+      "wrong_rc_id": "C2-RC-02",
+      "wrong_rc_name": "work_mem过大致并发内存消耗",
+      "supporting_obs": [
+        "OB-020",
+        "OB-019"
+      ],
+      "refutation_evidence": "查询 `SHOW work_mem;`，显示值为 `64MB`。这是一个相对保守的配置。通过查询 `dbe_perf.session_memory` 和 `dbe_perf.session_memory_detail` 视图，发现单个会话在排序或哈希操作时，内存使用峰值确实在work_mem限制内。问题在于并发会话数极高，每个会话都使用了接近上限的work_mem，是并发量而非单个配置值过大导致的问题。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发报表查询引发内存耗尽与OOM故障",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "3000",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台连续告警：1）数据库服务器内存使用率超过95%；2）swap使用率在5分钟内从10%飙升至60%；3）随后触发OOM Killer告警，/var/log/messages中出现 `\"Out of memory: Killed process ... (gaussdb)\"` 日志。业务反馈核心报表系统大面积超时。",
+        "observed_obs": [
+          "OB-019",
+          "OB-020"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录故障节点，首先检查系统资源。使用 `top` 和 `free -h` 确认内存和swap告警属实，load average达到48（机器为16核）。通过 `gsql` 连接CN，检查数据库状态和活跃会话。",
+        "commands_run": [
+          "top -c -u gaussdba",
+          "free -h",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM dbe_perf.session group by state;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT query, state, duration FROM dbe_perf.session WHERE state='active' ORDER BY duration DESC LIMIT 10;\""
+        ],
+        "findings": "1. 系统load average高达48，iowait占比超过30%。2. 数据库活跃会话数激增至近800个，远超平日水平。3. 大量活跃会话执行时间超过5分钟，执行的SQL均为涉及多表关联（JOIN）的复杂报表查询。4. 使用 `SHOW` 命令检查了 shared_buffers 和 work_mem 配置。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017",
+          "OB-004",
+          "OB-005",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-01",
+          "C2-RC-02",
+          "C2-RC-05",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01 (shared_buffers仅16GB，占总内存比例合理，OS cache未完全被挤占)",
+          "C2-RC-02 (单个work_mem配置64MB正常，问题在于并发会话数过高)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析会话内存使用和SQL执行计划。通过系统视图和 `EXPLAIN ANALYZE` 分析一个典型慢查询，并追溯问题发生时间点的应用日志。",
+        "confirmed_rc": "C2-RC-05, B1-RC-10",
+        "evidence": "1. 查询 `dbe_perf.session_memory_detail`，发现大量活跃会话的 `used_work_mem` 字段接近64MB，且 `peak_work_mem` 同样高企，内存上下文显示大量内存用于 `HashJoin` 操作。2. 对典型慢SQL执行 `EXPLAIN (ANALYZE, VERBOSE)`，显示执行计划中使用了 `Hash Join`，且 `Hash` 步骤的 `Peak Memory` 显示为 `62 MB`。3. 估算并发800个此类查询，仅Hash Join部分的理论内存需求就达 `800 * 62MB ≈ 49.6GB`，远超物理内存。4. 与应用团队确认，在故障时间点，报表系统因定时任务触发，连接池配置为无限制获取连接，瞬间建立了近千个数据库连接并发执行报表，导致连接数(B1-RC-10)和并发Hash Join内存需求(C2-RC-05)双双突破极限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急限流和长期优化措施。",
+        "actions_taken": [
+          "紧急：通过 `cm_ctl` 在CN上动态设置 `max_connections` 到一个安全值（如500），并kill部分最早发起且未完成的长查询会话。",
+          "优化：1. 与应用团队协作，修改报表系统连接池配置，设置最大连接数和等待队列。2. 优化报表SQL，对部分大表关联增加索引，将一些Hash Join转为效率更高的Nested Loop或Merge Join。3. 考虑对超大规模报表引入中间汇总表或使用物化视图。4. 调整数据库资源管理（Resource Manager）配置，对报表类查询进行资源组隔离和并发度限制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

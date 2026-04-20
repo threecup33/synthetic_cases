@@ -1,0 +1,122 @@
+{
+  "case_id": "E2-RC-01_EP-REP_L1",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-037",
+        "mechanism": "备份目标路径磁盘空间不足，导致通过 `archive_command` 执行的归档进程（如 `gs_basebackup` 或 `cp` 命令）因无法写入文件而失败，返回非零退出码。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-034",
+        "mechanism": "归档命令持续失败，导致主库无法清理已发送给备库的旧WAL日志文件。主库的 `pg_wal` 目录持续增长，当达到 `max_wal_size` 阈值时，主库会暂停新的WAL写入，等待旧的WAL被归档清理，这直接阻塞了主库向备库发送新的WAL数据，导致备库的 `replay_lsn` 与主库的 `sent_lsn` 差距持续拉大。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备份磁盘满导致归档失败，进而引发主备复制延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "gs_basebackup -D /backup/archive/%f -h 127.0.0.1 -p 15400 --xlog-method=stream --target-gp-dbid=1 --slot=archive_slot",
+        "wal_keep_segments": "0",
+        "max_wal_size": "64GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示备库的复制延迟（replay lag）持续升高，已超过10分钟。同时，数据库日志中出现关于WAL归档的警告信息。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查主备复制状态和WAL发送情况。",
+        "commands_run": [
+          "gsql -p 15400 -c \"SELECT pid, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_get_wal_senders();\"",
+          "gsql -p 15400 -c \"SELECT * FROM pg_stat_archiver;\"",
+          "tail -100 /gaussdb/data/db1/pg_log/postgresql-*.log | grep -E '(archive|ERROR)'"
+        ],
+        "findings": "`pg_stat_get_wal_senders` 显示备库的 `replay_lsn` 远落后于主库的 `sent_lsn`，且差距在扩大。`pg_stat_archiver` 视图显示 `last_failed_time` 和 `last_failed_wal` 字段有值，`failed_count` 在持续增加，表明归档命令最近一直在失败。数据库日志中频繁出现 \"archive command failed with exit code 1\" 的错误。",
+        "observed_obs": [
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "E2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01 (网络带宽不足致同步延迟): 检查网络监控和备库 `pg_stat_get_wal_receiver`，未发现网络带宽瓶颈或异常丢包。",
+          "E1-RC-02 (备库I/O能力不足): 检查备库的磁盘I/O监控和 `pg_stat_bgwriter`，I/O负载正常，无排队现象。归档失败发生在主库端，问题源头指向主库的归档进程。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于归档失败的原因。手动执行归档命令进行测试，并检查备份目标路径。",
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "1. 手动执行配置的 `archive_command` 中的 `gs_basebackup` 命令，命令迅速失败，报错信息为 \"could not write to file \\\"/backup/archive/0000000100000001000000F1\\\": No space left on device\"。\n2. 执行 `df -h /backup` 命令，发现 `/backup` 文件系统使用率为100%。\n3. 检查 `pg_wal` 目录大小 `du -sh /gaussdb/data/db1/pg_wal`，发现其大小已接近 `max_wal_size` 配置的64GB，因为旧的WAL文件无法被归档清理。这直接证实了根因是备份目标路径磁盘空间不足，导致归档失败，进而阻塞了WAL的循环使用和主备复制流。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理备份磁盘空间，恢复归档，使主备复制延迟恢复正常。",
+        "actions_taken": [
+          "登录备份服务器，清理 `/backup/archive/` 目录下过期的备份文件或迁移至其他存储。",
+          "确认 `/backup` 文件系统有足够可用空间。",
+          "在主库执行 `gsql -p 15400 -c \\\"SELECT pg_switch_wal();\\\"`，手动触发WAL切换并观察归档命令是否成功。",
+          "监控 `pg_stat_archiver` 视图，确认 `last_archived_wal` 开始更新，`failed_count` 不再增加。",
+          "观察 `pg_stat_get_wal_senders` 视图，确认备库的 `replay_lsn` 开始追赶主库的 `sent_lsn`，复制延迟逐渐降低至零。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

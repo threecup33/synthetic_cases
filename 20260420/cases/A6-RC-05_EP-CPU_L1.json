@@ -1,0 +1,121 @@
+{
+  "case_id": "A6-RC-05_EP-CPU_L1",
+  "rc_node": {
+    "id": "A6-RC-05",
+    "canonical_name": "线程池耗尽新请求无法处理"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-05",
+        "type": "RC",
+        "canonical_name": "线程池耗尽新请求无法处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-05",
+        "to": "OB-015",
+        "mechanism": "线程池配置的线程数（thread_pool_size）过小，而并发连接请求数远超此值。新到达的请求因无法分配到工作线程，只能在队列中等待，导致活跃线程数持续处于配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-016",
+        "mechanism": "所有活跃线程都在满负荷处理高并发的短查询，这些查询多为CPU密集型操作（如索引扫描、排序）。由于线程数已饱和，CPU时间片被完全抢占，系统负载（load average）飙升，导致整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置不足引发CPU饱和告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "16",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示某CN节点的CPU使用率持续超过95%，持续时间超过5分钟。通过gsql连接该CN节点，执行简单查询（如SELECT 1;）响应明显变慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先怀疑是慢查询或锁等待导致CPU堆积。登录问题CN节点，使用gsql连接，查询当前活跃会话和等待事件。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state='active' LIMIT 20;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT count(*) FROM dbe_perf.session_stat WHERE state='active';\"",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE node_name = 'cn_001';\"",
+          "top -H -p `head -1 /data/gaussdb/data/coordinator/postmaster.pid`"
+        ],
+        "findings": "1. 发现大量会话状态为'active'，且执行的均为简单的业务查询（如根据主键查询）。2. wait_event_type多为'CPU'，无明显锁等待（如'Lock'）。3. 通过thread_wait_status视图和top命令，发现数据库工作线程数已达到上限且CPU占用率极高。4. 查询线程池状态，发现活跃线程数等于配置上限，且队列中有积压。",
+        "observed_obs": [
+          "OB-015",
+          "OB-016",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02：虽然存在高并发短查询，但根本原因是处理查询的线程资源被限制，导致CPU在有限的线程上被过度争抢，而非单纯的查询数量多。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步检查线程池配置和当前负载，确认根因。",
+        "confirmed_rc": "A6-RC-05",
+        "evidence": "1. 执行 `gsql -c 'SHOW thread_pool_size;'` 显示 thread_pool_size=16。2. 执行 `gsql -c 'SELECT count(*) FROM dbe_perf.thread_wait_status WHERE node_name='cn_001' AND thread_type='worker' AND status='running';'` 结果恒为16。3. 业务反馈此时段并发用户数约200。计算得出平均每个工作线程需处理超过12个并发连接，远超合理范围。线程池耗尽，新请求排队，所有CPU时间片被已分配的16个线程完全占用，导致CPU使用率告警。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整线程池大小以缓解当前压力，并评估长期配置。",
+        "actions_taken": [
+          "1. 评估CN节点物理CPU核心数（如32核）。",
+          "2. 动态调整线程池参数（需重启生效，此为临时规避）：通过修改CN的postgresql.conf，将thread_pool_size从16调整为32（约为CPU核数）。",
+          "3. 通知业务方在低峰期重启该CN节点使配置生效：`gs_ctl restart -D /data/gaussdb/data/coordinator -Z coordinator`。",
+          "4. 重启后监控CPU使用率回落至正常水平（~40%），活跃线程数在20-28之间波动，队列积压消失。",
+          "5. 建议根据长期并发模式，将thread_pool_size设置为(CPU核数 * 2) 到 (CPU核数 * 4) 之间。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

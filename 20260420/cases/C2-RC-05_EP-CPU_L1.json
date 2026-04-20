@@ -1,0 +1,123 @@
+{
+  "case_id": "C2-RC-05_EP-CPU_L1",
+  "rc_node": {
+    "id": "C2-RC-05",
+    "canonical_name": "大量并发hash join同时持有内存"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-05",
+        "type": "RC",
+        "canonical_name": "大量并发hash join同时持有内存",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-05",
+        "to": "OB-020",
+        "mechanism": "多个并发查询同时执行Hash Join操作，每个Hash Join根据work_mem配置在内存中构建哈希表。并发量超过work_mem*并发数的物理内存容量，导致操作系统内存耗尽，触发大量页面交换（swap out/in），swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-016",
+        "mechanism": "操作系统swap活动激增，导致大量CPU时间片被用于处理内存页面换入换出（page fault handling）和I/O等待调度，系统CPU使用率（sys%）飙升。同时，数据库进程因内存页被换出，访问内存时频繁触发缺页中断，需要等待磁盘I/O，进一步加剧CPU在等待状态和内核态处理的开销，整体CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "并发报表查询触发内存交换，导致数据库节点CPU持续高负载",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "max_active_statements": "200",
+        "shared_buffers": "16GB",
+        "maintenance_work_mem": "1GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示某数据节点（DN1）CPU使用率持续超过95%，持续时间超过10分钟。通过gsql连接该节点，执行简单查询也感觉响应迟缓。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "初步排查，排除系统级病毒或异常进程。登录DN1节点，检查操作系统和数据库状态。",
+        "commands_run": [
+          "top -c -u omm",
+          "free -h",
+          "vmstat 2 5",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -p 25308 -d postgres -c \"SELECT datname, usename, application_name, state, query FROM pg_stat_activity WHERE state='active' ORDER BY query_start LIMIT 10;\""
+        ],
+        "findings": "1. top显示GaussDB进程CPU占用高，但wa（I/O等待）指标也较高。2. free显示可用内存极少，swap used持续增长。3. vmstat显示si（swap in）和so（swap out）数值很高。4. 数据库有约150个活跃会话，多数在执行包含多表JOIN的复杂报表查询。",
+        "observed_obs": [
+          "OB-018",
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02",
+          "C2-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01 (大量并发全表扫描)：检查pg_stat_statements未发现大量seq scan激增。C1-RC-02 (高并发短查询)：活跃查询多为运行时间较长的报表SQL，非短查询模式。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "深入分析活跃查询的内存使用模式。通过数据库内存视图和查询计划，确认内存压力的直接来源。",
+        "confirmed_rc": "C2-RC-05",
+        "evidence": "1. 执行 `gsql -p 25308 -d postgres -c \"SELECT pid, query, plan FROM dbe_perf.statement WHERE pid IN (SELECT pid FROM pg_stat_activity WHERE state='active');\"` 采样多个活跃查询，发现其执行计划均包含 `Hash Join`，且估算的行数较大。\n2. 查询 `SELECT pid, query, pg_stat_get_backend_memory_contexts(pid) as memctx FROM pg_stat_activity WHERE state='active' AND query LIKE '%JOIN%';` 并结合 `dbe_perf.local_memory_detail` 视图分析，确认大量会话在 `hash join` 上下文中申请了接近 `work_mem`（64MB）的内存。\n3. 估算：150个活跃会话，假设其中80个正在做Hash Join，每个占用~60MB，总内存需求约4.8GB。该节点物理内存32GB，shared_buffers占16GB，剩余OS内存不足以支撑，触发swap。\n4. 业务确认此时正是多个部门同时生成月度报表的时间点，查询模式吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时限制并发，优化查询，并长期调整内存参数与查询模式。",
+        "actions_taken": [
+          "1. 紧急通过应用侧或连接池限制同时连接到该DN的报表查询并发数。",
+          "2. 对几个最消耗资源的报表SQL进行优化，检查是否缺少关联条件索引导致Hash表过大。",
+          "3. 评估并适当调低 `work_mem` 参数（例如从64MB降至32MB），并考虑设置 `statement_mem` 对复杂查询进行单独限制。",
+          "4. 建议业务将报表查询错峰执行，或考虑使用物化视图提前计算。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

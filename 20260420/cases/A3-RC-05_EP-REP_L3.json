@@ -1,0 +1,162 @@
+{
+  "case_id": "A3-RC-05_EP-REP_L3",
+  "rc_node": {
+    "id": "A3-RC-05",
+    "canonical_name": "备DN健康检查长期不通过"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-05",
+        "type": "RC",
+        "canonical_name": "备DN健康检查长期不通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "surface"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-05",
+        "to": "OB-055",
+        "mechanism": "备DN因健康检查失败，被集群管理器(CM)判定为不健康，因此在主DN故障后，CM要求其接管时，备DN拒绝执行提升操作。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-044",
+        "mechanism": "由于健康的备DN拒绝接管，CM无法在超时时间内完成主DN的选举和切换流程，导致选主流程启动后卡住，无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程长时间无法完成，导致该数据分片（Shard）或节点组内没有可用的主DN，集群进入无主状态，无法提供读写服务。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-042",
+        "mechanism": "集群进入无主状态后，协调节点(CN)无法路由到可用的主DN，因此拒绝所有新的客户端连接请求。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-034",
+        "mechanism": "在主DN故障、备DN拒绝接管的初期，主备复制链路已中断，但WAL发送进程可能仍在尝试连接或已断开，从监控视角看，复制延迟会持续增长直至告警阈值。这是故障发生过程中的一个伴随现象。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A3-RC-01",
+      "wrong_rc_name": "网络抖动致选主超时",
+      "supporting_obs": [
+        "OB-044"
+      ],
+      "refutation_evidence": "通过 `cm_ctl query` 检查CM状态，发现各节点CM进程间心跳正常，无丢包。通过 `ping` 和 `mtr` 命令在物理节点间测试网络，延迟和连通性均稳定。同时，查询 `dbe_perf.session_stat_net` 视图，未发现DN间网络连接有异常重传或断开记录。排除了网络抖动导致选主超时的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "备DN健康检查失败致集群无主与复制延迟告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "5000",
+        "wal_sender_timeout": "60s",
+        "recovery_time_target": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台连续触发告警：1. DN组 `group_1` 的主备复制延迟持续升高并超过5分钟阈值（OB-034）。2. 随后不久，业务应用报告连接数据库失败。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录运维平台，首先检查复制状态。通过CN节点使用gsql连接，查询 `dbe_perf.replication_stat` 视图，确认 `group_1` 的备DN (`dn_1_s`) 的 `replay_lsn` 已长时间未推进，与 `sent_lsn` 差距巨大。尝试连接故障的备DN (`dn_1_s`) 的端口，发现连接被拒绝。同时，应用侧报错显示所有涉及 `group_1` 分片数据的查询均失败。检查集群状态，发现 `group_1` 已无主DN。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.replication_stat WHERE application_name LIKE '%dn_1%';\"",
+          "telnet <dn_1_s_ip> 5432",
+          "cm_ctl query -Cvid group_1"
+        ],
+        "findings": "1. 复制延迟确实存在且备DN无回放进度。2. 备DN端口无法连接。3. CM显示 `group_1` 状态为 `Unavailable`，主DN角色空缺。",
+        "observed_obs": [
+          "OB-034",
+          "OB-045",
+          "OB-042"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (通过后续网络检查排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "聚焦于为何备DN拒绝接管。登录备DN (`dn_1_s`) 所在物理机，发现数据库进程存在但服务端口未监听。检查 `pg_log/postgresql-*.log`，发现大量重复错误日志：`FATAL:  health check failed: could not read block 0 in file \"base/16384/12345\": read only 0 of 8192 bytes`。这表明存储层存在读故障，导致数据库内部健康检查（如数据页校验）持续失败。CM因接收不到健康上报，将备DN标记为不可用。当主DN（因硬件故障）下线后，CM发起选主，但唯一备DN因自身不健康而拒绝提升，最终导致无主状态。",
+        "confirmed_rc": "A3-RC-05",
+        "evidence": "备DN的数据库日志中持续打印数据文件读错误，导致其健康检查失败。`cm_ctl query -Cvid dn_1_s` 显示该DN的 `HA status` 为 `Down`，且 `Info` 字段包含 `Health check failed`。这直接证实了备DN因自身健康问题无法成为主DN候选。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急处理：由于是存储局部问题，协调存储团队修复备DN (`dn_1_s`) 所在主机的磁盘故障。2. 数据恢复：修复存储后，以 `-i` (ignore) 模式启动备DN进程，然后使用 `gs_ctl build -b full -D <data_dir>` 从当前主DN（需先通过CM强制指定一个节点为主）重建完整数据目录。3. 恢复服务：备DN重建完成后，由CM将其重新加入集群，恢复高可用。4. 后续优化：加强底层存储的监控与巡检，避免静默错误累积影响数据库健康检查。",
+        "actions_taken": [
+          "修复底层存储硬件故障",
+          "以忽略检查模式启动备DN进程",
+          "使用 gs_ctl build 从主DN全量重建备库",
+          "通过 cm_ctl switchover 恢复集群完整状态"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

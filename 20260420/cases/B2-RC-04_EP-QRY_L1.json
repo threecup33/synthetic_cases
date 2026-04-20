@@ -1,0 +1,117 @@
+{
+  "case_id": "B2-RC-04_EP-QRY_L1",
+  "rc_node": {
+    "id": "B2-RC-04",
+    "canonical_name": "函数/存储过程内部死循环"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-04",
+        "type": "RC",
+        "canonical_name": "函数/存储过程内部死循环",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-04",
+        "to": "OB-005",
+        "mechanism": "应用程序调用了一个包含逻辑错误的存储过程，该过程内部存在死循环（例如，WHILE循环的退出条件永远无法满足），导致执行该存储过程的会话持续消耗CPU，但无法返回结果，状态一直为‘active’且无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "由于存储过程陷入死循环，无法完成执行，客户端连接等待超时（例如，应用侧设置的statement_timeout或socket timeout），从应用视角观察到的现象就是查询响应时间异常升高直至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "存储过程死循环导致应用查询超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "statement_timeout": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，称某个核心业务接口响应时间从正常的200ms飙升至30秒以上，并最终超时。告警显示多个应用实例均出现此问题，指向同一个数据库查询。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查数据库整体负载和等待事件。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, state, query, query_start, now()-query_start as duration FROM pg_stat_activity WHERE state='active' AND query NOT LIKE '%pg_stat_activity%' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events ORDER BY total_wait_time DESC LIMIT 5;\""
+        ],
+        "findings": "发现一个会话（pid=12345）的查询状态为‘active’，且已持续运行超过5分钟。其执行的SQL为 `SELECT process_batch_data(1000);`，这是一个自定义存储过程调用。等待事件视图未显示明显的锁等待或I/O等待。",
+        "observed_obs": [
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01：检查锁等待，`SELECT * FROM pg_locks WHERE pid=12345;` 显示该会话未持有或等待任何行锁或对象锁。",
+          "B2-RC-02：检查系统I/O，`iostat -x 1` 显示磁盘I/O等待率（await）正常，且该会话的等待事件并非I/O相关。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于长时间运行的存储过程 `process_batch_data`。DBA检查其定义并尝试分析执行逻辑。",
+        "confirmed_rc": "B2-RC-04",
+        "evidence": "1. 使用 `\\sf process_batch_data` 查看存储过程源码，发现其中有一个 `WHILE` 循环，循环变量 `v_counter` 的递增逻辑存在错误（`v_counter := v_counter - 1` 误写为 `v_counter := v_counter - 1`？此处应为笔误，实际应为 `v_counter := v_counter + 1` 或其他错误导致退出条件 `v_counter <= p_max_id` 永远为假）。\n2. 通过 `top -p 12345` 观察，发现该会话对应的 `gaussdb` 进程CPU使用率持续接近100%，符合死循环特征。\n3. 与开发人员确认，该存储过程在测试环境未覆盖大ID范围的情况，导致逻辑缺陷未被发现。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止异常会话并修复存储过程逻辑。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(12345);` 终止陷入死循环的会话，立即释放CPU资源。",
+          "通知开发团队修复 `process_batch_data` 存储过程中的循环逻辑错误，并增加必要的安全边界检查（如循环次数上限）。",
+          "在测试环境补充针对边界条件的测试用例。",
+          "建议对关键存储过程增加执行超时控制，例如在过程内部使用 `SELECT statement_timestamp() - start_time > interval '10s'` 进行判断并主动退出。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

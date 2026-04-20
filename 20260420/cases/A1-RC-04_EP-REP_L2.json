@@ -1,0 +1,143 @@
+{
+  "case_id": "A1-RC-04_EP-REP_L2",
+  "rc_node": {
+    "id": "A1-RC-04",
+    "canonical_name": "DN数据文件损坏"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-04",
+        "type": "RC",
+        "canonical_name": "DN数据文件损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-04",
+        "to": "OB-056",
+        "mechanism": "主DN（Primary）上的某个关键数据文件（如表文件、WAL段文件）发生物理损坏。当数据库进程尝试读取或写入该损坏的文件区域时，会触发I/O错误，导致进程无法继续正常运行，最终引发进程崩溃或异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "主DN进程异常退出后，集群管理组件（CM）通过心跳机制检测到该DN节点已无响应。在连续多次心跳超时后，CM判定该DN节点已下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-034",
+        "mechanism": "CM检测到主DN下线后，会触发高可用切换流程，尝试将备DN（Standby）提升为新主。在切换完成前，集群处于无主状态，无法处理新的写事务，导致备库无法接收到新的WAL日志，复制延迟（sent_lsn - replay_lsn）会持续增长。即使切换完成，备库也需要时间追平切换期间产生的WAL日志，延迟会在一段时间内持续存在。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主DN数据文件损坏导致进程异常退出及主备切换延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_standby_names": "*",
+        "recovery_time_target": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主备复制延迟（replay_lag）持续升高，已超过设定的5分钟阈值。告警信息显示备库的WAL replay进程已停止推进。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录备库，使用gsql连接数据库，查询复制状态。发现sent_lsn与replay_lsn差距巨大且sent_lsn长时间未更新。尝试连接主库失败。通过SSH登录主库服务器，发现GaussDB进程已不存在。检查集群管理状态。",
+        "commands_run": [
+          "# 在备库查询复制状态",
+          "gsql -d postgres -c \"SELECT pid, state, sender_sent_location, receiver_replay_location, sync_state FROM pg_stat_get_wal_senders();\"",
+          "# 检查主库进程",
+          "ps aux | grep gaussdb",
+          "# 查看集群状态",
+          "cm_ctl query -Cvd"
+        ],
+        "findings": "1. 备库pg_stat_get_wal_senders视图中，sender_sent_location长时间未变化，receiver_replay_location停滞不前，state为'startup'。2. 主库服务器上无gaussdb进程。3. cm_ctl查询结果显示主DN状态为'Down'，集群状态为'Degraded'（降级）。",
+        "observed_obs": [
+          "OB-034",
+          "OB-040",
+          "OB-043"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-03",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02（网络分区）：检查主备节点间网络（ping, ssh），发现网络连通性正常，排除网络分区。",
+          "A1-RC-03（存储硬件故障）：初步检查主库磁盘SMART信息（smartctl -a /dev/sdX），未报告严重硬件错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "检查主库数据库日志（$GAUSSLOG/pg_log/），寻找进程退出的原因。发现日志中存在PANIC级别的错误，指示在读取某个特定数据文件时发生校验和（checksum）错误或I/O错误。尝试以只读模式启动主库进程进行验证。",
+        "commands_run": [
+          "# 查看主库最新数据库日志",
+          "tail -100 $GAUSSLOG/pg_log/postgresql-*.log | grep -E \"PANIC|FATAL|ERROR.*file\"",
+          "# 尝试以恢复模式启动主库（不对外服务）",
+          "gs_ctl start -D $GAUSSDATA -M standby"
+        ],
+        "confirmed_rc": "A1-RC-04",
+        "evidence": "主库日志文件中发现关键错误：\"PANIC: invalid page in block XXX of relation base/16384/12345\" 或 \"FATAL: could not read from file \\\"pg_xlog/0000000100000001000000F2\\\" at offset 8192: Input/output error\"。这表明特定数据页或WAL文件存在物理损坏。尝试以standby模式启动也因读取相同损坏区域而失败，确认了数据文件损坏是根本原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于主DN数据文件损坏且无法启动，决定执行故障切换，将备库提升为新的主库。之后从新主库重建损坏的旧主节点。",
+        "actions_taken": [
+          "1. 使用cm_ctl执行手动切换，将备DN提升为主DN：`cm_ctl switchover -n <备节点ID> -D $GAUSSDATA`。",
+          "2. 验证新主库可正常读写，应用连接切换到新主库。",
+          "3. 清理旧主库损坏的数据目录：`rm -rf $GAUSSDATA`。",
+          "4. 使用gs_basebackup从新主库全量备份数据到旧主节点：`gs_basebackup -D /path/to/new_data -h <新主IP> -p <端口> -U replication`。",
+          "5. 配置旧主库为新的备库，并启动同步复制。",
+          "6. 后续计划对存储进行更深入的检查和修复。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

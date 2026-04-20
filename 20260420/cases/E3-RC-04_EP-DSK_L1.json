@@ -1,0 +1,122 @@
+{
+  "case_id": "E3-RC-04_EP-DSK_L1",
+  "rc_node": {
+    "id": "E3-RC-04",
+    "canonical_name": "版本兼容性问题"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-04",
+        "type": "RC",
+        "canonical_name": "版本兼容性问题",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-04",
+        "to": "OB-025",
+        "mechanism": "运维人员使用高版本（6.0）的 gs_basebackup 工具对低版本（5.0.0）的备库执行物理备份操作。由于工具与数据库内核版本不兼容，gs_basebackup 进程在建立流复制连接后，未能正确识别备库的WAL接收状态，导致其持续请求WAL日志，但备库无法正常响应和停止发送，造成WAL目录（pg_xlog）中的归档文件被异常保留且持续累积，无法被自动清理。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录（pg_xlog）的异常持续增长，快速消耗了数据盘的空间，导致磁盘使用率在短时间内从正常水平（~70%）飙升并超过告警阈值（90%），最终触发磁盘空间告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "跨版本gs_basebackup触发备库WAL堆积致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive_path/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，提示数据库备节点（IP: 192.168.1.102）的 `/data` 分区磁盘使用率超过90%阈值。告警图表显示使用率在最近2小时内从70%急剧上升。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录备库节点，首先使用 `df -h` 确认 `/data` 分区使用率达92%。随后进入数据库数据目录，使用 `du -sh *` 命令发现 `pg_xlog` 目录大小异常，占用了近200GB空间，远超正常范围（通常几十GB）。检查当前WAL归档状态和进程。",
+        "commands_run": [
+          "df -h /data",
+          "cd /data/openGauss/data; du -sh *",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_get_wal_senders();\"",
+          "ps aux | grep -E '(wal|archive)'"
+        ],
+        "findings": "1. `/data` 分区使用率92%。2. `pg_xlog` 目录大小约200GB，内部有大量已归档（带.ready标记）但未被清理的WAL段文件。3. 备库上存在一个异常的 `gs_basebackup` 进程，已运行超过2小时，状态为 `streaming`，但其PID对应的客户端连接在 `pg_stat_activity` 中查询不到详细信息。4. 主库的 `pg_stat_replication` 视图显示对该备库的 `sent_lsn` 和 `write_lsn` 差距巨大，且 `state` 为 `streaming`。",
+        "observed_obs": [
+          "OB-025",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-06",
+          "E3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01: 检查归档命令和归档目录，发现归档进程运行正常，目标目录有空间，且最新归档文件时间戳正常，排除归档阻塞。",
+          "C3-RC-06: 查询主备复制延迟（`sent_lsn` - `replay_lsn`），发现延迟并不高，且备库回放正常，排除因高延迟导致主库WAL保留。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA决定终止异常的 `gs_basebackup` 进程。进程终止后，观察发现 `pg_xlog` 目录不再新增文件，且一段时间后，部分旧的.ready文件被自动清理，磁盘使用率开始下降。进一步调查该备份任务的执行记录。",
+        "confirmed_rc": "E3-RC-04",
+        "evidence": "检查备份脚本和运维平台日志，发现执行备份任务的跳板机上安装的 openGauss 客户端工具版本为 6.0，而目标备库的数据库版本为 5.0.0。通过复现测试，使用 6.0 版本的 `gs_basebackup -h <standby_ip> -p 26000 -D /tmp/backup_test` 连接 5.0.0 备库，可以稳定重现 WAL 目录堆积的现象。而使用 5.0.0 版本的 `gs_basebackup` 工具执行相同命令，则备份流程正常，不会导致WAL堆积。确认根因为跨大版本的工具与数据库内核兼容性问题。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 清理磁盘空间：在确认主备复制正常后，手动清理了部分已确认被备库应用且已归档的早期WAL文件。2. 统一工具版本：在所有运维客户端和跳板机上，将 openGauss 客户端工具包降级至与生产环境数据库内核一致的 5.0.0 版本。3. 流程规范：在运维手册中明确要求，执行备份、导出等操作的客户端工具版本必须与目标数据库版本严格一致。",
+        "actions_taken": [
+          "kill -9 <异常_gs_basebackup_PID>",
+          "手动清理部分旧WAL文件（确保先检查pg_controldata中的最新检查点）",
+          "在所有运维主机上卸载 openGauss 6.0 客户端，安装 5.0.0 版本客户端",
+          "更新运维操作规范文档"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

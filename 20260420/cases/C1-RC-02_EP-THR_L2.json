@@ -1,0 +1,131 @@
+{
+  "case_id": "C1-RC-02_EP-THR_L2",
+  "rc_node": {
+    "id": "C1-RC-02",
+    "canonical_name": "高并发短查询CPU争抢"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-02",
+        "type": "RC",
+        "canonical_name": "高并发短查询CPU争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-02",
+        "to": "OB-016",
+        "mechanism": "大量并发执行的短查询（如点查、简单聚合）在极短时间内争抢CPU时间片，导致系统整体CPU使用率持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "CPU资源饱和导致查询任务在运行队列中等待调度的时间显著增加，每个查询的实际执行时间（CPU时间+等待时间）变长，表现为查询响应时间（RT）异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-014",
+        "mechanism": "查询响应时间变长导致每个连接/线程占用时间增加。当新的连接请求到达时，由于活跃线程数已达到配置上限（thread_pool_size），新请求无法立即分配到工作线程，只能在队列中等待，形成线程池队列积压。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发短查询导致CPU争抢引发线程池队列积压",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_size": "64",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示，数据库主节点连接池队列积压，大量应用连接请求超时或被拒绝。通过gsql连接数据库执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录数据库主节点，首先检查线程池状态和活跃会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*) FROM dbe_perf.session_stat WHERE status='active';\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE thread_name LIKE '%worker%' AND wait_status='queue';\"",
+          "top -H -p `head -1 /proc/`pidof gaussdb`/stat | awk '{print $4}'`"
+        ],
+        "findings": "1. 活跃会话数约60个，未达到max_connections上限。2. 线程池工作线程（worker）状态显示大部分为‘running’，但有约20个请求处于‘queue’状态。3. top命令显示gaussdb进程下大量线程CPU使用率很高，系统整体CPU使用率（us+sy）达到95%。",
+        "observed_obs": [
+          "OB-014",
+          "OB-016",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02",
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：检查pg_stat_statements未发现大量全表扫描语句。",
+          "B4-RC-01：thread_pool_size=64对于当前业务规模是合理的，问题在于线程被长时间占用，而非配置不足。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入分析当前正在执行的SQL和系统负载。",
+        "confirmed_rc": "C1-RC-02",
+        "evidence": "1. 执行 `gsql -d postgres -c \"SELECT query, state, to_char(now() - query_start, 'HH24:MI:SS') as duration FROM dbe_perf.session_stat WHERE state='active' ORDER BY duration DESC LIMIT 20;\"` 发现大量执行时间在1-5秒的简单SELECT和UPDATE语句（本应在毫秒级完成）。2. 执行 `gsql -d postgres -c \"SELECT datname, usename, application_name, count(*) FROM dbe_perf.session_stat WHERE state='active' GROUP BY 1,2,3 ORDER BY 4 DESC;\"` 发现来自同一应用（如‘myapp’）的并发连接数超过50个，且都在执行类似的短查询。3. 结合操作系统监控（如vmstat 1），观察到CPU的r（运行队列）长度持续超过CPU核数，且us（用户态）CPU占比极高，符合高并发计算密集型任务特征。确认根因为来自同一应用的高并发短查询导致CPU资源争抢。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解与根本解决。",
+        "actions_taken": [
+          "【临时】联系应用方，临时降低该批查询的并发度。",
+          "【优化】建议应用方引入连接池，控制到数据库的并发连接数，并优化批量查询逻辑，减少不必要的频繁点查。",
+          "【监控】在dbe_perf.statement_history中设置告警规则，对特定高并发简单查询模式进行监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,119 @@
+{
+  "case_id": "C5-RC-04_EP-NET_L1",
+  "rc_node": {
+    "id": "C5-RC-04",
+    "canonical_name": "网络设备配置不当（限速/双工）"
+  },
+  "entry_point": "EP-NET",
+  "entry_ob": {
+    "id": "OB-032",
+    "canonical_name": "网络带宽使用率接近上限"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-04",
+        "type": "RC",
+        "canonical_name": "网络设备配置不当（限速/双工）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-04",
+        "to": "OB-033",
+        "mechanism": "交换机端口被错误地配置为半双工模式，导致主备节点间在同步WAL数据时发生数据包碰撞和重传，引发丢包率显著上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-032",
+        "mechanism": "由于丢包导致TCP重传，有效数据传输速率下降。为了维持主备同步所需的吞吐量，系统不得不以更高的发包速率来补偿丢失的数据包，从而使得网络接口的带宽使用率（发送+接收）持续接近物理上限。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备同步网络带宽告警，根因是交换机端口双工模式配置错误",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_commit": "on",
+        "wal_sender_timeout": "60s",
+        "max_wal_senders": "10"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到网络监控告警，显示数据库主节点（Primary）的eth0网卡发送带宽使用率持续超过95%，接近1Gbps上限，告警持续15分钟未恢复。",
+        "observed_obs": [
+          "OB-032"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主节点，检查数据库内部状态，确认高带宽是否由业务或复制流量引起。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state FROM pg_stat_replication;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE node_name = 'dn_6001' ORDER BY sent_queue_size DESC LIMIT 10;\"",
+          "ifconfig eth0",
+          "sar -n DEV 1 5"
+        ],
+        "findings": "1. `pg_stat_replication`显示备库（Standby）状态正常，但`sent_lsn`与`flush_lsn`差距在缓慢增大，存在轻微延迟。2. `dbe_perf.session_stat`未发现异常大结果集查询。3. `sar`命令确认eth0发送流量（txkB/s）极高，同时接收流量（rxkB/s）也较高，且`txerr/s`和`rxerr/s`有非零值。",
+        "observed_obs": [
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02",
+          "C5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-02：检查WAL生成速率（`SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')/1024/1024 as wal_size_mb;`）和历史趋势对比，未发现突增。C5-RC-03：检查活跃会话和慢查询日志，未发现返回超大结果集的查询。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA怀疑是网络层问题。检查主备节点间的网络质量，并联系网络管理员检查交换机配置。",
+        "confirmed_rc": "C5-RC-04",
+        "evidence": "1. 在主节点执行`ping -f -s 1472 <standby_ip>`（强制不分片）测试，观察到间歇性丢包和响应时间剧烈抖动。2. 网络管理员检查连接主备数据库服务器的接入交换机端口配置，发现该端口被错误地配置为`半双工（half-duplex）`模式，而服务器网卡为`自协商（auto-negotiation）`。双工模式不匹配导致数据包冲突和大量错误帧。`ifconfig eth0`输出中显示的`errors`和`dropped`包计数持续增长，与`OB-033`现象吻合。错误的半双工配置将有效带宽限制在远低于1Gbps的水平，而TCP重传机制试图填满管道，导致名义带宽使用率接近上限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络设备配置，并验证数据库同步状态恢复正常。",
+        "actions_taken": [
+          "1. 网络管理员将交换机端口配置修改为`全双工（full-duplex）`，与服务器网卡自协商结果强制匹配。",
+          "2. 重启主备节点的网络服务或重启服务器网卡（`ifdown eth0 && ifup eth0`）。",
+          "3. 监控网络带宽使用率和丢包率，确认`OB-032`和`OB-033`告警消除。",
+          "4. 观察`pg_stat_replication`中`sent_lsn`与`flush_lsn`的差距迅速缩小并保持稳定。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

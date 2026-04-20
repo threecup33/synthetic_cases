@@ -1,0 +1,164 @@
+{
+  "case_id": "C1-RC-04_EP-THR_L3",
+  "rc_node": {
+    "id": "C1-RC-04",
+    "canonical_name": "不合理并行查询配置"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-04",
+        "type": "RC",
+        "canonical_name": "不合理并行查询配置",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-04",
+        "to": "OB-016",
+        "mechanism": "多个查询被配置为高并行度（max_parallel_workers_per_gather），每个查询启动大量并行工作进程，这些进程同时竞争CPU资源，导致系统整体CPU使用率持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-017",
+        "mechanism": "高CPU使用率导致大量进程处于可运行状态（R状态），操作系统调度队列变长，系统负载平均值（load average）因此持续超过物理CPU核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-004",
+        "mechanism": "高系统负载导致CPU资源严重争抢，每个查询（包括其并行工作进程）获得的时间片减少，执行速度变慢，整体查询响应时间显著升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "查询响应时间变慢，导致单个查询在数据库会话中保持“active”状态的时间延长，从外部观察表现为语句长时间处于running状态且无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-014",
+        "mechanism": "大量长时间运行的查询占用了线程池中几乎所有的工作线程，导致新到达的查询请求无法立即分配到工作线程，只能在队列中等待，形成线程池队列积压。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C1-RC-01",
+      "wrong_rc_name": "大量并发全表扫描",
+      "supporting_obs": [
+        "OB-016",
+        "OB-017",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过查询 `dbe_perf.statement` 视图，发现高CPU消耗的SQL语句执行计划中并非全是Seq Scan，且 `pg_stat_user_tables` 显示相关表的 `seq_scan` 计数在告警期间并未出现异常突增。同时，检查 `pg_stat_activity` 中活跃会话的 `wait_event_type` 和 `wait_event`，并未发现大量'I/O'等待，排除了大量全表扫描导致I/O瓶颈进而引发CPU空闲等待的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "高并行度查询配置不当引发线程池队列积压",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "'16,128,(nobind)'",
+        "max_parallel_workers": "64",
+        "max_parallel_workers_per_gather": "16"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示应用连接数据库时出现大量连接超时。通过gsql连接CN节点，查询 `pg_stat_activity` 发现大量会话状态为‘active’，但新连接请求在排队。检查线程池状态，发现工作线程全忙，队列中有大量等待请求。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查系统资源。使用top命令发现数据库节点CPU使用率持续在95%以上，load average达到48（服务器为16核）。初步怀疑是大量计算密集型操作。检查 `pg_stat_activity`，发现大量长时间运行的复杂分析型查询。",
+        "commands_run": [
+          "top -H -p `head -1 /proc/`pidof gaussdb`/task/ | cut -d' ' -f2`",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid != pg_backend_pid() GROUP BY state;\""
+        ],
+        "findings": "CPU使用率极高，load average远超核数。数据库活动会话数接近配置上限，且大部分为active状态。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：通过检查执行计划和I/O等待事件，未发现全表扫描异常激增的证据。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "深入分析高CPU消耗的SQL。通过 `dbe_perf.statement` 视图找到消耗资源最多的TOP SQL。发现这些SQL都涉及大表关联和聚合，且执行计划显示使用了高并行度（Gather Motion下有大量Workers）。检查数据库参数，发现 `max_parallel_workers_per_gather` 被全局设置为16，而 `max_parallel_workers` 为64。当多个此类查询并发执行时，瞬间创建的并行工作进程数（16 * 并发数）可能超过 `max_parallel_workers`，导致部分查询的并行度被动态降低，但已启动的大量进程仍持续消耗CPU。同时，高并发下，这些并行进程争抢CPU，导致每个查询的完成时间都变长，进而占满线程池。",
+        "confirmed_rc": "C1-RC-04",
+        "evidence": "1. `EXPLAIN (VERBOSE, COSTS OFF) ` 显示问题SQL的执行计划中 `Workers Planned: 16`。2. 查询 `SELECT name, setting FROM pg_settings WHERE name LIKE '%parallel%';` 确认 `max_parallel_workers_per_gather=16`, `max_parallel_workers=64`。3. 在问题时段，通过 `SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'Parallel Worker';` 观察到并行工作进程数经常接近64的上限。4. 临时将 `max_parallel_workers_per_gather` 降为4后，CPU使用率和线程池队列积压现象迅速缓解。"
+      },
+      {
+        "phase": "resolution",
+        "description": "根本原因是全局并行度参数设置过高，未考虑业务查询并发场景下的总工作进程数限制和CPU资源容量。",
+        "actions_taken": [
+          "1. 在业务低峰期，通过gsql连接，使用 `ALTER SYSTEM SET max_parallel_workers_per_gather = 4;` 全局调低并行度。",
+          "2. 对于特定的、确实需要高并行度的大查询，在应用层使用 `SET max_parallel_workers_per_gather = N;` 在会话级进行临时设置。",
+          "3. 评估服务器CPU资源，并考虑将 `max_parallel_workers` 参数与 `thread_pool_attr` 中的工作线程数进行协同规划。",
+          "4. 建议对核心分析SQL进行性能优化，考虑使用物化视图或优化查询写法，减少对高并行度的依赖。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

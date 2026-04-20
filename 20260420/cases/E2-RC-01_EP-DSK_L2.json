@@ -1,0 +1,133 @@
+{
+  "case_id": "E2-RC-01_EP-DSK_L2",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-051",
+        "mechanism": "备份工具 gs_basebackup 在执行前会检查目标路径的可用空间，当空间不足时，备份进程会立即检测到该条件并记录错误。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-050",
+        "mechanism": "由于目标路径空间不足，gs_basebackup 进程无法写入完整的备份文件，进程因 I/O 错误而异常退出，返回非零的退出码。"
+      },
+      {
+        "from": "OB-050",
+        "to": "OB-024",
+        "mechanism": "运维监控脚本捕获到 gs_basebackup 进程的失败退出码，触发告警。同时，告警系统例行检查磁盘使用率，发现备份目标磁盘分区使用率已超过预设的 95% 阈值，发出磁盘空间告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "GaussDB 物理备份因目标磁盘空间不足失败并触发磁盘告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /archive/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA 同时收到两条告警：1) 凌晨定时备份任务失败告警。2) 备份服务器磁盘使用率超过 95% 的阈值告警。",
+        "observed_obs": [
+          "OB-050",
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先登录备份服务器，检查备份日志和磁盘空间。",
+        "commands_run": [
+          "df -h /backup",
+          "tail -100 /var/log/gs_basebackup_$(date +%Y%m%d).log",
+          "echo $?"
+        ],
+        "findings": "1) `/backup` 分区使用率为 99%。2) 备份日志显示错误：`could not write to file \"/backup/full_20241111/base.tar.gz\": No space left on device`。3) 检查上次执行 gs_basebackup 的退出码为 1。",
+        "observed_obs": [
+          "OB-051",
+          "OB-050",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03",
+          "E2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-03 (备份工具配置错误)：日志错误明确指向磁盘空间不足，而非路径或权限问题。",
+          "E2-RC-02 (备份期间长事务阻塞)：日志显示备份进程已启动并开始写文件，但很快因磁盘空间不足而失败，未观察到长时间等待锁的迹象。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "确认根因为备份目标路径磁盘空间不足。进一步分析空间占用情况，发现是历史备份文件未按策略清理。",
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "1) `df -h` 确认 `/backup` 分区已满。2) `du -sh /backup/*` 显示存在多个超过保留策略期限的完整备份目录。3) 备份日志中的错误信息与磁盘空间不足的现象完全吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理过期备份文件并优化备份策略。",
+        "actions_taken": [
+          "根据备份保留策略（保留最近7天），使用 `find /backup -type d -name 'full_*' -mtime +7 -exec rm -rf {} \\;` 清理过期备份。",
+          "清理后确认 `/backup` 分区使用率降至 65%。",
+          "重新执行 gs_basebackup 命令，备份成功完成。",
+          "在备份脚本中增加执行前的磁盘空间预检查逻辑。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

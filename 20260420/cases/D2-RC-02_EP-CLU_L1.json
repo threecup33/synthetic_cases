@@ -1,0 +1,127 @@
+{
+  "case_id": "D2-RC-02_EP-CLU_L1",
+  "rc_node": {
+    "id": "D2-RC-02",
+    "canonical_name": "脑裂致主备数据分叉"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-02",
+        "type": "RC",
+        "canonical_name": "脑裂致主备数据分叉",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-02",
+        "to": "OB-045",
+        "mechanism": "网络分区导致主备节点间心跳中断，各自认为对方已故障，备节点尝试升主，但原主节点仍在服务，形成脑裂。当网络恢复后，两个节点都宣称自己是主节点，集群管理器（CM）无法仲裁出唯一主节点，导致集群进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "集群处于无主状态，意味着没有可提供读写服务的DN节点。客户端发起的连接请求无法被路由到有效的主节点，所有读写操作均失败，从外部看集群整体不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络分区引发脑裂，导致GaussDB主备集群不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "replconninfo1": "localhost=192.168.1.101 localport=5433 remotehost=192.168.1.102 remoteport=5433",
+        "enable_auto_switch": "on",
+        "cmserver_ha_connect_timeout": "10s",
+        "cmserver_heartbeat_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示数据库集群状态为“不可用”。业务应用反馈所有数据库连接均失败，报错“FATAL: no primary DN available”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到集群管理节点，使用cm_ctl工具检查集群状态。发现集群状态异常，两个DN节点均报告状态异常，且无法识别出主节点。进一步检查DN节点的日志，发现两个节点的日志中都出现了升主（promote）相关的记录，且时间点接近。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl check",
+          "gsql -p 5433 -d postgres -c \"select local_role, db_state, static_connections from pg_stat_get_stream_replications();\"",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "tail -100 /gaussdb/data/dn2/pg_log/postgresql-*.log"
+        ],
+        "findings": "cm_ctl query结果显示集群状态为“Unavailable”，两个DN节点的角色（local_role）信息异常或无法获取。DN1日志显示在T-5m时检测到与备节点心跳超时，触发升主流程并成功。DN2日志显示在几乎同一时间，也检测到与主节点心跳超时，同样触发了升主流程并成功。这表明两个节点在短暂隔离期间都成为了“主节点”。",
+        "observed_obs": [
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A3-RC-01",
+          "D2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联)：虽然涉及网络，但本环境只有两个节点，不构成多数派概念。",
+          "A3-RC-01 (网络抖动致选主超时)：网络抖动通常导致选主延迟，但不会出现两个节点都宣称自己是主节点的情况。当前现象更符合脑裂特征。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "结合网络监控日志和数据库日志进行时间线分析。网络监控显示在T-5m至T-3m期间，主备节点间的网络链路存在间歇性丢包和高延迟，触发了CM配置的心跳超时（cmserver_heartbeat_timeout=30s）。由于enable_auto_switch为on，且两个节点在超时后都未收到对方的心跳，均认为对方故障，并独立完成了升主流程，形成脑裂。网络在T-3m恢复后，两个“主节点”无法达成共识，导致集群进入无主且不可用状态。",
+        "confirmed_rc": "D2-RC-02",
+        "evidence": "1. 两个DN节点的数据库日志均显示在相近时间点成功执行了升主（promote）。2. 网络设备日志证实了故障时间窗口内主备间网络存在分区。3. 脑裂发生后，两个节点各自写入数据，导致数据分叉，通过对比两个节点上同一张业务表在故障时间点后的数据行数或内容可以验证。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先停止业务，防止数据进一步分叉。然后根据业务重要性决策，选择数据更完整或更重要的节点作为新的主节点，强制其角色为主，并以该节点为基础重建备节点。最后进行数据一致性校验。",
+        "actions_taken": [
+          "停止所有应用连接。",
+          "使用cm_ctl stop命令停止整个集群。",
+          "评估DN1和DN2的数据，选择DN1作为新主库。",
+          "在DN1上执行：gs_ctl build -D /gaussdb/data/dn1 -b full -M primary。",
+          "清理DN2数据目录，并基于DN1执行全量重建：gs_basebackup -D /gaussdb/data/dn2 -h DN1_IP -p 5433 -X stream -v -P。",
+          "修改DN2的postgresql.conf和pg_hba.conf配置，确保复制关系正确。",
+          "使用cm_ctl start启动集群。",
+          "启动应用，并加强网络监控与告警，考虑调整心跳超时参数与仲裁机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

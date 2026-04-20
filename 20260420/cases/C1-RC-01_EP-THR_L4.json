@@ -1,0 +1,204 @@
+{
+  "case_id": "C1-RC-01_EP-THR_L4",
+  "rc_node": {
+    "id": "C1-RC-01",
+    "canonical_name": "大量并发全表扫描"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-01",
+        "type": "RC",
+        "canonical_name": "大量并发全表扫描",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-01",
+        "type": "RC",
+        "canonical_name": "缺少必要索引",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-01",
+        "to": "OB-001",
+        "mechanism": "业务应用在促销活动期间，并发执行大量针对大表的查询，这些查询由于缺少索引而触发全表扫描。"
+      },
+      {
+        "from": "B1-RC-01",
+        "to": "OB-001",
+        "mechanism": "核心交易表的查询条件字段上缺少索引，导致优化器无法选择索引扫描，只能选择全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-016",
+        "mechanism": "大量并发全表扫描需要顺序读取大量数据页并进行处理，导致数据库进程CPU使用率急剧上升，持续超过90%。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-017",
+        "mechanism": "高CPU使用率导致大量进程处于可运行状态，等待CPU时间片，系统负载平均值（load average）因此持续超过CPU物理核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-004",
+        "mechanism": "系统负载过高，CPU资源成为瓶颈，导致每个查询获取CPU时间片的等待时间变长，整体查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "查询响应时间变长，使得原本应在秒级完成的查询长时间处于'running'状态，从应用角度看就是语句长时间无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-015",
+        "mechanism": "大量长时间运行的查询持续占用数据库服务线程，导致活跃线程数（active_session）迅速达到线程池配置的最大值（max_thread_num）。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当活跃线程数达到上限后，新的连接请求无法立即分配到服务线程，只能进入等待队列，导致线程池队列出现积压，应用端观察到连接排队或超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C1-RC-02",
+      "wrong_rc_name": "高并发短查询CPU争抢",
+      "supporting_obs": [
+        "OB-016",
+        "OB-017"
+      ],
+      "refutation_evidence": "通过 `gsql -c \"SELECT query, state, now()-query_start AS duration FROM dbe_perf.session WHERE state='active';\"` 观察，发现大量活跃会话的查询语句是复杂的多表关联查询，且执行时间已超过10秒，并非毫秒级的短查询。同时，`pg_stat_statements` 视图显示平均执行时间（mean_time）较高的语句消耗了绝大部分DB时间，排除了大量短查询争抢CPU的可能性。"
+    },
+    {
+      "wrong_rc_id": "C1-RC-03",
+      "wrong_rc_name": "autovacuum进程CPU占用过高",
+      "supporting_obs": [
+        "OB-016"
+      ],
+      "refutation_evidence": "通过 `gsql -c \"SELECT pid, usename, application_name, query_start, state, query FROM dbe_perf.session WHERE application_name LIKE '%autovacuum%' OR query LIKE '%vacuum%';\"` 检查，发现当前没有正在运行的autovacuum进程。同时，查询 `pg_stat_activity` 和操作系统 `top` 命令，确认高CPU消耗的进程PID均为普通的业务查询后端进程，而非autovacuum worker进程。"
+    }
+  ],
+  "narrative": {
+    "title": "促销活动期间因索引缺失与高并发查询导致线程池队列积压",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_thread_num": "200",
+        "thread_pool_attr": "'16,200,2'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务大促开始后不久，监控平台连续告警：数据库连接池出现大量排队，应用日志显示大量数据库连接超时错误。通过CM管理界面查看，CN节点状态正常，但连接数告警。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录问题CN节点，检查数据库运行状态和资源使用情况。",
+        "commands_run": [
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM dbe_perf.session GROUP BY state;\"",
+          "gsql -p 25308 -d postgres -c \"SHOW thread_pool_status;\"",
+          "top -b -n 1 | head -20"
+        ],
+        "findings": "1. `dbe_perf.session` 显示大量会话状态为 'active'。2. `thread_pool_status` 显示 'active_session' 计数为200（等于max_thread_num），'waiting_session' 计数持续增长。3. `top` 显示 `gaussdb` 进程CPU使用率高达95%，系统负载（load average）达到48（机器为32核）。",
+        "observed_obs": [
+          "OB-015",
+          "OB-016",
+          "OB-017"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "C1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02 (通过分析活跃会话查询特征排除)",
+          "C1-RC-03 (通过确认无活跃autovacuum进程排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "排除短查询和autovacuum干扰后，聚焦分析消耗CPU资源的活跃查询。通过执行计划分析和系统视图，定位到问题根源。",
+        "confirmed_rc": "C1-RC-01, B1-RC-01",
+        "evidence": "1. 执行 `gsql -c \"SELECT queryid, query, calls, total_time, mean_time, rows FROM dbe_perf.statement ORDER BY total_time DESC LIMIT 5;\"`，发现TOP 5语句消耗了超过80%的DB时间，且均涉及同一张大表 `order_detail`。\n2. 对其中一条典型语句执行 `EXPLAIN (ANALYZE, BUFFERS) SELECT ... FROM order_detail WHERE create_date > '2024-01-01' AND region='华东';`，执行计划明确显示 `Seq Scan on order_detail`，过滤大量行（rows_removed_by_filter很高）。\n3. 检查表索引：`\\d+ order_detail` 显示 `create_date` 和 `region` 字段上均无独立或联合索引。\n4. 结合业务确认，大促活动导致针对该表的并发查询量激增，每个查询都触发全表扫描，共同导致了CPU资源耗尽和线程池饱和。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施缓解问题，并进行根本性修复。",
+        "actions_taken": [
+          "1. 紧急与业务方协调，在业务低峰期（通过CM暂时将部分流量切到备CN），在 `order_detail` 表的 `(create_date, region)` 字段上创建联合索引：`CREATE INDEX CONCURRENTLY idx_ord_detail_date_region ON order_detail(create_date, region);`。",
+          "2. 优化引发全表扫描的TOP SQL语句，确保其使用新索引。",
+          "3. 复盘监控体系，增加对 `dbe_perf.statement` 中全表扫描语句的监控告警。",
+          "4. 评估 `thread_pool_attr` 配置是否需根据业务峰值调整（此为长期优化）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

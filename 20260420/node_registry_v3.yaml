@@ -1,0 +1,564 @@
+# ============================================================
+# Doer 运维诊断贝叶斯图 — Node Registry v3
+# ============================================================
+# 结构说明：
+#   RC 节点：按故障类别归属，ID 格式 {类别}-RC-{序号}
+#   OB 节点：全局统一编号，ID 格式 OB-{三位序号}
+#            不预先声明所属类别，merge 时按 canonical_name 自动对齐
+#
+# 节点角色：
+#   RC 与 OB 不是节点的"类型"，而是链路上的"位置角色"——
+#   - 没有父节点、位于因果链最左端的现象节点表现为 RC
+#   - 其余现象节点表现为中间 OB
+#   - 一个节点被归入某故障类别的 rc_nodes，前提是 DBA 在该类诊断中
+#     通常把它作为停止点（不再追问"为什么会这样"）
+#
+# 更新规则（当前阶段，节点仍在归纳迭代中）：
+#   新增 RC 节点 → 在对应类别下追加
+#   新增 OB 节点 → 在全局 ob_nodes 末尾追加，序号递增
+#   允许重命名 / 删除 / 合并节点；ID 未对外稳定前无需 deprecated 保留
+#   硬约束：任意两个节点的 canonical_name 不得语义同义
+# ============================================================
+
+metadata:
+  version: "v3"
+  updated: "2026-04-17"
+  total_categories: 21
+  total_rc: 103
+  total_ob: 53
+
+
+# ============================================================
+# 全局 OB 节点词表
+# ============================================================
+
+ob_nodes:
+
+  # —— 查询执行 ——
+  - id: OB-001
+    canonical_name: 全表扫描（Seq Scan）
+
+  - id: OB-002
+    canonical_name: 磁盘排序/Hash溢出（temp files生成）
+
+  - id: OB-003
+    canonical_name: 执行计划发生突变
+
+  - id: OB-004
+    canonical_name: 查询响应时间异常升高
+
+  - id: OB-005
+    canonical_name: 语句长时间running无进展
+
+  # —— 统计信息 / Vacuum ——
+  - id: OB-006
+    canonical_name: 统计信息严重滞后
+
+  - id: OB-007
+    canonical_name: 死元组比例超过阈值
+
+  - id: OB-008
+    canonical_name: 索引bloat ratio过高
+
+  - id: OB-009
+    canonical_name: autovacuum进程等待锁
+
+  # —— 锁 ——
+  # OB-010 与 OB-012 为同一现象的两级：OB-010 是布尔型出现信号，
+  # OB-012 是量化阈值突破；建图时可作为"同簇"节点区分告警粒度。
+  - id: OB-010
+    canonical_name: 锁等待出现
+
+  - id: OB-011
+    canonical_name: 死锁日志出现
+
+  - id: OB-012
+    canonical_name: 锁等待时间超过lock_timeout
+
+  - id: OB-013
+    canonical_name: 事务平均持续时间异常长
+
+  # —— 线程池 / 连接 ——
+  - id: OB-014
+    canonical_name: 线程池队列积压
+
+  - id: OB-015
+    canonical_name: 活跃线程数达到配置上限
+
+  # —— CPU ——
+  - id: OB-016
+    canonical_name: CPU使用率持续超过90%
+
+  - id: OB-017
+    canonical_name: load average超过CPU核数
+
+  - id: OB-018
+    canonical_name: pg_stat_activity显示大量active查询
+
+  # —— 内存 ——
+  - id: OB-019
+    canonical_name: OOM Killer触发
+
+  - id: OB-020
+    canonical_name: OS swap使用率持续上升
+
+  - id: OB-021
+    canonical_name: checkpoint频率异常高
+
+  - id: OB-022
+    canonical_name: 进程other内存使用率高
+
+  - id: OB-023
+    canonical_name: 共享内存使用率接近上限
+
+  # —— 磁盘空间 ——
+  - id: OB-024
+    canonical_name: 磁盘使用率超过阈值
+
+  - id: OB-025
+    canonical_name: WAL目录大小异常增长
+
+  - id: OB-026
+    canonical_name: temp_files目录占用过大
+
+  - id: OB-027
+    canonical_name: pg_database_size突增
+
+  # —— 磁盘 I/O ——
+  - id: OB-028
+    canonical_name: 磁盘I/O等待率高（await持续高）
+
+  - id: OB-029
+    canonical_name: checkpoint期间查询响应时间抖动
+
+  - id: OB-030
+    canonical_name: pg_stat_bgwriter的buffers_clean异常
+
+  - id: OB-031
+    canonical_name: 存储读写延迟突增
+
+  # —— 网络 ——
+  - id: OB-032
+    canonical_name: 网络带宽使用率接近上限
+
+  - id: OB-033
+    canonical_name: 网络设备丢包率上升
+
+  # —— 复制 / 归档 ——
+  - id: OB-034
+    canonical_name: 主备复制延迟持续升高
+
+  - id: OB-035
+    canonical_name: WAL sender进程断开
+
+  - id: OB-036
+    canonical_name: 备库replay_lsn落后于sent_lsn
+
+  - id: OB-037
+    canonical_name: 归档命令执行失败
+
+  - id: OB-038
+    canonical_name: 逻辑复制槽积压
+
+  # —— 集群可用性 ——
+  - id: OB-039
+    canonical_name: 多个DN心跳连续超时
+
+  - id: OB-040
+    canonical_name: CM检测到DN下线
+
+  - id: OB-041
+    canonical_name: 集群进入不可用状态
+
+  - id: OB-042
+    canonical_name: 客户端连接全部被拒绝
+
+  - id: OB-043
+    canonical_name: 集群进入降级运行状态
+
+  - id: OB-044
+    canonical_name: 选主流程启动未完成
+
+  - id: OB-045
+    canonical_name: 集群进入无主状态
+
+  - id: OB-046
+    canonical_name: 进程CPU为0但未退出
+
+  - id: OB-047
+    canonical_name: strace显示进程卡在系统调用
+
+  # —— 数据一致性 ——
+  - id: OB-048
+    canonical_name: 数据页checksum校验失败
+
+  # OB-049 是观测值（XID age 接近阈值），与 D2-RC-03 "XID wraparound 未及时处理"
+  # 不重复：D2-RC-03 指 DBA 未执行 VACUUM FREEZE 这一动作缺失，不是现象本身。
+  - id: OB-049
+    canonical_name: XID age接近wraparound危险阈值
+
+  # —— 备份 ——
+  - id: OB-050
+    canonical_name: 备份进程退出码非0
+
+  - id: OB-051
+    canonical_name: 备份目标路径剩余空间不足
+
+  - id: OB-052
+    canonical_name: 备份进程长时间等待AccessShareLock
+
+  - id: OB-053
+    canonical_name: 备份文件大小异常（过小或为空）
+
+  # —— DN 启停 / 接管（支撑 A1/A2/A3 故障模式拆分） ——
+  - id: OB-054
+    canonical_name: DN启动时数据目录I/O错误
+
+  - id: OB-055
+    canonical_name: 备DN拒绝接管
+
+  - id: OB-056
+    canonical_name: 单DN进程异常退出
+
+
+# ============================================================
+# RC 节点（按故障类别）
+# ============================================================
+
+categories:
+
+  # ── A 组：可用性故障 ────────────────────────────────────
+
+  - id: A1
+    group: A
+    name: DN多数派故障（集群不可用）
+    # 说明：OOM 崩溃、无法启动等"故障模式"为现象（OB-019/OB-054），
+    # 下列 RC 为 DBA 通常追溯到的诱因停止点。
+    rc_nodes:
+      - id: A1-RC-01
+        canonical_name: DN工作负载内存突增超出上限
+      - id: A1-RC-02
+        canonical_name: 网络分区致多数派DN失联
+      - id: A1-RC-03
+        canonical_name: 存储介质硬件故障（SMART/坏块）
+      - id: A1-RC-04
+        canonical_name: DN数据文件损坏
+      - id: A1-RC-05
+        canonical_name: DN进程内存泄漏累积
+      - id: A1-RC-06
+        canonical_name: shared_buffers与work_mem静态配置超物理内存上限
+      - id: A1-RC-07
+        canonical_name: 文件系统损坏未完成fsck
+
+  - id: A2
+    group: A
+    name: DN少数派故障（集群降级）
+    # "少数派DN进程崩溃"本身是现象（由 OB-056 承载），其诱因复用 A1-RC-01/05/06，
+    # 故此处只保留少数派特有的磁盘/网络诱因。
+    rc_nodes:
+      - id: A2-RC-02
+        canonical_name: 少数派DN磁盘故障
+      - id: A2-RC-03
+        canonical_name: 少数派DN网络中断
+
+  - id: A3
+    group: A
+    name: DN无主（集群不可用）
+    # "主DN崩溃且备DN无法接管"为故障模式（OB-044/045/055 承载），
+    # 下列 RC 为 DBA 定位的接管失败诱因停止点。
+    rc_nodes:
+      - id: A3-RC-01
+        canonical_name: 网络抖动致选主超时
+      - id: A3-RC-02
+        canonical_name: 备DN同步落后超阈值致接管被拒
+      - id: A3-RC-03
+        canonical_name: CM配置错误致选主失败
+      - id: A3-RC-04
+        canonical_name: 脑裂致多节点同时竞选
+      - id: A3-RC-05
+        canonical_name: 备DN健康检查长期不通过
+
+  - id: A4
+    group: A
+    name: CN节点异常
+    rc_nodes:
+      - id: A4-RC-01
+        canonical_name: CN进程OOM崩溃
+      - id: A4-RC-02
+        canonical_name: CN磁盘满致WAL写入失败
+      - id: A4-RC-03
+        canonical_name: CN与DN连接中断
+      - id: A4-RC-04
+        canonical_name: CN配置参数错误
+
+  - id: A5
+    group: A
+    name: 容灾倒换失败
+    rc_nodes:
+      - id: A5-RC-01
+        canonical_name: 容灾网络中断致数据未同步
+      - id: A5-RC-02
+        canonical_name: 倒换脚本配置错误
+      - id: A5-RC-03
+        canonical_name: 备集群数据未追齐主集群
+      - id: A5-RC-04
+        canonical_name: 倒换时主集群未完全停止
+      - id: A5-RC-05
+        canonical_name: 备集群资源不足无法启动
+
+  - id: A6
+    group: A
+    name: 进程Hang
+    # 死锁相关的诱因停止点归 B3-RC-03，此处不再重复登记。
+    rc_nodes:
+      - id: A6-RC-02
+        canonical_name: 长事务未提交持续占用资源
+      - id: A6-RC-03
+        canonical_name: 内核bug致进程卡在系统调用
+      - id: A6-RC-04
+        canonical_name: 进程等待I/O响应无超时机制
+      - id: A6-RC-05
+        canonical_name: 线程池耗尽新请求无法处理
+
+  # ── B 组：性能故障 ──────────────────────────────────────
+
+  - id: B1
+    group: B
+    name: SQL性能退化
+    # "执行计划突变"由 OB-003 承载（B1-RC-07 已删除）；"锁等待阻塞"由 B3-RC-01/02/03 承载
+    # （B1-RC-08 已删除）。B1-RC-02/05/06 原命名复述了对应 OB，已改为真正的停止点诱因。
+    # B1-RC-11..14 为执行计划突变（OB-003）在 B1 里的具体诱因停止点。
+    rc_nodes:
+      - id: B1-RC-01
+        canonical_name: 缺少必要索引
+      - id: B1-RC-02
+        canonical_name: autoanalyze被禁用或阈值过高致analyze长期未执行
+      - id: B1-RC-03
+        canonical_name: autovacuum被禁用或配置不当
+      - id: B1-RC-04
+        canonical_name: work_mem不足致磁盘排序
+      - id: B1-RC-05
+        canonical_name: 索引长期未REINDEX维护
+      - id: B1-RC-06
+        canonical_name: autovacuum清理速率追不上写入产生死元组速率
+      - id: B1-RC-09
+        canonical_name: 并行查询配置不当
+      - id: B1-RC-10
+        canonical_name: 连接数过高致资源争抢
+      - id: B1-RC-11
+        canonical_name: 统计信息采样偏差致数据分布判断失真
+      - id: B1-RC-12
+        canonical_name: Hint或Plan guide失效
+      - id: B1-RC-13
+        canonical_name: 绑定变量偏斜（bind peeking）
+      - id: B1-RC-14
+        canonical_name: 优化器跨版本行为变更
+
+  - id: B2
+    group: B
+    name: 语句Hang
+    rc_nodes:
+      - id: B2-RC-01
+        canonical_name: 等待行锁被其他事务阻塞
+      - id: B2-RC-02
+        canonical_name: 存储子系统被并发任务挤占致I/O排队
+      - id: B2-RC-03
+        canonical_name: 客户端未读取结果致发送缓冲区满
+      - id: B2-RC-04
+        canonical_name: 函数/存储过程内部死循环
+
+  - id: B3
+    group: B
+    name: 锁资源竞争
+    # "autovacuum 被长事务阻塞"是现象（OB-009）的诱因表述，已由 B3-RC-01 覆盖，
+    # 故删除原 B3-RC-05 以避免与 OB-009 / B3-RC-01 语义重叠。
+    rc_nodes:
+      - id: B3-RC-01
+        canonical_name: 长事务未及时提交持锁
+      - id: B3-RC-02
+        canonical_name: DDL操作与DML争AccessExclusiveLock
+      - id: B3-RC-03
+        canonical_name: 锁获取顺序不一致致死锁
+      - id: B3-RC-04
+        canonical_name: 大批量更新未分批执行
+
+  - id: B4
+    group: B
+    name: 线程池满
+    rc_nodes:
+      - id: B4-RC-01
+        canonical_name: 线程池大小配置不足
+      - id: B4-RC-02
+        canonical_name: 大量慢查询长期占用线程
+      - id: B4-RC-03
+        canonical_name: 长事务持有线程不释放
+      - id: B4-RC-04
+        canonical_name: 连接数超过线程池容量
+
+  # ── C 组：资源瓶颈 ──────────────────────────────────────
+
+  - id: C1
+    group: C
+    name: CPU使用率高
+    rc_nodes:
+      - id: C1-RC-01
+        canonical_name: 大量并发全表扫描
+      - id: C1-RC-02
+        canonical_name: 高并发短查询CPU争抢
+      - id: C1-RC-03
+        canonical_name: autovacuum进程CPU占用过高
+      - id: C1-RC-04
+        canonical_name: 不合理并行查询配置
+      - id: C1-RC-05
+        canonical_name: 大量复杂排序/聚合并发执行
+
+  - id: C2
+    group: C
+    name: 节点内存不足
+    rc_nodes:
+      - id: C2-RC-01
+        canonical_name: shared_buffers配置过高挤占OS cache
+      - id: C2-RC-02
+        canonical_name: work_mem过大致并发内存消耗
+      - id: C2-RC-03
+        canonical_name: 长连接内存泄漏未释放
+      - id: C2-RC-04
+        canonical_name: 进程动态内存持续增长未释放
+      - id: C2-RC-05
+        canonical_name: 大量并发hash join同时持有内存
+
+  - id: C3
+    group: C
+    name: 磁盘满
+    # 原 C3-RC-01 "WAL日志堆积"是现象（OB-025），已拆分为归档阻塞 / 复制延迟两个诱因停止点。
+    rc_nodes:
+      - id: C3-RC-01
+        canonical_name: 归档进程长期阻塞致WAL无法释放
+      - id: C3-RC-02
+        canonical_name: 大量临时文件未清理
+      - id: C3-RC-03
+        canonical_name: 表/索引膨胀致空间持续增长
+      - id: C3-RC-04
+        canonical_name: 备份文件未定期清理
+      - id: C3-RC-05
+        canonical_name: 日志文件无限增长
+      - id: C3-RC-06
+        canonical_name: 主备复制延迟致主库保留WAL无法回收
+
+  - id: C4
+    group: C
+    name: 磁盘I/O时延高
+    # C4-RC-01 原写法是"诱因+后果"复合节点，只保留诱因侧；I/O 后果由 OB-028 承载。
+    # "索引膨胀致I/O放大"去掉"致I/O放大"后等于 B1-RC-05（索引长期未REINDEX维护），已合并删除。
+    rc_nodes:
+      - id: C4-RC-01
+        canonical_name: 随机读负载突增
+      - id: C4-RC-02
+        canonical_name: checkpoint期间full_page_writes致I/O突发
+      - id: C4-RC-03
+        canonical_name: shared_buffers过小致cache miss频繁
+      - id: C4-RC-05
+        canonical_name: 存储硬件性能退化
+
+  - id: C5
+    group: C
+    name: 网络带宽满
+    rc_nodes:
+      - id: C5-RC-01
+        canonical_name: 大量数据复制/迁移占用带宽
+      - id: C5-RC-02
+        canonical_name: 主备同步数据量突增
+      - id: C5-RC-03
+        canonical_name: 业务查询返回超大结果集
+      - id: C5-RC-04
+        canonical_name: 网络设备配置不当（限速/双工）
+
+  # ── D 组：数据正确性 ────────────────────────────────────
+
+  - id: D1
+    group: D
+    name: SQL查询结果不一致
+    rc_nodes:
+      - id: D1-RC-01
+        canonical_name: 主备切换旧主未完全停止（脑裂）
+      - id: D1-RC-02
+        canonical_name: 读写分离路由错误读到高延迟备库
+      - id: D1-RC-03
+        canonical_name: 逻辑复制冲突未正确处理
+      - id: D1-RC-04
+        canonical_name: 应用层缓存未及时失效
+
+  - id: D2
+    group: D
+    name: 数据存储不一致
+    rc_nodes:
+      - id: D2-RC-01
+        canonical_name: 硬件故障致数据页损坏
+      - id: D2-RC-02
+        canonical_name: 脑裂致主备数据分叉
+      - id: D2-RC-03
+        canonical_name: XID wraparound未及时处理
+      - id: D2-RC-04
+        canonical_name: 存储层静默错误（silent corruption）
+
+  - id: D3
+    group: D
+    name: SQL执行报错
+    rc_nodes:
+      - id: D3-RC-01
+        canonical_name: 权限配置错误
+      - id: D3-RC-02
+        canonical_name: 目标对象被删除（表/序列/函数）
+      - id: D3-RC-03
+        canonical_name: 数据类型不匹配
+      - id: D3-RC-04
+        canonical_name: 约束冲突（唯一键/外键）
+      - id: D3-RC-05
+        canonical_name: 资源限制触发（statement_timeout/memory limit）
+
+  # ── E 组：运维操作 ──────────────────────────────────────
+
+  - id: E1
+    group: E
+    name: 复制/回放异常
+    rc_nodes:
+      - id: E1-RC-01
+        canonical_name: 网络带宽不足致同步延迟
+      - id: E1-RC-02
+        canonical_name: 备库I/O能力不足（apply lag）
+      - id: E1-RC-03
+        canonical_name: 大事务致WAL日志量突增
+      - id: E1-RC-04
+        canonical_name: 归档命令长期失败
+      - id: E1-RC-05
+        canonical_name: 逻辑复制冲突未处理阻塞回放
+
+  - id: E2
+    group: E
+    name: 备份失败
+    rc_nodes:
+      - id: E2-RC-01
+        canonical_name: 备份目标路径磁盘空间不足
+      - id: E2-RC-02
+        canonical_name: 备份期间长事务阻塞备份进程
+      - id: E2-RC-03
+        canonical_name: 备份工具配置错误（路径/权限/参数）
+      - id: E2-RC-04
+        canonical_name: 网络中断致远程备份失败
+      - id: E2-RC-05
+        canonical_name: WAL归档失败致备份不完整
+
+  - id: E3
+    group: E
+    name: 运维操作执行失败
+    rc_nodes:
+      - id: E3-RC-01
+        canonical_name: 前置环境条件检查未通过
+      - id: E3-RC-02
+        canonical_name: 网络中断致运维操作中断
+      - id: E3-RC-03
+        canonical_name: 目标节点资源不足（磁盘/内存）
+      - id: E3-RC-04
+        canonical_name: 版本兼容性问题
+      - id: E3-RC-05
+        canonical_name: 运维账号权限不足

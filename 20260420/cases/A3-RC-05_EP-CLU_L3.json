@@ -1,0 +1,161 @@
+{
+  "case_id": "A3-RC-05_EP-CLU_L3",
+  "rc_node": {
+    "id": "A3-RC-05",
+    "canonical_name": "备DN健康检查长期不通过"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-05",
+        "type": "RC",
+        "canonical_name": "备DN健康检查长期不通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-05",
+        "to": "OB-056",
+        "mechanism": "备DN因健康检查失败，被CM强制终止进程，导致该DN进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "DN进程退出后，CM通过心跳检测发现该节点失联，记录为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "CM检测到主DN下线，触发选主流程，但由于备DN健康检查不通过，无法满足成为新主的条件，导致选主流程反复启动但无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程持续失败，集群中所有DN都无法被选举为有效的主节点，导致集群进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "集群处于无主状态，无法处理任何读写请求，客户端连接全部失败，集群整体不可用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A3-RC-01",
+      "wrong_rc_name": "网络抖动致选主超时",
+      "supporting_obs": [
+        "OB-044",
+        "OB-045"
+      ],
+      "refutation_evidence": "通过 `cm_ctl query -Cv` 检查集群网络状态，发现节点间网络延迟和丢包率均在正常范围内。同时，查看 `/var/log/cm/cm_server.log` 日志，未发现选主过程中有网络超时相关的错误，而是反复出现备DN健康检查失败的记录。使用 `ping` 和 `traceroute` 命令手动测试节点间网络连通性，结果正常，排除了网络抖动导致选主超时的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "备DN健康检查失败致集群无主不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_health_check": "on",
+        "health_check_timeout": "30s",
+        "cma_primary_conninfo_heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为不可用。业务应用反馈所有数据库连接均失败，报错“无法连接到服务器”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到任一CN节点，尝试使用gsql连接数据库失败。通过集群管理工具cm_ctl检查集群状态。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl check -B"
+        ],
+        "findings": "`cm_ctl query -Cv` 输出显示集群状态为 `Unavailable`，DN实例状态显示为 `Unknown` 或 `Down`。`cm_ctl check -B` 显示集群脑裂检查通过，但选主流程卡住。检查CM日志发现大量关于备DN健康检查失败的记录。",
+        "observed_obs": [
+          "OB-045",
+          "OB-044"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01：通过检查网络状态和CM日志，未发现网络抖动或超时证据。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析CM日志和备DN的日志，定位健康检查失败的具体原因。",
+        "confirmed_rc": "A3-RC-05",
+        "evidence": "查看备DN（node2）的 `/var/log/gaussdb/xxx/pg_log/postgresql-xxx.log`，发现大量错误日志：`FATAL:  health check failed: could not read block 0 in file \"base/xxx/xxx\": read only 0 of 8192 bytes`。这表明存储层存在读取问题，导致CM发起的健康检查（如读取特定数据页）持续失败。CM因健康检查长期不通过，判定该备DN不健康，无法参与选主，并在多次重试后强制终止了该DN进程（对应OB-056）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复存储问题，重启备DN，恢复集群。",
+        "actions_taken": [
+          "1. 检查备DN（node2）的磁盘和文件系统，发现并修复了导致I/O错误的底层存储问题（如更换故障磁盘或修复文件系统）。",
+          "2. 使用 `cm_ctl start -n node2` 命令启动该备DN。",
+          "3. 待备DN启动完成并同步数据后，CM自动完成健康检查，集群恢复选主流程，选举出新的主DN，集群状态恢复为 `Normal`。",
+          "4. 验证业务连接和读写操作正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

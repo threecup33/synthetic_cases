@@ -1,0 +1,165 @@
+{
+  "case_id": "A1-RC-01_EP-QRY_L3",
+  "rc_node": {
+    "id": "A1-RC-01",
+    "canonical_name": "DN工作负载内存突增超出上限"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-01",
+        "type": "RC",
+        "canonical_name": "DN工作负载内存突增超出上限",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-01",
+        "to": "OB-019",
+        "mechanism": "DN节点上运行的复杂分析查询消耗大量work_mem，并发执行导致总内存需求远超节点物理内存，触发操作系统OOM Killer。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer选择并强制终止了消耗内存最多的GaussDB DN主进程，导致该DN进程异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳检测发现该DN进程消失，节点状态变为不可达，CM将其标记为下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式部署（一主两备）中，一个DN下线导致其所在分片（Shard）的多数派（2/3）失效，该分片无法提供读写服务，进而导致整个集群进入不可用状态。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-004",
+        "mechanism": "集群不可用导致所有发往故障分片的查询（包括跨分片查询）被阻塞或失败，应用端感知为查询超时和响应时间急剧升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-02",
+      "wrong_rc_name": "网络分区致多数派DN失联",
+      "supporting_obs": [
+        "OB-040",
+        "OB-041"
+      ],
+      "refutation_evidence": "使用 `cm_ctl query -Cvid` 检查集群状态，发现故障DN节点的网络IP在CM和其他节点上仍可ping通。检查 `/var/log/messages` 和 GaussDB 的 `pg_log`，未发现网络接口错误或大量TCP重传记录。同时，故障DN节点上的其他进程（如SSH）通信正常，排除了网络分区导致失联的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因DN内存超限被OOM Killer终止导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "work_mem": "256MB",
+        "shared_buffers": "8GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警显示，核心报表查询接口平均响应时间从正常的2秒内飙升至30秒以上，大量请求超时。DBA收到应用团队投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过gsql连接CN，检查当前活动会话和集群状态。发现大量查询状态为‘active’但长时间无进展。尝试执行`cm_ctl query`查看集群整体状态时，命令返回缓慢且提示部分分片不可用。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT node_name, state FROM pgxc_node;\"",
+          "cm_ctl query -Cvid"
+        ],
+        "findings": "`pgxc_node`视图显示其中一个DN（dn1）状态为‘unknown’。`cm_ctl query`输出显示集群状态为‘Unavailable’，具体原因为分片1（包含dn1, dn2, dn3）的多数派不可用，dn1被标记为‘Down’。",
+        "observed_obs": [
+          "OB-005",
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (通过检查网络连通性和系统日志排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "登录故障DN1所在物理服务器进行调查。首先检查GaussDB进程是否存在，发现不存在。检查操作系统日志寻找线索。",
+        "commands_run": [
+          "ssh dn1_host \"ps aux | grep gaussdb\"",
+          "ssh dn1_host \"sudo tail -100 /var/log/messages\""
+        ],
+        "confirmed_rc": "A1-RC-01",
+        "evidence": "在`/var/log/messages`中发现了关键日志：`Out of memory: Killed process 12345 (gaussdb) total-vm:67012344kB, anon-rss:33015000kB, file-rss:0kB, shmem-rss:0kB`。这表明GaussDB DN进程因占用过多RSS内存而被OOM Killer强制终止。进一步检查该节点在故障前的`dbe_perf.session_memory`视图记录（从历史监控中获取），显示在OOM发生前，有多个会话执行带有大规模HASH JOIN和排序的报表查询，每个会话的`work_mem`使用都接近配置的256MB，总内存消耗远超`max_process_memory`限制。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 通过CM重启故障DN1：`cm_ctl start -n dn1`。DN1从备DN同步数据后恢复在线，集群状态恢复正常。\n2. 为避免再次发生，采取临时措施：在业务低峰期，通过`ALTER SYSTEM SET work_mem TO '128MB'` 临时降低全局work_mem设置，限制单查询内存消耗。\n3. 长期优化：与开发团队review问题查询语句，优化其执行计划，考虑增加索引避免大规模HASH JOIN；评估并调整`max_process_memory`与`work_mem`的配置比例，并设置会话级`work_mem`覆盖。",
+        "actions_taken": [
+          "重启故障DN进程",
+          "临时调低work_mem参数",
+          "优化问题SQL及调整内存参数配置"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

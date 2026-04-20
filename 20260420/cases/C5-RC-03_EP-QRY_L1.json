@@ -1,0 +1,121 @@
+{
+  "case_id": "C5-RC-03_EP-QRY_L1",
+  "rc_node": {
+    "id": "C5-RC-03",
+    "canonical_name": "业务查询返回超大结果集"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-03",
+        "type": "RC",
+        "canonical_name": "业务查询返回超大结果集",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-03",
+        "to": "OB-032",
+        "mechanism": "业务应用执行了未带WHERE条件的SELECT * FROM large_table查询，导致数据库需要通过网络向客户端传输数百万行数据，瞬间占用了主CN与客户端网络链路的绝大部分带宽。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-004",
+        "mechanism": "网络带宽被超大结果集传输占满，导致其他正常业务查询的网络包（包括查询请求和返回结果）在网卡队列中排队等待，显著增加了查询的网络往返时间（RTT），表现为整体查询响应时间升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "业务查询返回超大结果集导致网络拥塞，引发应用普遍超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示多个业务应用的数据库查询响应时间（P99）从平时的50ms左右飙升至5秒以上，大量应用日志报出数据库查询超时错误，用户投诉页面加载缓慢。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主CN节点，检查数据库负载和活跃会话。使用gsql连接后，查询dbe_perf.session_stat视图，发现大量会话状态为‘active’，但CPU和IO等待并不高。进一步检查网络层面指标。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT datid, pid, usename, application_name, state, query FROM dbe_perf.session_stat WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "top -n 1 -b | head -20",
+          "sar -n DEV 1 3"
+        ],
+        "findings": "dbe_perf.session_stat显示有数个会话正在执行类似 `SELECT * FROM user_behavior_log` 的查询，该表有数千万行数据。`sar`命令显示主CN节点的eth0网卡出口带宽利用率持续在95%以上，接近1Gbps的物理上限，而入口流量很低。",
+        "observed_obs": [
+          "OB-018",
+          "OB-032"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C4-RC-01",
+          "C5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01 (大量并发全表扫描): 排除，因为top显示数据库进程CPU使用率合计约30%，未达到瓶颈。",
+          "C4-RC-01 (磁盘I/O时延高): 排除，使用iostat检查磁盘util和await均在正常范围，且问题表现为网络相关。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合网络带宽打满和活跃会话中的全表扫描语句，定位到根本原因。为了确认数据量，进一步查询了目标表的大小和会话实际传输状态。",
+        "confirmed_rc": "C5-RC-03",
+        "evidence": "1. 执行 `SELECT pg_size_pretty(pg_total_relation_size('user_behavior_log'));` 显示该表总大小约为120GB。\n2. 在问题会话上执行 `SELECT pg_stat_get_activity_send_count(pid) FROM pg_stat_activity WHERE query LIKE '%user_behavior_log%';` （模拟，实际可能用其他视图），观察到发送计数持续快速增加。\n3. 与应用团队确认，确实有一个新上线的数据导出功能误将生产环境全表查询当成了测试，且未设置分页或行数限制。网络带宽在该功能执行时开始饱和，与其时间点完全吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即终止导致问题的会话，优化问题查询，并建立防护措施。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(pid);` 终止几个正在执行 `SELECT * FROM user_behavior_log` 的会话。",
+          "观察网络带宽使用率在会话终止后迅速下降至正常水平（~10%），应用查询响应时间随之恢复正常。",
+          "与开发团队协作，修复数据导出功能，强制增加WHERE条件时间范围限制和LIMIT子句。",
+          "在数据库层面，考虑对特定用户或应用设置 `statement_timeout` 或 `max_result_size`（如果版本支持）进行防护。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

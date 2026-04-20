@@ -1,0 +1,176 @@
+{
+  "case_id": "A4-RC-01_EP-MEM_L3",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-022",
+        "type": "OB",
+        "canonical_name": "进程other内存使用率高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-002",
+        "mechanism": "CN进程因OOM崩溃后，其负责的协调节点功能失效，导致部分复杂查询（如涉及大表关联、排序的查询）在备CN或主DN上执行时，由于缺少有效的查询重写和计划优化，可能生成次优执行计划，引发大量磁盘排序或Hash溢出，产生临时文件。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-022",
+        "mechanism": "大量磁盘排序和Hash溢出操作需要创建临时文件，这些操作会消耗大量进程私有内存（如排序工作区、Hash表溢出缓冲区），导致CN进程的‘other’内存（即非shared_buffers部分）使用率急剧升高。"
+      },
+      {
+        "from": "OB-022",
+        "to": "OB-020",
+        "mechanism": "CN进程‘other’内存使用率持续升高，挤压操作系统可用内存。当物理内存不足时，操作系统开始将不活跃的内存页交换（swap）到磁盘，导致swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-018",
+        "mechanism": "高swap使用率导致系统整体I/O负载增加，内存访问效率急剧下降。这使得正在执行的查询（特别是内存密集型查询）响应变慢，大量查询长时间停留在‘active’状态，无法完成，在pg_stat_activity中堆积。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-019",
+        "mechanism": "大量‘active’查询持续占用内存资源（包括已分配和通过swap换出的），同时新的连接和查询仍在尝试分配内存。最终，系统物理内存和swap空间均被耗尽，触发Linux内核的OOM Killer，选择占用内存大的进程（如GaussDB的CN进程）强制终止以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A4-RC-02",
+      "wrong_rc_name": "CN磁盘满致WAL写入失败",
+      "supporting_obs": [
+        "OB-024",
+        "OB-025"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到尚存活的节点，执行 `SELECT * FROM pg_catalog.pg_stat_activity WHERE application_name = 'WAL Writer';` 未发现WAL Writer进程异常。检查CN节点的数据目录和WAL目录使用率：`df -h /gaussdb/data/db1/` 和 `du -sh /gaussdb/data/db1/pg_xlog/`，发现磁盘使用率为75%，WAL目录大小正常，未达到阈值。同时，查看CN日志（`/gaussdb/data/db1/pg_log/postgresql-*.log`）未发现‘could not write to log file’或‘disk full’相关错误。因此排除磁盘满导致WAL写入失败的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群CN节点因内存泄漏触发OOM导致服务降级",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警：集群中一个CN节点的操作系统内存使用率超过95%，swap使用率在10分钟内从5%飙升到40%，并伴随一条‘OOM Killer invoked’的系统日志告警。同时，业务侧反馈部分查询超时。",
+        "observed_obs": [
+          "OB-019",
+          "OB-020"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过集群管理工具检查集群状态，然后登录告警CN节点进行详细排查。初步怀疑是磁盘满导致WAL写入失败，进而引发连锁反应。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -p 25308 -d postgres -c \"SELECT nodename, node_type, node_state FROM pgxc_node;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "df -h /gaussdb/data/db1/",
+          "du -sh /gaussdb/data/db1/pg_xlog/",
+          "grep -i 'oom\\|kill' /var/log/messages | tail -5",
+          "ps aux | grep gaussdb | grep -v grep | head -5"
+        ],
+        "findings": "集群状态显示为‘Degraded’，一个CN节点状态为‘Unknown’。在存活的CN上查询，发现大量查询处于‘active’状态。告警CN节点的数据目录磁盘使用率正常（75%），WAL目录大小正常。系统日志确认OOM Killer杀死了PID为‘5840’的进程，经查正是GaussDB的CN主进程。",
+        "observed_obs": [
+          "OB-043",
+          "OB-018",
+          "OB-024",
+          "OB-025",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-02：磁盘使用率未达阈值，WAL目录大小正常，且日志中无磁盘满相关错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除磁盘问题后，聚焦内存使用。分析CN进程崩溃前的内存使用模式和系统指标，定位根本原因。",
+        "commands_run": [
+          "分析 /gaussdb/data/db1/pg_log/postgresql-*.log 中CN进程崩溃前的日志",
+          "检查监控历史数据：CN节点的‘进程other内存’、‘临时文件生成速率’、‘活跃连接数’",
+          "gsql -p 25308 -d postgres -c \"SELECT datname, temp_files, temp_bytes FROM dbe_perf.stat_database WHERE datname NOT LIKE 'template%';\"",
+          "分析coredump文件（如果生成）或通过/proc/<old_pid>/smaps的历史监控快照"
+        ],
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 数据库日志显示，在OOM前，该CN节点频繁记录‘temporary file: path \"base/pgsql_tmp/...\", size ...’的警告，表明大量临时文件生成（OB-002）。2. 监控历史图表显示，在崩溃前1小时，该CN节点的‘进程other内存’指标（OB-022）从稳定值开始呈线性增长，与临时文件生成速率正相关，最终接近‘max_process_memory’配置上限。3. 结合业务反馈，当时正运行一批涉及大表排序和Hash连接的分析报表，这些查询因缺乏优化（可能因统计信息问题）而大量使用磁盘临时文件。CN进程在处理这些查询时，用于管理查询执行上下文、排序工作区等动态内存持续泄漏性增长，未能及时释放，最终耗尽内存触发OOM。"
+      },
+      {
+        "phase": "resolution",
+        "description": "短期恢复服务并防止同类问题发生。",
+        "actions_taken": [
+          "使用 cm_ctl start -n <node_name> 重启故障CN节点，使其重新加入集群。",
+          "优化引发大量临时文件的SQL语句，检查并更新相关表的统计信息：`ANALYZE <table_name>;`。",
+          "临时调高该CN节点的‘max_process_memory’参数（需评估整体物理内存），为内存增长提供缓冲。",
+          "设置更激进的‘idle_in_transaction_session_timeout’和‘statement_timeout’，防止查询和事务长时间占用资源。",
+          "长期计划：升级数据库版本至包含相关内存泄漏修复的补丁，并对应用进行负载测试，识别并优化内存消耗模式异常的查询。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

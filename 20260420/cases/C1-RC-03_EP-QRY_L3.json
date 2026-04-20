@@ -1,0 +1,171 @@
+{
+  "case_id": "C1-RC-03_EP-QRY_L3",
+  "rc_node": {
+    "id": "C1-RC-03",
+    "canonical_name": "autovacuum进程CPU占用过高"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum进程CPU占用过高",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-03",
+        "to": "OB-016",
+        "mechanism": "autovacuum进程持续高CPU运行，消耗大量CPU资源，导致系统整体CPU使用率持续高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "系统CPU资源被autovacuum大量占用，导致用户查询请求无法及时获得CPU时间片，整体响应时间变长。"
+      },
+      {
+        "from": "C1-RC-03",
+        "to": "OB-006",
+        "mechanism": "autovacuum进程因CPU资源不足，其内部的analyze操作执行缓慢或超时，无法及时更新表的统计信息，导致统计信息滞后。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-003",
+        "mechanism": "优化器基于过时、不准确的统计信息生成执行计划，导致计划质量下降，可能选择错误的连接顺序或扫描方式。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "错误的执行计划导致原本可以使用索引的查询，错误地选择了全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要读取大量数据页，I/O和CPU消耗巨大，导致单个查询的响应时间显著升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C1-RC-01",
+      "wrong_rc_name": "大量并发全表扫描",
+      "supporting_obs": [
+        "OB-001",
+        "OB-016",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过 `gsql -d postgres -c \"SELECT query, seq_scan FROM dbe_perf.statement WHERE seq_scan > 0 ORDER BY seq_scan DESC LIMIT 10;\"` 查询，发现当前活跃会话中执行全表扫描的会话数并不多，且与历史基线相比无明显增长。同时，`top`命令和`gsql -d postgres -c \\\"SELECT pid, usename, application_name, query, state FROM pg_stat_activity WHERE state = 'active';\\\"` 显示，高CPU进程主要是名为`autovacuum worker`的进程，而非大量用户查询进程。"
+    }
+  ],
+  "narrative": {
+    "title": "Autovacuum进程高CPU导致查询性能劣化",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_max_workers": "3",
+        "autovacuum_vacuum_cost_delay": "20ms",
+        "autovacuum_vacuum_cost_limit": "-1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警，多个核心交易接口响应时间（P99）从平时的200ms内飙升至5秒以上，部分前端页面加载超时。DBA收到应用团队投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库节点，首先检查系统资源。使用top命令发现数据库服务器CPU使用率持续在95%以上，load average达到8（系统为4核）。通过gsql连接数据库，检查当前活跃会话。",
+        "commands_run": [
+          "top -c -u omm",
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, query, state FROM pg_stat_activity WHERE state = 'active';\"",
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, query_start, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state = 'active';\"",
+          "gsql -d postgres -c \"SELECT query, seq_scan FROM dbe_perf.statement WHERE seq_scan > 0 ORDER BY seq_scan DESC LIMIT 10;\""
+        ],
+        "findings": "1. top显示多个名为`gaussdb: autovacuum worker process`的进程CPU占用率合计超过70%。2. 活跃会话列表显示有多个autovacuum worker进程，其查询状态为`active`，执行类似`autovacuum: VACUUM public.some_large_table (to prevent wraparound)`的语句。3. 用户会话中确实存在几个执行时间较长的查询，但数量不多。4. 高频率全表扫描的语句数量与历史相比无异常突增。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01：排查发现高CPU并非由大量用户查询导致，而是autovacuum进程。全表扫描是结果而非原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "深入分析autovacuum高CPU的原因。检查表膨胀情况和autovacuum配置。",
+        "confirmed_rc": "C1-RC-03",
+        "evidence": "1. 执行 `gsql -d postgres -c \\\"SELECT schemaname, relname, n_live_tup, n_dead_tup, round(n_dead_tup::numeric/(n_live_tup+n_dead_tup), 2) as dead_ratio, last_autovacuum, last_autoanalyze FROM pg_stat_user_tables WHERE n_dead_tup > 1000 ORDER BY dead_ratio DESC LIMIT 5;\\\"`，发现多张核心业务表的死元组比例（dead_ratio）超过30%，且`last_autovacuum`时间显示这些表正在被清理。2. 检查参数 `gs_guc check -N all -I all -c \\\"autovacuum_vacuum_cost_delay\\\"` 和 `gs_guc check -N all -I all -c \\\"autovacuum_vacuum_cost_limit\\\"`，发现`autovacuum_vacuum_cost_limit`被设置为-1（默认，即使用`vacuum_cost_limit`的值），而`vacuum_cost_limit`默认值为200，对于高速写入的表来说，这个限制过低，导致autovacuum清理速度受限。但为了追赶死元组，autovacuum worker进程持续高CPU运行，试图完成清理任务。3. 结合之前top的观察，确认是autovacuum进程因清理压力大且成本限制配置可能不匹配，导致持续高CPU占用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解与长期优化。",
+        "actions_taken": [
+          "1. 临时措施：在业务低峰期，对死元组比例最高的1-2张表手动执行`VACUUM ANALYZE`，以快速释放空间并更新统计信息，减轻autovacuum压力。",
+          "2. 参数调整：根据表写入速率和服务器I/O能力，适当调高`autovacuum_vacuum_cost_limit`（例如从200调整到1000），并评估调整`autovacuum_max_workers`（从3调整到5），以加速清理进程。使用命令 `gs_guc set -N all -I all -c \\\"autovacuum_vacuum_cost_limit=1000\\\"` 和 `gs_guc set -N all -I all -c \\\"autovacuum_max_workers=5\\\"`，并重启数据库生效。",
+          "3. 监控优化：将表死元组比例和autovacuum worker的CPU使用率纳入日常监控，设置预警阈值。",
+          "4. 应用侧建议：审视产生大量死元组的业务逻辑（如频繁更新同一行），考虑优化。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

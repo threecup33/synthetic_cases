@@ -1,0 +1,175 @@
+{
+  "case_id": "B1-RC-03_EP-QRY_L3",
+  "rc_node": {
+    "id": "B1-RC-03",
+    "canonical_name": "autovacuum被禁用或配置不当"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum被禁用或配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-006",
+        "type": "OB",
+        "canonical_name": "统计信息严重滞后",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-03",
+        "to": "OB-006",
+        "mechanism": "autovacuum进程负责自动执行ANALYZE以更新统计信息。当autovacuum被禁用或配置不当（如autovacuum_naptime过长、autovacuum_analyze_threshold过高）时，ANALYZE操作无法及时触发，导致表的统计信息（如行数、数据分布）严重滞后于真实数据。"
+      },
+      {
+        "from": "OB-006",
+        "to": "OB-001",
+        "mechanism": "优化器依赖准确的统计信息来生成高效的执行计划。当统计信息严重滞后时，优化器会错误地低估表的大小或误判数据分布，从而选择成本更低的顺序扫描（Seq Scan）而非索引扫描，导致大量全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "大量并发查询执行全表扫描，需要从磁盘读取大量数据页。这导致磁盘I/O请求队列迅速增长，I/O等待时间（await）持续升高，存储读写延迟突增。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-016",
+        "mechanism": "高I/O等待导致大量进程处于D状态（不可中断睡眠），CPU空闲时间减少。同时，当数据从磁盘读入后，CPU需要处理这些数据（如过滤、聚合），高并发全表扫描进一步加剧了CPU的计算负载，使得CPU使用率持续超过90%。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "CPU资源成为瓶颈，查询任务在CPU上排队等待执行。同时，高I/O等待也延长了数据获取时间。CPU争抢和I/O延迟共同作用，导致单个查询的响应时间显著升高，应用出现超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到数据库，使用`\\d+`命令检查了响应慢的核心业务表，发现相关查询字段上已存在B-tree索引。进一步使用`EXPLAIN (ANALYZE, BUFFERS)`分析慢查询，发现执行计划中确实显示了索引的存在，但优化器估算的返回行数极低（例如估算100行，实际扫描1000万行），因此选择了全表扫描。这表明问题根源不是缺少索引，而是优化器基于错误的统计信息做出了错误的计划选择。"
+    }
+  ],
+  "narrative": {
+    "title": "因autovacuum配置不当致统计信息滞后引发全表扫描与CPU/I/O过载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "off",
+        "autovacuum_naptime": "300s",
+        "autovacuum_analyze_threshold": "1000",
+        "maintenance_work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个核心业务查询响应时间从平时的毫秒级飙升到数十秒，部分请求超时，用户投诉系统卡顿。通过监控系统查看，数据库主节点查询平均响应时间曲线出现陡峭上升。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，使用gsql检查当前活跃会话和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state='active' ORDER BY query_start LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.statement WHERE query like '%核心业务表%' ORDER BY total_time DESC LIMIT 5;\"",
+          "top -c -p $(head -1 /proc/$(head -1 /opt/gaussdb/data/postmaster.pid)/task/../stat | awk '{print $4}')",
+          "iostat -x 1 5"
+        ],
+        "findings": "发现大量活跃会话执行相同的业务查询，状态为‘active’。`dbe_perf.statement`视图显示这些查询总耗时极高。操作系统层面，数据库进程CPU使用率持续在95%以上，`iostat`显示数据盘`await`指标持续超过100ms，util接近100%。",
+        "observed_obs": [
+          "OB-016",
+          "OB-028",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-03",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (通过检查表索引和执行计划排除)",
+          "B1-RC-10 (通过`gsql -c \\\"SELECT count(*) FROM dbe_perf.session;\\\"`发现连接数未超过max_connections，且线程池队列无积压)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA深入分析执行计划，并检查数据库维护相关配置。",
+        "commands_run": [
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM core_business_table WHERE biz_date > '2023-10-01';\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_stat_user_tables WHERE relname = 'core_business_table';\"",
+          "gsql -d postgres -c \"SHOW autovacuum;\"",
+          "gsql -d postgres -c \"SHOW autovacuum_analyze_threshold;\"",
+          "gsql -d postgres -c \"SHOW autovacuum_naptime;\"",
+          "cat /opt/gaussdb/data/postgresql.conf | grep -E \"^(autovacuum|track_counts)\""
+        ],
+        "confirmed_rc": "B1-RC-03",
+        "evidence": "1. `EXPLAIN`显示执行计划为`Seq Scan`，优化器估算行数仅为500，但`ANALYZE`实际返回行数为1,200,000。\n2. `pg_stat_user_tables`显示目标表`last_autoanalyze`时间为两周前，而该表每日有大量增量更新，`n_dead_tup`比例不高但`n_live_tup`已增长数倍。\n3. 关键发现：`SHOW autovacuum;`返回`off`。检查`postgresql.conf`，发现参数`autovacuum = off`，且`autovacuum_analyze_threshold`被设置为一个非常大的值（1000），`autovacuum_naptime`为300秒。这表明autovacuum功能被完全禁用，导致无法自动触发ANALYZE来更新统计信息。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时恢复业务并修正配置。",
+        "actions_taken": [
+          "1. 在业务低峰期，对核心大表手动执行ANALYZE：`gsql -d postgres -c \\\"ANALYZE VERBOSE core_business_table;\\\"`。",
+          "2. 观察手动ANALYZE后，相关查询执行计划立即变更为索引扫描，响应时间恢复正常。",
+          "3. 修改数据库配置文件`postgresql.conf`，启用autovacuum并调整参数：`autovacuum = on`, `autovacuum_naptime = 1min`, `autovacuum_analyze_threshold = 50`。",
+          "4. 使用`gs_ctl reload`重载配置，使新参数生效。",
+          "5. 建立监控，对`pg_stat_user_tables`中的`last_autoanalyze`时间进行定期巡检。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

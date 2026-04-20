@@ -1,0 +1,167 @@
+{
+  "case_id": "E3-RC-01_EP-CLU_L3",
+  "rc_node": {
+    "id": "E3-RC-01",
+    "canonical_name": "前置环境条件检查未通过"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-01",
+        "type": "RC",
+        "canonical_name": "前置环境条件检查未通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-01",
+        "to": "OB-056",
+        "mechanism": "运维人员执行主备切换操作（gs_ctl switchover），但操作脚本未检查目标备库的WAL回放位置是否已追平主库。由于备库回放延迟，不满足切换条件，但脚本强制执行，导致备库在尝试提升为主库时，因数据不一致而进程崩溃。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "备DN进程异常退出后，集群管理器（CM）通过心跳检测发现该DN节点无响应，连续超时后将其标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "CM检测到原主DN和备DN均下线（原主在切换过程中被停止），集群可用节点数不足，触发选主流程。但由于剩余节点均不满足成为主节点的条件（如数据最新），选主流程反复尝试但无法达成共识，导致流程启动后无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程长时间无法完成，导致集群在超过配置的超时时间后，进入无主状态，没有任何一个DN节点可以提供读写服务。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "集群处于无主状态，所有数据节点（DN）均无法对外提供服务，客户端连接全部失败，集群整体进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E3-RC-02",
+      "wrong_rc_name": "网络中断致运维操作中断",
+      "supporting_obs": [
+        "OB-039",
+        "OB-040"
+      ],
+      "refutation_evidence": "DBA检查了CM日志（`cm_ctl query -Cv`）和操作系统网络状态（`ping`、`netstat`），发现CM节点与DN节点之间的网络连接稳定，无丢包或延迟突增。同时，在DN进程退出前，CM与DN的最后几次心跳交互记录正常，排除了因网络中断导致DN失联进而触发切换失败的可能性。问题发生在切换命令执行之后，与网络中断的时间点不符。"
+    }
+  ],
+  "narrative": {
+    "title": "主备切换前置检查缺失致集群无主不可用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_standby_names": "'ANY 1(node1,node2)'",
+        "recovery_min_apply_delay": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警。DBA尝试通过gsql连接数据库，返回错误“FATAL: No DN Primary node is available.”。通过cm_ctl工具查询集群状态，显示集群状态为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录CM主节点，使用cm_ctl详细查询集群状态。发现两个DN节点状态均为“Down”，集群正在尝试选主但未成功。检查DN节点的操作系统进程和日志。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl query",
+          "ssh db_node_1 'ps aux | grep gaussdb'",
+          "ssh db_node_2 'ps aux | grep gaussdb'",
+          "tail -100 /gaussdb/data/db_node_2/pg_log/postgresql-*.log"
+        ],
+        "findings": "CM显示集群处于“Degraded”且正在“Pending arbitration”。DN节点2的gaussdb进程不存在，其日志最后显示在尝试启动为Primary时出现“PANIC: could not locate a valid checkpoint record”错误后退出。DN节点1的进程已被正常停止。",
+        "observed_obs": [
+          "OB-040",
+          "OB-044",
+          "OB-045",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "E3-RC-02",
+          "A3-RC-02",
+          "E3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E3-RC-02：通过检查网络连通性和CM日志中的心跳记录，排除网络问题。",
+          "A3-RC-02：备库同步落后是结果，需要排查导致落后或检查缺失的原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA回顾故障时间线，发现告警前有运维窗口，曾计划执行主备切换。检查运维操作记录和脚本。发现切换脚本直接调用了`gs_ctl switchover`命令，但脚本中缺少关键的前置检查步骤：未查询备库的回放延迟（`select pg_last_wal_replay_lsn(), pg_current_wal_flush_lsn();`），也未确保`synchronous_standby_names`参数配置正确以保证切换时数据不丢失。在备库回放尚未追平主库时强制切换，导致备库提升失败。",
+        "confirmed_rc": "E3-RC-01",
+        "evidence": "1. 运维操作日志显示执行了`gs_ctl switchover -D /gaussdb/data/db_node_2 -m fast`。2. 备库（db_node_2）的pg_log显示在切换前，其回放的LSN明显落后于主库最后刷盘的LSN。3. 切换脚本源码中，没有包含检查`pg_get_wal_replay_pause_state()`或对比LSN的代码块。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急恢复：由于原主库数据目录完整，在原主节点（db_node_1）上使用`gs_ctl start -D /gaussdb/data/db_node_1 -M primary`强制启动为主库。2. 启动备库进程：在节点2上以备库模式重新启动（`gs_ctl start -D /gaussdb/data/db_node_2 -M standby`）。3. 修改运维脚本：在切换逻辑中增加前置检查，包括验证备库回放状态、同步模式，并添加回放延迟阈值判断。4. 规范流程：要求所有高可用操作必须通过CM工具（`cm_ctl switchover`）执行，该工具内置了更完整的状态检查。",
+        "actions_taken": [
+          "强制启动原主DN",
+          "重新启动备DN",
+          "修订并测试切换脚本，增加LSN比对和状态检查",
+          "将运维流程改为使用cm_ctl switchover"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

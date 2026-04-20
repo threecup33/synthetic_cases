@@ -1,0 +1,160 @@
+{
+  "case_id": "B1-RC-12_EP-CPU_L3",
+  "rc_node": {
+    "id": "B1-RC-12",
+    "canonical_name": "Hint或Plan guide失效"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-12",
+        "type": "RC",
+        "canonical_name": "Hint或Plan guide失效",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-12",
+        "to": "OB-003",
+        "mechanism": "由于Hint失效，优化器不再使用Hint指定的索引扫描路径，转而生成了新的、效率低下的执行计划。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "新的执行计划错误地选择了对大型表进行全表扫描，而不是使用高效的索引扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要读取和处理海量数据行，导致单个查询的响应时间从毫秒级骤升至秒级。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-018",
+        "mechanism": "响应时间变慢导致每个查询占用数据库连接的时间变长，在高并发下，大量连接因等待慢查询结果而处于active状态。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量并发的全表扫描操作需要CPU进行密集的数据处理（过滤、计算），导致数据库进程CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，使用 `\\d+ sales_order` 命令检查表结构，确认 `order_date` 和 `customer_id` 字段上已存在复合索引 `idx_order_customer`。使用 `EXPLAIN (ANALYZE, BUFFERS) SELECT ...` 分析问题SQL，发现执行计划中确实列出了该索引，但优化器未选择使用，排除了索引缺失的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "Hint失效引发全表扫描，导致主库CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示主数据库节点CPU使用率持续超过95%，持续10分钟。同时，业务侧反馈核心订单查询接口响应缓慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先使用操作系统命令 top 确认是 gaussdb 进程导致CPU高。随后通过 gsql 连接数据库，检查当前活动会话。",
+        "commands_run": [
+          "top -c -p `pidof gaussdb`",
+          "gsql -d postgres -p 5432 -c \"SELECT pid, query_start, state, query, application_name FROM dbe_perf.session WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT wait_event_type, wait_event, count(*) FROM dbe_perf.session WHERE state='active' GROUP BY 1,2;\""
+        ],
+        "findings": "发现大量 active 状态的会话都在执行同一条 `SELECT * FROM sales_order WHERE order_date > ? AND customer_id = ? ORDER BY order_date DESC LIMIT 100;` 查询。等待事件主要为 CPU，无锁等待。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-10 (连接数过高致资源争抢) 被排除，因为 `show max_connections;` 显示为1000，而 `SELECT count(*) FROM dbe_perf.session WHERE state='active';` 显示活跃连接数仅为85，远未达到上限。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "针对高频慢SQL进行深入分析。首先检查表结构和索引，然后获取其实际执行计划，并与历史正常时期的计划进行对比。",
+        "confirmed_rc": "B1-RC-12",
+        "evidence": "1. 检查表索引确认存在。2. 捕获当前执行计划：`EXPLAIN (ANALYZE, BUFFERS, VERBOSE) SELECT * FROM sales_order WHERE order_date > '2024-01-01' AND customer_id = 12345 ORDER BY order_date DESC LIMIT 100;`，显示为对 `sales_order` 表的 `Seq Scan`，耗时 2.1 秒。3. 检查SQL文本，发现应用代码中使用了 `/*+ indexscan(sales_order idx_order_customer) */` 的优化器Hint。4. 查询 `pg_catalog.pg_hint_plan` 相关视图（如果启用），并检查数据库日志 `pg_log/postgresql-*.log`，发现近期有日志提示 `\"Hint syntax error\"` 或 `\"Hint is ignored\"`。5. 最终确认：由于数据库近期进行过小版本升级（5.0.0 Patch2），优化器对Hint语法的解析逻辑发生细微变化，导致原有的 `/*+ indexscan(...) */` Hint 被静默忽略，从而引发执行计划退化。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时规避与根本修复。",
+        "actions_taken": [
+          "【临时措施】在业务低峰期，使用 `gsql` 对问题SQL执行 `set plan_mode_seed = ...;` 或创建 `pg_catalog.pg_hint_plan` 的 Plan Guide 来强制指定索引，立即恢复性能。",
+          "【根本解决】联系研发团队，根据新版本文档修正SQL中的Hint语法，将 `/*+ indexscan(...) */` 更新为正确格式 `/*+ IndexScan(sales_order idx_order_customer) */`，并重新部署应用。",
+          "【预防】建立数据库版本升级前的Hint语法兼容性检查清单，并在测试环境充分验证核心SQL的执行计划。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

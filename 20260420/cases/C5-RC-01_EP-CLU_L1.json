@@ -1,0 +1,127 @@
+{
+  "case_id": "C5-RC-01_EP-CLU_L1",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-039",
+        "mechanism": "跨数据中心的数据迁移任务占用了集群节点间网络链路的绝大部分带宽，导致集群管理器（CM）用于检测DN节点状态的心跳包在网络队列中严重拥塞或丢失，多个DN节点的心跳连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-041",
+        "mechanism": "CM在连续多个心跳周期内无法收到多数派DN节点的响应，根据集群仲裁规则，CM判定集群已失去多数派节点，无法保证数据一致性，因此主动将集群状态置为不可用（Unavailable），阻止所有读写操作。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "跨中心数据迁移抢占带宽致集群心跳超时进入不可用状态",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 9,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_stream_replication": "on",
+        "replconninfo1": "localhost='192.168.1.10' localport=5432 remotehost='192.168.1.11' remoteport=5432",
+        "heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群状态告警，显示生产集群状态由“Normal”变为“Unavailable”。通过gsql连接任意CN节点均失败，报错“FATAL: The cluster is unavailable.”。业务应用完全中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到集群管理节点，使用cm_ctl工具检查集群状态。发现CM服务本身运行正常，但集群状态显示为不可用。进一步查询CM的详细状态信息，发现多个DN节点被标记为“Down”。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "cm_ctl check"
+        ],
+        "findings": "cm_ctl query命令输出显示，集群中6个DN节点（共9个）的状态为“Down”，CM日志中频繁出现“heartbeat timeout for dn_600x”的警告。",
+        "observed_obs": [
+          "OB-039",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A3-RC-01",
+          "C5-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联)：初步怀疑是网络分区，但检查发现所有节点物理网络接口均处于UP状态，且通过管理网络SSH连接正常，排除了物理网络完全中断的可能。",
+          "A3-RC-01 (网络抖动致选主超时)：当前是CM检测到DN失联，而非DN内部选主问题，且CM自身未发生主备切换，此假设不匹配。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "在排除了节点物理故障和网络完全中断后，怀疑是网络拥塞导致心跳包延迟或丢失。登录到一台DN节点，使用系统命令检查网络流量和连接状态。发现eth0网卡（业务/心跳网卡）的带宽使用率接近100%，且存在大量TCP重传。进一步追查高带宽占用的进程，发现是gs_dump全库备份任务正在向远程数据中心传输数据。",
+        "commands_run": [
+          "ifconfig eth0",
+          "sar -n DEV 1 5",
+          "ss -antp | grep ESTAB | head -20",
+          "ps aux | grep gs_dump",
+          "netstat -anp | grep :5432"
+        ],
+        "confirmed_rc": "C5-RC-01",
+        "evidence": "1. `sar -n DEV` 显示 eth0 网卡的 rxkB/s 和 txkB/s 持续在 900MB/s 以上，接近万兆网卡极限。2. `ps aux` 确认存在一个 gs_dump 进程，其命令行参数显示目标地址为另一个数据中心的存储服务器。3. 在业务低峰期安排的该数据迁移任务，未考虑其对生产集群内部通信网络（与业务/心跳复用）的带宽冲击。心跳包因网络队列满而被丢弃，触发了CM的故障检测机制。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即暂停占用带宽的数据迁移任务，恢复集群内部网络通信。待集群自动恢复后，优化数据迁移方案。",
+        "actions_taken": [
+          "使用 kill 命令终止 gs_dump 进程。",
+          "观察网络流量在1分钟内迅速下降至正常水平。",
+          "CM在下一个心跳周期（约10秒后）重新检测到多数派DN节点在线，自动将集群状态恢复为“Normal”。",
+          "后续规划：将大规模数据迁移任务安排在专属的备份网络链路上执行，或通过限速工具（如tc）控制其带宽使用，确保生产集群心跳通信的优先级和最低带宽保障。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,136 @@
+{
+  "case_id": "A4-RC-01_EP-QRY_L2",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN进程因内存泄漏或并发大查询消耗内存超过节点物理内存上限，触发Linux内核OOM Killer机制，强制终止进程以释放内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer选择并终止了CN进程，导致CN节点上的数据库服务进程异常退出，表现为单个CN节点进程消失。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-004",
+        "mechanism": "在分布式架构中，客户端连接通常通过CN节点路由。当某个CN进程崩溃后，连接到该CN的客户端查询请求会失败或重连到其他CN，导致部分查询响应时间急剧升高，同时其他存活的CN节点负载突增，整体查询响应时间出现异常。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群CN节点OOM崩溃导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示，业务应用大量查询超时，应用侧日志显示数据库查询响应时间（P99）从正常的200ms飙升至10秒以上。通过gsql连接数据库执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群整体状态和负载。使用cm_ctl查询集群状态，发现一个CN节点状态异常。登录该异常CN节点，检查数据库进程和系统资源。",
+        "commands_run": [
+          "cm_ctl query",
+          "gsql -p 25308 -d postgres -c \"SELECT node_name, node_type, node_host, status FROM pgxc_node;\"",
+          "ps aux | grep gaussdb | grep -v grep",
+          "dmesg | tail -50",
+          "free -h",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*) FROM dbe_perf.session_stat;\""
+        ],
+        "findings": "1. cm_ctl query显示集群中一个CN节点（cn_5002）状态为'Down'。2. 在cn_5002节点上，未找到gaussdb主进程。3. 系统dmesg日志中发现有'Out of memory: Killed process xxx (gaussdb)'的记录。4. 系统剩余内存充足，但OOM记录表明之前发生了内存耗尽。5. 其他存活的CN节点上，session_stat显示连接数比平时高出约30%。",
+        "observed_obs": [
+          "OB-056",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-03",
+          "A4-RC-04",
+          "A4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-03 (CN与DN连接中断)：排除，因为cm_ctl显示是CN进程本身状态异常，而非网络分区或连接问题。",
+          "A4-RC-04 (CN配置参数错误)：排除，因为该CN节点此前运行正常，近期无配置变更，且OOM日志直接指向内存问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析OOM发生前的内存使用情况和可能触发OOM的查询。检查系统日志和数据库慢日志。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 检查/var/log/messages和数据库pg_log，发现在OOM发生前，有多个并发执行的大型分析查询，涉及多张大表的哈希连接和排序。2. 查询dbe_perf.statement_history（如果开启）或结合应用日志，确认这些查询的work_mem估计需求远超配置的64MB，导致大量临时文件生成（temp files），但更重要的是进程的私有内存（用于执行器状态、元组存储等）持续累积。3. 结合max_process_memory配置（32GB）和节点物理内存（64GB），分析认为在高并发复杂查询场景下，CN进程的总内存消耗（shared_buffers + 各会话私有内存）超过了max_process_memory限制或物理内存，触发了OOM Killer。根本原因是应用负载模式变化，导致CN进程内存需求突增超出限制。"
+      },
+      {
+        "phase": "resolution",
+        "description": "重启崩溃的CN节点，并采取优化措施防止复发。",
+        "actions_taken": [
+          "使用cm_ctl start -n cn_5002 重启故障CN节点。",
+          "监控重启后CN节点内存使用情况，确认恢复正常。",
+          "与应用团队沟通，优化引发内存激增的查询，例如增加索引避免全表扫描和哈希连接，或分批处理数据。",
+          "评估并适当调整CN节点的max_process_memory参数（需综合考虑物理内存和其他进程需求）。",
+          "考虑启用资源管理（resource pool）对复杂查询进行并发度和内存限制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

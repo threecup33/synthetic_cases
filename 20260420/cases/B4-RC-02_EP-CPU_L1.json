@@ -1,0 +1,123 @@
+{
+  "case_id": "B4-RC-02_EP-CPU_L1",
+  "rc_node": {
+    "id": "B4-RC-02",
+    "canonical_name": "大量慢查询长期占用线程"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-02",
+        "type": "RC",
+        "canonical_name": "大量慢查询长期占用线程",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-02",
+        "to": "OB-015",
+        "mechanism": "多个复杂查询（如多表关联、大表聚合）执行时间过长，每个查询占用一个工作线程且不释放，导致活跃线程数迅速达到线程池配置的最大值，新连接请求无法获取线程资源。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-016",
+        "mechanism": "活跃线程数达到上限后，所有线程都在并发执行计算密集型慢查询（如全表扫描、排序、哈希连接），持续消耗CPU资源，导致系统CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "慢查询耗尽线程池导致CPU持续高负载",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "16, 256",
+        "max_connections": "1000",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示某CN节点的CPU使用率持续超过95%，持续时间超过15分钟。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录问题CN节点，首先检查系统负载和进程状态，然后连接数据库检查活跃会话和线程池状态。",
+        "commands_run": [
+          "top -c -u gaussdba",
+          "gsql -p 25308 -d postgres -c \"SELECT pid, application_name, state, query_start, query FROM dbe_perf.session_stat WHERE state != 'idle';\"",
+          "gsql -p 25308 -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status;\"",
+          "gsql -p 25308 -d postgres -c \"SELECT count(*) as active_threads FROM dbe_perf.thread_wait_status WHERE tid != 0;\"",
+          "gsql -p 25308 -d postgres -c \"SHOW thread_pool_attr;\""
+        ],
+        "findings": "1. top命令显示多个gaussdb进程CPU占用率高。2. 查询dbe_perf.session_stat发现大量状态为'active'的会话，执行时间均超过5分钟，查询内容多为涉及大表的复杂关联和聚合。3. 查询dbe_perf.thread_wait_status显示活跃线程数（active_threads）为256，与参数thread_pool_attr中配置的最大工作线程数一致。4. 线程池队列中无等待线程，说明所有线程均已被占用。",
+        "observed_obs": [
+          "OB-015",
+          "OB-016",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-02",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01（大量并发全表扫描）：检查执行计划，部分慢查询确实使用了全表扫描，但这是线程被占用的结果而非CPU高的直接原因。C1-RC-02（高并发短查询CPU争抢）：观察到的查询均为长查询，不符合短查询特征。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "通过分析慢查询和线程池状态，确认根因是大量执行时间过长的慢查询占满了所有工作线程，导致线程池无空闲资源，这些被占用的线程持续进行高CPU消耗的计算，推高了整体CPU使用率。",
+        "confirmed_rc": "B4-RC-02",
+        "evidence": "1. 活跃线程数达到配置上限（256）。2. 所有活跃线程对应的会话状态均为'active'，且查询执行时间均超过5分钟，属于慢查询。3. 这些慢查询的SQL文本显示涉及多张大表的全表扫描和哈希连接，是CPU密集型操作。4. 线程池队列为空，证明新请求已无法获取线程。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施终止部分慢查询以释放线程，并长期优化问题SQL。",
+        "actions_taken": [
+          "使用gsql连接数据库，通过`SELECT pg_terminate_backend(pid) FROM dbe_perf.session_stat WHERE state = 'active' AND query_start < now() - interval '5 min';`终止部分长时间运行的慢查询，立即释放线程。",
+          "观察CPU使用率和活跃线程数下降，系统恢复响应。",
+          "收集问题SQL，分析执行计划，为相关表添加缺失的索引。",
+          "考虑调整`thread_pool_attr`参数以增加工作线程数，并设置`statement_timeout`参数防止查询无限期运行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

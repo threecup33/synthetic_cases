@@ -1,0 +1,225 @@
+{
+  "case_id": "B4-RC-02_EP-CLU_L4",
+  "rc_node": {
+    "id": "B4-RC-02",
+    "canonical_name": "大量慢查询长期占用线程"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-02",
+        "type": "RC",
+        "canonical_name": "大量慢查询长期占用线程",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-01",
+        "type": "RC",
+        "canonical_name": "缺少必要索引",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-042",
+        "type": "OB",
+        "canonical_name": "客户端连接全部被拒绝",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-01",
+        "to": "OB-001",
+        "mechanism": "由于缺少必要的索引，优化器无法生成高效的索引扫描计划，只能选择全表扫描来执行查询。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要顺序读取大量数据页，导致单个查询的I/O和CPU消耗剧增，响应时间显著变长。"
+      },
+      {
+        "from": "OB-004",
+        "to": "B4-RC-02",
+        "mechanism": "响应时间异常升高的查询变成了慢查询，这些慢查询执行时间远超预期，长时间占用分配给它们的线程资源。"
+      },
+      {
+        "from": "B4-RC-02",
+        "to": "OB-015",
+        "mechanism": "大量线程被慢查询长期占用，无法释放回线程池，导致活跃线程数迅速达到线程池配置的最大值（thread_pool_size）。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当所有活跃线程都被占用后，新到达的客户端连接请求无法立即分配到线程，只能在队列中等待，形成积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-042",
+        "mechanism": "线程池队列积压到一定程度，连接管理器（CM）或数据库本身为了保护系统，开始拒绝新的客户端连接请求。"
+      },
+      {
+        "from": "OB-042",
+        "to": "OB-041",
+        "mechanism": "所有客户端连接都被拒绝，业务应用完全无法访问数据库，从业务视角看，集群服务已不可用。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "部分全表扫描的查询在执行过程中，由于资源争抢或数据量过大，长时间处于‘running’状态，但没有任何进展。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-014",
+        "OB-015"
+      ],
+      "refutation_evidence": "DBA通过gsql连接数据库后，查询参数 `show thread_pool_size;` 显示值为256。同时检查系统规格，该CN节点为32核CPU，根据GaussDB最佳实践，此配置是充足的。历史监控显示，在业务高峰期的过去一周内，活跃线程数从未超过180，远低于上限，排除了静态配置不足的可能性。"
+    },
+    {
+      "wrong_rc_id": "B4-RC-03",
+      "wrong_rc_name": "长事务持有线程不释放",
+      "supporting_obs": [
+        "OB-005",
+        "OB-015"
+      ],
+      "refutation_evidence": "DBA查询 `pg_stat_activity` 视图，使用 `state='idle in transaction'` 过滤，未发现任何长时间处于空闲状态的事务。同时，检查 `dbe_perf.wait_events` 视图，未观察到大量事务因等待锁而挂起。大部分长时间运行的会话状态为 `active`，且对应的查询正在执行，并非单纯持锁不释放的事务。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式集群因慢查询耗尽线程池导致服务不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "256",
+        "max_connections": "5000",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发严重告警，显示业务应用大量连接数据库失败，错误信息为'Connection refused'。集群状态看板显示，多个业务模块的可用性跌至0%。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过集群管理工具cm_ctl检查集群整体状态。发现所有DN节点状态正常，但其中一个CN节点的连接数异常。通过gsql尝试直连该CN，发现连接缓慢且偶尔失败。成功连接后，立即检查当前活动会话和线程池状态。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h <cn_ip> -p <port> -d postgres -U sysdba -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -h <cn_ip> -p <port> -d postgres -U sysdba -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE thread_name LIKE 'Worker%' AND status='busy';\"",
+          "gsql -h <cn_ip> -p <port> -d postgres -U sysdba -c \"show thread_pool_size;\""
+        ],
+        "findings": "1. cm_ctl显示集群所有节点在线。2. 活跃会话数高达255，接近thread_pool_size(256)。3. 所有工作线程状态均为'busy'。4. 线程池配置为256，符合预期。初步怀疑线程池资源耗尽。",
+        "observed_obs": [
+          "OB-015",
+          "OB-014"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01 (配置检查正常)",
+          "B4-RC-03 (未发现空闲长事务)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "排除配置和长事务问题后，聚焦于正在执行的SQL。分析占用线程的活跃会话，发现大量会话执行时间超过5分钟，且执行的是同一个报表查询的变体。进一步分析这些查询的执行计划。",
+        "commands_run": [
+          "gsql -h <cn_ip> -p <port> -d postgres -U sysdba -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state='active' ORDER BY query_start LIMIT 10;\"",
+          "gsql -h <cn_ip> -p <port> -d mydb -U appuser -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM sales_fact WHERE sale_date > '2023-01-01' AND region_id = ?;\" -- 替换为实际观察到的慢SQL"
+        ],
+        "findings": "1. 排名前10的活跃会话都在执行对`sales_fact`大表的查询，执行时间均超过300秒。2. 对其中一个查询执行EXPLAIN ANALYZE，发现其执行计划为全表扫描（Seq Scan），预计行数与实际行数相差巨大（上亿行），且没有使用`region_id`上的索引。3. 检查表结构，确认`region_id`字段有索引，但优化器未选择。",
+        "observed_obs": [
+          "OB-005",
+          "OB-001",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析优化器行为。检查`sales_fact`表的统计信息，发现由于该表近期有大量数据批量导入，但未及时更新统计信息，导致优化器对数据分布判断严重失真，低估了`region_id=特定值`的行数，从而错误地选择了全表扫描而非索引扫描。大量并发执行的此类慢查询迅速耗尽了CN节点的线程池资源。",
+        "confirmed_rc": "B4-RC-02",
+        "evidence": "1. 查询 `SELECT last_analyze, n_mod_since_analyze FROM pg_stat_all_tables WHERE relname = 'sales_fact';` 显示`last_analyze`是3天前，而`n_mod_since_analyze`高达数千万，表明统计信息严重过期。2. 结合执行计划分析，确认是统计信息滞后导致索引未被使用，产生全表扫描，进而生成大量慢查询。这些慢查询长期占用工作线程，是导致线程池耗尽和集群服务不可用的直接根因。根本的索引缺失问题（B1-RC-01）是诱发慢查询的深层原因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施恢复服务，并进行根本性修复。",
+        "actions_taken": [
+          "1. 紧急操作：通过`cm_ctl`对该CN节点执行主备切换，将流量切至备CN，快速恢复业务。",
+          "2. 在问题CN上，终止部分最耗时的慢查询会话以释放线程：`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%sales_fact%' AND state='active' AND duration > INTERVAL '300 sec' LIMIT 50;`",
+          "3. 根本修复：在业务低峰期，对`sales_fact`表执行`ANALYZE`以更新统计信息。",
+          "4. 优化：考虑为`sales_fact`表创建更合适的复合索引，并评估调整`autovacuum_analyze_scale_factor`参数以更频繁地更新大表的统计信息。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

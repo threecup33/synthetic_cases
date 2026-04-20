@@ -1,0 +1,121 @@
+{
+  "case_id": "E2-RC-05_EP-DSK_L1",
+  "rc_node": {
+    "id": "E2-RC-05",
+    "canonical_name": "WAL归档失败致备份不完整"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-05",
+        "type": "RC",
+        "canonical_name": "WAL归档失败致备份不完整",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-05",
+        "to": "OB-037",
+        "mechanism": "由于归档命令配置错误（目标路径权限不足），导致WAL日志无法被成功归档，pg_wal目录下的WAL文件持续累积，无法被清理。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-024",
+        "mechanism": "归档失败导致pg_wal目录中的WAL日志文件无法被移除，随着数据库持续运行，WAL日志不断生成并堆积在pg_wal目录，最终占满数据盘空间，触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "归档配置错误导致WAL堆积与磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/archivedir/%f",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）的数据盘使用率达到95%，超过预设的90%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查磁盘空间占用情况，发现pg_wal目录异常巨大。随后检查数据库运行状态和WAL归档情况。",
+        "commands_run": [
+          "df -h /data",
+          "du -sh /data/openGauss/data/pg_wal",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_archiver;\"",
+          "tail -100 /data/openGauss/data/pg_log/postgresql-*.log | grep -i archive"
+        ],
+        "findings": "1. 数据盘使用率95%，其中pg_wal目录占用超过200GB。2. pg_stat_archiver视图显示last_failed_time为最近时间，last_failed_wal文件非空，且failed_count持续增长。3. 数据库日志中频繁出现类似 'archive command failed with exit code 1' 的错误信息。",
+        "observed_obs": [
+          "OB-025",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01 (备份目标路径磁盘空间不足)：检查备份目标路径/backup/archivedir，其剩余空间充足，超过1TB，因此排除此原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步检查归档命令的执行环境和配置。",
+        "confirmed_rc": "E2-RC-05",
+        "evidence": "1. 手动执行归档命令测试：`cp /data/openGauss/data/pg_wal/0000000100000001000000AA /backup/archivedir/`，返回 'Permission denied' 错误。2. 检查/backup/archivedir目录权限，发现属主为root，而数据库进程（omm用户）无写入权限。3. 确认postgresql.conf中archive_command配置为 'cp %p /backup/archivedir/%f'，该命令因权限问题长期失败，导致WAL无法归档和清理。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复归档目录权限，并手动清理积压的WAL日志（在确认备库同步正常后）。",
+        "actions_taken": [
+          "临时将/backup/archivedir目录权限改为omm用户可写：`chown omm:dbgrp /backup/archivedir`。",
+          "重启数据库归档进程（或发送SIGHUP信号）使配置生效：`gs_ctl reload -D /data/openGauss/data`。",
+          "观察pg_stat_archiver，确认last_archived_wal开始推进，failed_count不再增长。",
+          "在业务低峰期，使用`pg_archivecleanup`工具清理早于当前备库应用位置的WAL日志，释放磁盘空间。",
+          "将归档命令修改为更健壮的格式，例如使用`test`命令检查权限，并配置详细的错误日志。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

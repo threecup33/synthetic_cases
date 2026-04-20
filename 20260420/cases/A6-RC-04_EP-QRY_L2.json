@@ -1,0 +1,136 @@
+{
+  "case_id": "A6-RC-04_EP-QRY_L2",
+  "rc_node": {
+    "id": "A6-RC-04",
+    "canonical_name": "进程等待I/O响应无超时机制"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-04",
+        "type": "RC",
+        "canonical_name": "进程等待I/O响应无超时机制",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-047",
+        "type": "OB",
+        "canonical_name": "strace显示进程卡在系统调用",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-04",
+        "to": "OB-047",
+        "mechanism": "数据库后端进程在执行查询时，需要从存储读取数据页。由于存储设备（如SAN/NAS）出现暂时性I/O延迟或故障，进程在发起`read()`或`pread()`系统调用后，内核等待底层存储驱动响应。由于该I/O操作没有设置超时机制，进程被无限期阻塞在系统调用中，无法返回用户态。使用strace工具可以观察到进程长时间停留在`pread64`或`read`系统调用状态。"
+      },
+      {
+        "from": "OB-047",
+        "to": "OB-005",
+        "mechanism": "进程卡在等待I/O响应的系统调用中，导致该进程无法继续执行查询逻辑，也无法响应客户端。在`pg_stat_activity`视图中，该会话的`state`显示为`active`，但`wait_event`可能为空或显示为`IO`（取决于版本），且查询执行时间持续增长，但没有任何进展。其他依赖该进程释放锁或资源的会话也可能被阻塞。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "大量前端应用发起的查询请求，其对应的后端进程因等待I/O而长时间无进展，无法返回结果。应用连接池中的连接被这些挂起的查询占用，新的查询请求要么排队等待，要么因连接池耗尽而失败。从应用视角看，所有涉及该慢存储上数据的查询响应时间都异常升高，甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "存储I/O无响应致数据库查询大面积Hang",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个核心业务接口响应时间从毫秒级飙升至数十秒，大量请求超时。监控大盘显示数据库平均查询响应时间（RT）曲线出现陡峭上升。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，使用gsql检查当前活动会话。发现大量会话状态为`active`，但已运行很长时间且没有变化。检查系统资源，CPU和内存使用率正常，但磁盘I/O监控显示某块数据盘的`await`指标异常高。初步怀疑是锁竞争或慢查询导致。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, wait_event_type, wait_event, query FROM pg_stat_activity WHERE state = 'active' AND backend_type = 'client backend' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT locktype, relation::regclass, mode, granted, pid FROM pg_locks l JOIN pg_stat_activity a ON l.pid = a.pid WHERE a.state = 'active';\"",
+          "top -b -n 1 | head -20",
+          "iostat -x 1 5"
+        ],
+        "findings": "`pg_stat_activity`显示超过50个会话的`state`为`active`，`wait_event`多为空或`DataFileRead`，查询已运行数分钟至数十分钟。`pg_locks`未发现大量锁等待。`top`显示CPU idle较高。`iostat`显示`/dev/sdb`（数据盘）的`await`持续在5000ms以上，但`%util`并不高，疑似存储端问题。",
+        "observed_obs": [
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01（等待行锁）: pg_locks查询未发现大量未授予的行锁。",
+          "B3-RC-01（长事务持锁）: 未发现持有AccessExclusiveLock的长时间未提交事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "排除锁问题后，DBA将焦点转向I/O。选取一个长时间`active`且`wait_event`为`DataFileRead`的进程PID（例如12345），使用strace进行跟踪，发现进程卡在特定的系统调用上。同时，联系存储团队检查对应LUN的状态。",
+        "commands_run": [
+          "strace -p 12345 -T -tt -o /tmp/strace_12345.log",
+          "cat /tmp/strace_12345.log | tail -20",
+          "gsql -d postgres -c \"SELECT pg_relation_filepath('schema_name.table_name');\" # 根据挂起查询涉及的表定位文件",
+          "存储团队检查命令：检查对应存储阵列LUN的路径状态和延迟"
+        ],
+        "confirmed_rc": "A6-RC-04",
+        "evidence": "1. `strace`日志显示进程12345反复且长时间地执行`pread64(文件描述符, 缓冲区, 8192, 偏移量) = ?`，并且没有返回（即没有等号后的返回值），表明进程在`pread64`系统调用中被阻塞。2. 存储团队反馈，承载该数据文件的存储LUN因后端控制器固件bug导致部分I/O路径无响应，但未触发路径故障切换。3. 数据库进程在发起该I/O请求后，由于内核/驱动层对此类存储I/O没有设置超时或超时时间极长，导致进程无限期等待，形成Hang。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时恢复业务并根治问题。",
+        "actions_taken": [
+          "1. 【临时恢复】与业务方确认后，使用`SELECT pg_terminate_backend(pid);`强制终止所有卡在I/O上的后端进程。操作后，应用响应时间恢复正常。",
+          "2. 【存储修复】协调存储团队对故障存储控制器进行固件升级并重启，修复I/O路径无响应的bug。",
+          "3. 【预防措施】评估并调整操作系统层面的存储多路径超时参数（如`device-mapper-multipath`的`no_path_retry`和`polling_interval`），配置更积极的故障切换策略。在数据库层面，考虑对非关键查询设置`statement_timeout`，避免单个查询耗尽连接资源。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

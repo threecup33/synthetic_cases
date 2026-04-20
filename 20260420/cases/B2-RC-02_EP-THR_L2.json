@@ -1,0 +1,133 @@
+{
+  "case_id": "B2-RC-02_EP-THR_L2",
+  "rc_node": {
+    "id": "B2-RC-02",
+    "canonical_name": "存储子系统被并发任务挤占致I/O排队"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-02",
+        "type": "RC",
+        "canonical_name": "存储子系统被并发任务挤占致I/O排队",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-02",
+        "to": "OB-028",
+        "mechanism": "多个并发任务（如批量数据导入、全表扫描查询）同时向存储系统发起大量I/O请求，超出后端磁盘阵列的处理能力，导致I/O请求在存储队列中排队等待，表现为操作系统监控中磁盘await指标持续处于高位。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-004",
+        "mechanism": "高I/O等待时间直接导致所有依赖磁盘读写的数据库操作（如数据页读取、WAL写入、临时文件读写）的执行时间显著增加，进而使得应用端感知的查询响应时间（RT）异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-014",
+        "mechanism": "查询响应时间变慢，导致每个查询占用数据库工作线程（worker thread）的时间变长。当新的连接请求持续到达时，由于活跃线程数已达到配置上限（max_connections或线程池大小），新请求无法立即获得工作线程，只能在队列中等待，形成线程池队列积压。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "批量数据导入引发存储I/O瓶颈，导致查询排队与线程池积压",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示，数据库主节点连接池队列积压，大量应用连接请求超时或被拒绝。通过gsql连接数据库执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查数据库内部活动状态和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, state, query FROM dbe_perf.session_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_status = 'waiting' ORDER BY count DESC LIMIT 10;\"",
+          "top -b -n 1 | head -20",
+          "iostat -x 1 5"
+        ],
+        "findings": "1. pg_stat_activity显示大量连接状态为‘active’，但查询内容各异，无明显锁等待事件（如wait_event不集中）。2. 操作系统层面，CPU使用率约60%，未饱和。但iostat显示数据盘（/dev/sdb）的await指标持续在200ms以上，util接近100%。3. 通过gsql执行一个简单COUNT(*)查询，耗时从平时的毫秒级变为数秒。",
+        "observed_obs": [
+          "OB-004",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01: 检查pg_locks和pg_stat_activity，未发现大量行锁等待或典型的锁阻塞链。",
+          "B4-RC-02: 虽然存在慢查询，但根本原因是I/O慢，而非查询本身复杂。且线程池积压是结果，不是初始原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入分析高I/O等待的源头。",
+        "confirmed_rc": "B2-RC-02",
+        "evidence": "1. 使用`iotop`命令发现，除了数据库进程（gaussdb），还有多个`gs_dump`进程和业务应用的数据批处理脚本进程正在高频率读写数据库所在磁盘。2. 查询`dbe_perf.session_stat_activity`，确认存在多个长时间运行的、涉及大表全表扫描的报表查询和两个使用`COPY FROM`命令进行大数据量导入的会话。3. 结合业务确认，当前时段正是定时的数据批处理窗口，多个任务并发执行，挤占了共享存储的I/O带宽。存储监控显示阵列前端端口带宽利用率已达95%。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调业务，错峰执行高I/O负载任务，并优化相关查询。",
+        "actions_taken": [
+          "1. 立即与业务方沟通，暂停非紧急的批量数据导入任务（gs_dump和COPY FROM）。",
+          "2. 对仍在运行的报表查询，建议业务方增加时间过滤条件，避免全表扫描。",
+          "3. 规划将高I/O负载的批处理任务调整至业务低峰期执行。",
+          "4. 监控存储阵列性能，评估是否需要升级或优化存储配置。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

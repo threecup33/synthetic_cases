@@ -1,0 +1,124 @@
+{
+  "case_id": "C4-RC-02_EP-DIO_L1",
+  "rc_node": {
+    "id": "C4-RC-02",
+    "canonical_name": "checkpoint期间full_page_writes致I/O突发"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C4-RC-02",
+        "type": "RC",
+        "canonical_name": "checkpoint期间full_page_writes致I/O突发",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-021",
+        "type": "OB",
+        "canonical_name": "checkpoint频率异常高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-02",
+        "to": "OB-021",
+        "mechanism": "由于full_page_writes参数开启，checkpoint期间需要将每个脏页的完整映像写入WAL日志，导致WAL日志量激增，checkpoint进程需要刷写大量脏页到磁盘，从而显著增加了checkpoint的I/O负载和持续时间，表现为checkpoint频率异常高。"
+      },
+      {
+        "from": "OB-021",
+        "to": "OB-028",
+        "mechanism": "频繁且高强度的checkpoint操作与业务查询的I/O请求在存储设备上形成激烈争抢，导致磁盘队列深度增加，平均I/O等待时间（await）持续处于高位，系统整体I/O延迟升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主库checkpoint期间因full_page_writes导致磁盘I/O突发性饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "full_page_writes": "on",
+        "checkpoint_timeout": "5min",
+        "max_wal_size": "16GB",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘I/O等待率（await）持续超过50ms的告警，持续时间超过10分钟。同时，业务反馈部分查询响应时间出现周期性抖动。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库节点，使用iostat命令确认磁盘await指标持续在60-80ms高位，%util接近100%。通过gsql连接数据库，查询当前活跃会话和后台进程状态。",
+        "commands_run": [
+          "iostat -x 1",
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, query FROM pg_stat_activity WHERE state != 'idle' ORDER BY backend_start DESC;\"",
+          "gsql -d postgres -c \"SELECT checkpoints_timed, checkpoints_req, checkpoint_write_time, checkpoint_sync_time, buffers_checkpoint, maxwritten_clean FROM dbe_perf.stat_bgwriter;\""
+        ],
+        "findings": "1. iostat显示磁盘await持续高位，写请求队列深度（avgqu-sz）周期性飙升。2. pg_stat_activity显示大量查询处于‘active’状态，但无明显锁等待。3. dbe_perf.stat_bgwriter显示近期checkpoints_req（请求的检查点）数量显著增加，checkpoint_write_time和buffers_checkpoint值很高。",
+        "observed_obs": [
+          "OB-021",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "C4-RC-03",
+          "C4-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01（随机读负载突增）：检查pg_stat_statements未发现新的或突增的全表扫描查询，且iostat显示写负载（wkB/s）是主要压力来源，而非读负载。",
+          "C4-RC-03（shared_buffers过小）：shared_buffers配置为32GB，对于当前业务负载评估是充足的，且未观察到cache命中率有异常下降。",
+          "C4-RC-05（存储硬件性能退化）：检查存储阵列监控，未发现硬件告警，且历史性能基线对比显示，仅在特定时间段（与checkpoint周期吻合）出现性能瓶颈，非持续退化。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "结合checkpoint频率高和I/O写负载突增的现象，怀疑与checkpoint机制本身有关。进一步检查WAL日志生成速率和数据库关键参数。",
+        "confirmed_rc": "C4-RC-02",
+        "evidence": "1. 查询当前参数：`gsql -d postgres -c 'SHOW full_page_writes;'` 结果为 `on`。2. 分析WAL日志生成：在checkpoint周期内，通过对比`pg_current_wal_lsn()`发现WAL日志段切换异常频繁。3. 综合证据：在`full_page_writes=on`的情况下，数据库在checkpoint后第一次修改某个数据页时，需要将整个页（8KB）写入WAL，而不是仅写入修改的元组。当前业务存在大量分散的数据页更新，导致checkpoint后产生海量的全页写WAL记录。这些WAL记录以及checkpoint自身刷脏页的操作，共同引发了周期性的、高强度的磁盘写I/O突发，直接导致磁盘I/O等待率（OB-028）飙升。checkpoint因需要处理大量数据而变慢、变频繁（OB-021），是这一因果链中的关键中间现象。"
+      },
+      {
+        "phase": "resolution",
+        "description": "权衡数据安全与I/O性能后，采取优化措施。",
+        "actions_taken": [
+          "评估业务连续性要求后，在业务低峰期通过gsql执行：`ALTER SYSTEM SET checkpoint_timeout = '10min';` 以降低checkpoint频率，分散I/O压力。",
+          "评估存储可靠性（如是否使用带掉电保护缓存的RAID卡或全闪存阵列）后，在充分测试和评估风险的前提下，考虑在另一个维护窗口将`full_page_writes`设置为`off`。命令：`ALTER SYSTEM SET full_page_writes = off;` （注：此操作需重启生效，且仅在确保存储能防止部分页写入（torn page）风险时才可进行）。",
+          "增加`max_wal_size`至`32GB`，为WAL日志提供更多空间，减少因WAL空间不足而触发紧急checkpoint的可能。",
+          "重启数据库实例使部分参数生效，并持续监控磁盘I/O await指标。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

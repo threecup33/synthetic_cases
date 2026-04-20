@@ -1,0 +1,120 @@
+{
+  "case_id": "E1-RC-05_EP-DSK_L1",
+  "rc_node": {
+    "id": "E1-RC-05",
+    "canonical_name": "逻辑复制冲突未处理阻塞回放"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-05",
+        "type": "RC",
+        "canonical_name": "逻辑复制冲突未处理阻塞回放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-038",
+        "type": "OB",
+        "canonical_name": "逻辑复制槽积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-05",
+        "to": "OB-038",
+        "mechanism": "备库在应用逻辑复制流时，遇到主库已删除但备库仍尝试插入的唯一键冲突，导致回放进程暂停。由于冲突未被自动处理或手动解决，WAL日志在备库无法被消费，逻辑复制槽中的LSN位置停滞不前，发送端持续保留并发送WAL，造成逻辑复制槽内WAL日志持续积压。"
+      },
+      {
+        "from": "OB-038",
+        "to": "OB-024",
+        "mechanism": "逻辑复制槽积压导致主库的pg_replslot目录下，对应此复制槽的WAL段文件无法被清理。这些WAL文件持续占用磁盘空间，随着主库业务持续产生新的WAL，积压的WAL文件越来越多，最终导致存放数据目录的磁盘分区使用率超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "逻辑复制冲突致WAL积压，触发主库磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "logical",
+        "max_replication_slots": "10",
+        "max_wal_size": "64GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主库（Primary）节点数据目录所在磁盘分区使用率达到95%，超过90%的告警阈值。告警信息显示磁盘空间在过去2小时内快速增长。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主库节点，首先检查数据目录下各子目录大小，发现`pg_replslot`目录异常巨大，占用了超过50GB空间。使用`du`命令确认。接着检查复制状态，使用gsql连接数据库，查询逻辑复制槽状态。",
+        "commands_run": [
+          "du -sh /gaussdb/data/db1/pg_replslot/",
+          "gsql -d postgres -c \"SELECT slot_name, plugin, slot_type, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;\"",
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, write_lag, flush_lag, replay_lag FROM pg_stat_replication;\""
+        ],
+        "findings": "发现一个名为`sub_app_order`的逻辑复制槽，其`restart_lsn`与`confirmed_flush_lsn`差距巨大，超过50GB WAL空间。`pg_stat_replication`视图中对应此槽的WAL发送进程状态为`streaming`，但备库回放进程似乎无进展。登录备库检查回放状态，发现存在逻辑复制worker，但状态异常。",
+        "observed_obs": [
+          "OB-038"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-05",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-05（日志文件无限增长）：检查`pg_log`目录大小正常，排除。",
+          "E1-RC-03（大事务致WAL日志量突增）：查询`pg_current_xlog_location`与复制槽`restart_lsn`的差距，发现主库当前WAL位置已远超`restart_lsn`，说明不是当前事务导致，而是历史WAL无法清理。且业务反馈近期无超大事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "在备库上查询逻辑复制应用错误日志和冲突情况。",
+        "confirmed_rc": "E1-RC-05",
+        "evidence": "在备库的`pg_log`目录下，发现逻辑复制worker的日志文件中持续报错：\"ERROR: duplicate key value violates unique constraint \\\"uk_order_id\\\"\"。确认是应用端在备库手动插入了一条订单数据，而主库随后又通过逻辑复制流发送了同一条记录的插入操作，导致唯一键冲突，逻辑复制回放被阻塞。查询`pg_replication_origin_status`显示该订阅的远程LSN长时间未推进。"
+      },
+      {
+        "phase": "resolution",
+        "description": "解决逻辑复制冲突，恢复回放，清理积压WAL。",
+        "actions_taken": [
+          "在备库上，使用gsql连接到订阅数据库，执行`SELECT * FROM pg_replication_origin_status;`确认冲突位置。",
+          "根据错误信息，在备库上手动删除或修改引起冲突的那条数据（需根据业务逻辑决定）。",
+          "在备库上，使用`ALTER SUBSCRIPTION sub_app_order DISABLE;`和`ALTER SUBSCRIPTION sub_app_order ENABLE;`重启订阅，或调用系统函数`pg_replication_origin_advance`推进原点LSN（需谨慎）。",
+          "冲突解决后，观察到备库逻辑复制worker恢复运行，主库`pg_replslot`目录下的旧WAL段文件被自动清理，磁盘使用率下降。",
+          "建立规范，避免在逻辑复制的目标端直接修改冲突数据，或配置逻辑复制的冲突解决规则。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

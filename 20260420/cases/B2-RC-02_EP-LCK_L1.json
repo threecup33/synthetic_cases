@@ -1,0 +1,120 @@
+{
+  "case_id": "B2-RC-02_EP-LCK_L1",
+  "rc_node": {
+    "id": "B2-RC-02",
+    "canonical_name": "存储子系统被并发任务挤占致I/O排队"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-02",
+        "type": "RC",
+        "canonical_name": "存储子系统被并发任务挤占致I/O排队",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-02",
+        "to": "OB-028",
+        "mechanism": "业务高峰时段，多个并发批量数据导入任务（INSERT INTO ... SELECT）和例行备份任务（gs_basebackup）同时执行，它们都需要大量读写磁盘，导致存储设备的I/O队列深度（queue depth）饱和，磁盘平均等待时间（await）从正常的几毫秒飙升至数百毫秒甚至秒级。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-011",
+        "mechanism": "由于磁盘I/O响应时间极长，事务中获取行锁（SELECT ... FOR UPDATE）和更新数据（UPDATE）的步骤变得异常缓慢。这导致多个并发事务持有锁的时间远超预期，锁等待时间（lock_timeout）被触发前，事务间形成了循环等待依赖。例如，事务A等待事务B释放锁，事务B等待事务C释放锁，而事务C又在等待事务A释放锁。这种循环等待因I/O延迟而被长时间维持，最终被GaussDB的死锁检测器（deadlock detector）发现并记录到日志中。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "批量任务并发导致存储I/O瓶颈，进而引发应用死锁告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用侧告警，多个业务模块报告数据库操作超时并伴随死锁错误。检查主库（Primary）的pg_log日志，发现近期频繁出现`deadlock detected`日志条目，涉及多个业务表。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "初步怀疑是应用逻辑或长事务导致的锁竞争。首先通过gsql连接数据库，查询当前活跃事务和锁等待情况。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT pid, usename, application_name, state, query_start, query FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT w.query as waiting_query, w.pid as waiting_pid, w.usename as waiting_user, l.query as blocking_query, l.pid as blocking_pid, l.usename as blocking_user, l.mode as held_lock_mode FROM pg_stat_activity w JOIN pg_locks l1 ON w.pid = l1.pid AND NOT l1.granted JOIN pg_locks l2 ON l1.relation = l2.relation AND l2.granted JOIN pg_stat_activity l ON l2.pid = l.pid WHERE w.pid <> l.pid;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_event like '%IO%' OR wait_event like '%DataFile%';\""
+        ],
+        "findings": "发现确实存在多个锁等待链，但阻塞方（blocking_pid）的查询状态多为`active`，且执行的是一些数据导入的INSERT语句，并非传统意义上的“长事务”或DDL。同时注意到`wait_events`视图中，大量会话在等待`DataFileRead`和`DataFileWrite`事件。",
+        "observed_obs": [
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01：阻塞查询主要是数据导入，并未发现明显的行锁冲突（如FOR UPDATE长时间不提交）。",
+          "B3-RC-01：未发现长时间未提交的、持有锁的事务。所有活跃事务的query_start时间都在近期。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "锁等待的源头会话都在执行I/O密集型操作。怀疑底层存储存在瓶颈。登录数据库服务器，使用操作系统命令检查磁盘I/O状态。同时检查数据库后台任务。",
+        "confirmed_rc": "B2-RC-02",
+        "evidence": "1. 执行 `iostat -x 1` 发现数据库数据盘（例如 `/dev/sdb`）的 `%util` 持续接近100%，`await` 指标高达500ms以上（正常应低于20ms）。2. 通过 `gsql -c \"SELECT datname, pid, usename, application_name, state, query FROM pg_stat_activity WHERE application_name LIKE '%gs_basebackup%' OR query LIKE '%INSERT INTO%SELECT%';\"` 确认，同时存在一个 `gs_basebackup` 物理备份进程和至少3个并发的大批量 `INSERT INTO ... SELECT` 数据迁移任务。3. 这些任务均在同一存储卷上运行，其并发的高吞吐量I/O请求压垮了存储的处理能力，导致所有I/O操作（包括锁操作所需的数据页读写）严重延迟，从而戏剧性地增加了死锁发生的概率和频率。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调业务与运维窗口，错开高I/O负载任务。",
+        "actions_taken": [
+          "立即与业务方沟通，暂停非紧急的批量数据导入任务。",
+          "检查并调整备份策略，将 `gs_basebackup` 的执行时间安排在业务低峰期。",
+          "在数据库层面，为关键批量任务设置资源队列（如果版本支持）或使用 `gs_cgroup` 进行I/O优先级控制，限制其最大I/O带宽。",
+          "建议基础设施团队评估存储性能，考虑升级或使用更高性能的存储设备。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

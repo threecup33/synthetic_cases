@@ -1,0 +1,190 @@
+{
+  "case_id": "C5-RC-02_EP-QRY_L3",
+  "rc_node": {
+    "id": "C5-RC-02",
+    "canonical_name": "主备同步数据量突增"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-02",
+        "type": "RC",
+        "canonical_name": "主备同步数据量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-02",
+        "to": "OB-032",
+        "mechanism": "主库执行大批量数据更新操作（如UPDATE/DELETE），产生大量WAL日志，主备同步进程（WAL sender）需要将大量WAL数据通过网络发送给备库，导致主备间网络带宽占用率急剧上升。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络带宽持续接近饱和，导致网络设备（交换机/网卡）缓冲区溢出，进而引发数据包丢失，表现为丢包率上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-034",
+        "mechanism": "网络丢包导致WAL数据传输失败或延迟，备库WAL接收器（WAL receiver）需要等待重传，使得备库回放位置（replay_lsn）持续落后于主库发送位置（sent_lsn），复制延迟不断增大。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-018",
+        "mechanism": "主库上开启了`synchronous_commit = on`或设置了`synchronous_standby_names`，部分关键业务查询需要等待备库同步确认。由于复制延迟，这些查询在`pg_stat_activity`中长时间保持‘active’状态，等待`SyncRep`。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-004",
+        "mechanism": "大量活跃查询因等待备库同步确认而被阻塞，无法快速返回结果，导致应用端感知到的整体查询响应时间异常升高，甚至触发应用超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-01",
+      "wrong_rc_name": "大量数据复制/迁移占用带宽",
+      "supporting_obs": [
+        "OB-032"
+      ],
+      "refutation_evidence": "通过检查`pg_stat_activity`和系统进程，未发现`gs_dump`、`gs_basebackup`或`COPY TO`等数据复制/迁移任务在运行。同时，查询`dbe_perf.session_stat_activity`，其`application_name`字段未显示备份或迁移工具标识。网络监控也显示高带宽流量主要发生在主备数据库节点之间，而非数据库节点与外部备份服务器之间，因此排除了数据复制/迁移任务导致带宽占用的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "主备同步流量激增导致业务查询响应延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_commit": "on",
+        "synchronous_standby_names": "*",
+        "wal_sender_timeout": "60s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用监控告警，显示核心交易系统的多个查询接口响应时间（P99）从平时的50ms飙升至5秒以上，部分请求超时。用户开始投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查当前活动会话和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, query, wait_event_type, wait_event FROM dbe_perf.session_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.global_network_io_status;\"",
+          "top -n 1 -b | head -20"
+        ],
+        "findings": "发现大量业务查询会话状态为‘active’，等待事件类型为‘SyncRep’。系统CPU和内存使用率正常。初步怀疑是复制延迟导致同步提交被卡住。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01",
+          "C5-RC-02",
+          "E1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-01 — 检查后未发现备份或数据迁移任务运行。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA进一步检查主备复制状态和网络状况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -h standby_ip -c \"SELECT pid, state, receive_lsn, replay_lsn FROM pg_stat_get_wal_receiver();\"",
+          "ssh db_primary \"sar -n DEV 1 5\"",
+          "ssh db_standby \"sar -n DEV 1 5\""
+        ],
+        "findings": "主库`pg_stat_get_wal_senders`显示`sent_lsn`持续增长，但备库的`replay_lsn`增长缓慢，复制延迟（sent_lsn - replay_lsn）持续增大至GB级别。`sar`命令显示主备间网卡（eth0）的带宽使用率持续在95%以上，且`rxerr/s`和`txerr/s`（丢包/错包）指标显著上升。",
+        "observed_obs": [
+          "OB-032",
+          "OB-033",
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02",
+          "E1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-02 — 检查备库`iostat`，磁盘I/O使用率和await并不高，排除备库I/O能力不足。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA追溯WAL日志产生源头，确认带宽占用的根本原因。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')/1024/1024 as current_wal_size_mb;\"",
+          "gsql -d postgres -c \"SELECT query, pid FROM dbe_perf.session_stat_activity WHERE query LIKE '%UPDATE%large_table%' OR query LIKE '%DELETE%large_table%';\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_tup_upd, n_tup_del FROM pg_stat_user_tables WHERE n_tup_upd > 1000000 OR n_tup_del > 1000000 ORDER BY n_tup_upd+n_tup_del DESC LIMIT 5;\""
+        ],
+        "confirmed_rc": "C5-RC-02",
+        "evidence": "发现一个后台数据清理任务正在对一张数亿行的大表执行全表更新（`UPDATE large_table SET status='inactive' WHERE create_time < '2023-01-01'`），该操作在短时间内产生了超过100GB的WAL日志。`pg_stat_user_tables`显示该表的`n_tup_upd`在短时间内急剧增加。正是这个操作导致主备同步数据量突增，占满网络带宽，进而引发连锁反应。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解并优化数据清理策略。",
+        "actions_taken": [
+          "1. 与业务方沟通后，临时终止了正在运行的全表更新任务（使用`SELECT pg_terminate_backend(pid)`）。",
+          "2. 将`synchronous_commit`参数临时改为`local`，让业务查询不再等待备库确认，快速恢复业务。",
+          "3. 指导开发人员将大批量数据清理任务改造为分批执行（例如使用`LIMIT`和循环），并在业务低峰期运行。",
+          "4. 考虑调整网络架构，为主备同步流量提供更高带宽或专用网络链路。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

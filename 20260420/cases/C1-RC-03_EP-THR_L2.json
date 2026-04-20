@@ -1,0 +1,139 @@
+{
+  "case_id": "C1-RC-03_EP-THR_L2",
+  "rc_node": {
+    "id": "C1-RC-03",
+    "canonical_name": "autovacuum进程CPU占用过高"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum进程CPU占用过高",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-03",
+        "to": "OB-016",
+        "mechanism": "autovacuum进程因清理大量死元组而持续进行全表扫描和索引清理，其多个工作进程并发执行，导致数据库进程CPU使用率持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-015",
+        "mechanism": "高CPU使用率导致数据库处理请求的整体吞吐量下降，每个请求（包括业务查询和autovacuum自身）的执行时间变长，使得有限的线程池线程被长时间占用，无法及时释放。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当所有活跃线程都被长时间占用的请求（包括被autovacuum拖慢的业务查询）占满后，新到达的连接请求无法立即获得处理线程，只能在队列中等待，形成线程池队列积压。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "autovacuum进程CPU占用过高导致线程池队列积压",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_attr": "'16, 2, (nobind)'",
+        "autovacuum_max_workers": "10",
+        "autovacuum_vacuum_cost_limit": "2000",
+        "autovacuum_naptime": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示，数据库主节点连接池队列积压，大量应用连接请求超时或被拒绝。通过gsql连接数据库时响应缓慢。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查数据库活跃会话和线程池状态。发现大量会话状态为'active'，且线程池活跃线程数已达上限，队列中有等待线程。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, state, query FROM pg_stat_activity WHERE state != 'idle' ORDER BY backend_start DESC LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE node_name = 'dn_6001' AND thread_name LIKE '%worker%';\"",
+          "gsql -d postgres -c \"SHOW thread_pool_attr;\""
+        ],
+        "findings": "1. pg_stat_activity显示大量业务查询处于'active'状态，但执行时间普遍较长。2. thread_wait_status显示所有worker线程均处于'active'状态，无空闲线程。3. 线程池配置为16个worker线程，已全部占用。",
+        "observed_obs": [
+          "OB-015",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-02",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01 (线程池大小配置不足)：当前配置16个worker，平时负载仅用5-6个，今日突增，非配置问题。",
+          "C1-RC-02 (高并发短查询CPU争抢)：检查发现活跃会话中并无异常高并发的短查询模式。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步排查系统资源使用情况和后台进程。通过操作系统命令发现数据库进程CPU使用率极高，且主要消耗来自多个autovacuum工作进程。检查数据库内autovacuum活动状态。",
+        "commands_run": [
+          "top -c -p `head -1 /home/omm/data/dn_6001/postmaster.pid`",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE query LIKE '%autovacuum%' AND pid != pg_backend_pid();\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_dead_tup, last_autovacuum FROM pg_stat_all_tables WHERE n_dead_tup > 1000 ORDER BY n_dead_tup DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"SELECT name, setting FROM pg_settings WHERE name LIKE 'autovacuum%' AND name IN ('autovacuum_max_workers', 'autovacuum_vacuum_cost_limit');\""
+        ],
+        "confirmed_rc": "C1-RC-03",
+        "evidence": "1. top命令显示，CPU使用率持续在95%以上，排名前五的进程均为`gaussdb: autovacuum worker process`。2. pg_stat_activity确认有多个autovacuum worker进程长时间运行，正在清理几张死元组数（n_dead_tup）超过百万的大表。3. 检查配置发现autovacuum_max_workers=10，autovacuum_vacuum_cost_limit=2000，意味着最多可有10个autovacuum进程同时高代价运行，与观察到的多个高CPU进程相符。根本原因是日终批量作业产生了海量死元组，触发了多个autovacuum worker同时进行高强度的清理工作。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低autovacuum的并发度和清理速度，为业务查询释放CPU资源；长远需优化批量作业，减少单次事务产生的死元组数量。",
+        "actions_taken": [
+          "动态调整参数（会话级）：`gsql -d postgres -c 'SET autovacuum_vacuum_cost_limit = 200;'` 以降低单个autovacuum进程的I/O优先级，间接减少其CPU消耗。",
+          "动态调整参数（会话级）：`gsql -d postgres -c 'SET autovacuum_max_workers = 3;'` 以减少同时运行的autovacuum进程数。",
+          "对堆积最严重的表手动执行分批VACUUM：`gsql -d postgres -c 'VACUUM (VERBOSE, DISABLE_PAGE_SKIPPING) schema_name.table_name;'`",
+          "联系应用团队，将日终批量删除作业修改为分批提交（如每删除1000行提交一次），避免产生单个事务海量死元组。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

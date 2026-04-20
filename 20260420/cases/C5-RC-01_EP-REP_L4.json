@@ -1,0 +1,228 @@
+{
+  "case_id": "C5-RC-01_EP-REP_L4",
+  "rc_node": {
+    "id": "C5-RC-01",
+    "canonical_name": "大量数据复制/迁移占用带宽"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-01",
+        "type": "RC",
+        "canonical_name": "大量数据复制/迁移占用带宽",
+        "role": "root_cause"
+      },
+      {
+        "id": "E1-RC-03",
+        "type": "RC",
+        "canonical_name": "大事务致WAL日志量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-038",
+        "type": "OB",
+        "canonical_name": "逻辑复制槽积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-01",
+        "to": "OB-032",
+        "mechanism": "跨数据中心的数据迁移任务启动，持续从主库拉取大量数据，占用了主备同步链路的物理带宽，导致网络带宽使用率持续接近接口上限。"
+      },
+      {
+        "from": "E1-RC-03",
+        "to": "OB-025",
+        "mechanism": "应用执行了一个未分批次的大批量UPDATE事务，产生了海量的WAL日志，导致pg_xlog目录大小在短时间内急剧增长。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-033",
+        "mechanism": "网络链路带宽被数据迁移流量占满，导致主备同步的WAL传输数据包在队列中积压、延迟，部分数据包因超时或缓冲区满被网络设备丢弃，丢包率上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-035",
+        "mechanism": "网络丢包导致TCP重传，WAL sender进程发送WAL数据时频繁超时，最终触发了复制连接的超时机制（wal_sender_timeout），导致WAL sender进程与备库的连接断开。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-038",
+        "mechanism": "大事务产生的WAL日志量巨大，超过了逻辑复制槽的消费速度，导致逻辑复制槽的restart_lsn与当前flush_lsn差距持续拉大，复制槽积压。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-034",
+        "mechanism": "WAL sender进程断开后，主备复制链路中断，备库无法接收新的WAL日志，导致备库的replay_lsn与主库的sent_lsn差距（即复制延迟）开始持续增大。"
+      },
+      {
+        "from": "OB-038",
+        "to": "OB-004",
+        "mechanism": "逻辑复制槽积压，导致依赖于该复制槽的下游消费进程（如ETL）查询`pg_replication_slots`视图时，计算延迟的SQL因需要扫描大量WAL位置信息而变慢，表现为查询响应时间升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-034",
+        "mechanism": "监控系统定期执行查询复制延迟的SQL（如`select pg_last_wal_replay_lsn(), pg_current_wal_flush_lsn()`），该查询因系统负载和网络问题响应变慢，加剧了从监控视角观察到的“复制延迟持续升高”的现象，形成了负面循环感知。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-02",
+      "wrong_rc_name": "主备同步数据量突增",
+      "supporting_obs": [
+        "OB-034",
+        "OB-025"
+      ],
+      "refutation_evidence": "通过查询`pg_stat_replication`和`pg_current_wal_lsn()`，计算单位时间内主库产生的WAL量与通过网络发送的WAL量，发现发送速率稳定且未超过历史基线。同时，检查`pg_stat_database`发现`xact_commit`速率正常，排除了业务事务激增导致同步数据量突增的可能。"
+    },
+    {
+      "wrong_rc_id": "C5-RC-03",
+      "wrong_rc_name": "业务查询返回超大结果集",
+      "supporting_obs": [
+        "OB-032",
+        "OB-004"
+      ],
+      "refutation_evidence": "使用`gsql`连接数据库，查询`dbe_perf.session_history`或`pg_stat_activity`，过滤`state='active'`的会话，检查其当前执行语句。未发现执行`SELECT * FROM huge_table`这类可能返回超大结果集的查询。同时，在备库网络出口抓包分析，大流量均为TCP重传和迁移工具的数据包，并非简单的SQL结果集传输。"
+    }
+  ],
+  "narrative": {
+    "title": "数据迁移与大事务叠加导致主备复制延迟告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_sender_timeout": "60s",
+        "replication_type": "同步",
+        "max_connections": "500"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“主备复制延迟持续超过300秒”的告警。DBA登录运维平台，确认告警对象为主库`primary-node1`与备库`standby-node1`之间的物理复制延迟。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库，检查复制状态和系统负载。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, write_lag, flush_lag, replay_lag FROM pg_stat_replication;\"",
+          "gsql -d postgres -c \"SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS delay_bytes FROM pg_stat_replication;\""
+        ],
+        "findings": "`pg_stat_replication`中备库的连接状态`state`从`streaming`变为`startup`，随后消失又重现，`replay_lag`显示为NULL或异常值。同时发现`pg_xlog`目录使用率在快速上涨。",
+        "observed_obs": [
+          "OB-035",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-02",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-02 (通过计算WAL生成与发送速率排除)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+20m",
+        "description": "怀疑网络或备库问题。检查备库`pg_log`日志，并排查主备节点网络状况。同时，检查是否有异常数据操作。",
+        "commands_run": [
+          "ssh standby-node1 \"tail -f /var/log/gaussdb/pg_log/postgresql-$(date +%Y-%m-%d).log\"",
+          "ping -c 100 primary-node1 | grep loss",
+          "gsql -d postgres -c \"SELECT slot_name, active, restart_lsn, confirmed_flush_lsn, pg_wal_lsn_diff(confirmed_flush_lsn, restart_lsn) AS lag_size FROM pg_replication_slots;\""
+        ],
+        "findings": "备库日志显示频繁出现“FATAL: could not receive data from WAL stream: Connection timed out”。主备间ping测试有5%的丢包率。同时发现一个逻辑复制槽`slot_etl`的`lag_size`巨大且不断增长。主库上通过`iftop`或`nethogs`发现，存在一个非数据库端口的持续高带宽连接，流向另一个数据中心。",
+        "observed_obs": [
+          "OB-033",
+          "OB-038",
+          "OB-032"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01",
+          "C5-RC-03",
+          "A2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-03 (通过检查活跃会话和抓包分析排除)",
+          "A2-RC-03 (网络是拥塞而非中断，CM未报DN下线)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "综合各项证据，定位根因。",
+        "confirmed_rc": "C5-RC-01, E1-RC-03",
+        "evidence": "1. 网络工具确认存在持续的、高带宽的数据迁移流（C5-RC-01），与主备复制共用物理网卡，导致带宽争抢和丢包。2. 查询`pg_stat_activity`历史视图，发现一个已结束的长事务，其`query`为大批量UPDATE。结合`pg_xlog`目录增长的时间点与WAL LSN跳跃，确认该大事务产生了海量WAL（E1-RC-03）。两个因素叠加：大事务产生大量WAL需同步，而迁移任务占满带宽导致同步效率极低，最终引发复制中断和延迟。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时限流和优化业务操作。",
+        "actions_taken": [
+          "1. 与业务方协调，临时暂停跨数据中心的数据迁移任务。",
+          "2. 在数据库层面，使用`gsql`指导应用将大批量UPDATE修改为分批次提交（例如使用LIMIT和循环）。",
+          "3. 为避免未来冲突，规划将数据迁移任务调度至业务低峰期，并与网络团队协商为数据库复制流量配置独立的VLAN或QoS策略保证带宽。",
+          "4. 重启备库的WAL receiver进程（`gs_ctl restart -D /path/to/data -m fast`）以恢复复制流。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

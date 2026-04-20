@@ -1,0 +1,197 @@
+{
+  "case_id": "B4-RC-04_EP-QRY_L3",
+  "rc_node": {
+    "id": "B4-RC-04",
+    "canonical_name": "连接数超过线程池容量"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-04",
+        "type": "RC",
+        "canonical_name": "连接数超过线程池容量",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-04",
+        "to": "OB-014",
+        "mechanism": "应用连接数超过线程池配置的线程数上限，新连接请求无法立即分配到工作线程，只能在队列中等待，导致线程池队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-005",
+        "mechanism": "队列中的查询请求需要等待工作线程释放后才能被处理，在等待期间，这些查询在应用端表现为长时间处于‘running’状态但无实际进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-012",
+        "mechanism": "长时间运行的查询可能持有锁（如行锁），后续查询在等待这些锁时，由于持有锁的查询本身也在等待线程，导致锁等待时间被拉长，最终超过lock_timeout设置。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-018",
+        "mechanism": "大量查询因锁等待超时而失败或重试，同时新的查询又不断进入队列，使得pg_stat_activity视图中持续显示大量状态为‘active’的会话，但其中很多实际上在等待锁或线程。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-004",
+        "mechanism": "大量活跃会话争抢有限的线程和锁资源，导致每个查询的实际执行时间（包括等待时间）大幅增加，整体查询响应时间异常升高，触发应用超时和用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B4-RC-01",
+      "wrong_rc_name": "线程池大小配置不足",
+      "supporting_obs": [
+        "OB-014",
+        "OB-005"
+      ],
+      "refutation_evidence": "DBA检查了线程池配置 `thread_pool_attr`，发现 `thread_pool_size` 设置为64，`thread_pool_workers` 设置为256，配置值本身并不低。进一步查看 `dbe_perf.thread_wait_status` 发现，当前活跃工作线程数并未达到 `thread_pool_workers` 的上限，排除了线程池本身容量配置过小的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "应用连接池配置不当导致线程池队列积压引发查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_attr": "'thread_pool_size=64, thread_pool_workers=256'",
+        "max_connections": "5000",
+        "lock_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警显示，多个核心服务的数据库查询响应时间（P99）从正常的50ms内飙升至5秒以上，大量请求超时，用户端出现操作失败和页面加载缓慢的投诉。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录CN节点，使用gsql连接数据库，检查当前活动会话和系统负载。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session group by state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status LIMIT 10;\""
+        ],
+        "findings": "发现 `pg_stat_activity`（通过dbe_perf.session视图）显示有超过300个会话状态为‘active’。同时，`dbe_perf.thread_wait_status` 显示大量线程处于‘latch wait’或‘stream wait’状态。初步怀疑是线程池问题或锁等待。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B2-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 被暂时搁置，因为未在锁视图中发现大量明确的锁等待链。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "深入检查线程池状态和锁信息。首先排除了线程池配置不足的假设。然后检查是否有查询长时间运行。",
+        "commands_run": [
+          "gsql -d postgres -c \"SHOW thread_pool_attr;\"",
+          "gsql -d postgres -c \"SELECT waiting_reason, count(*) FROM dbe_perf.thread_wait_status group by waiting_reason;\"",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state='active' ORDER BY query_start LIMIT 20;\""
+        ],
+        "findings": "线程池配置正常。`thread_wait_status` 中大量线程的 `waiting_reason` 为‘stream’。进一步查看长时间运行的active会话，发现很多查询的 `wait_event_type` 为‘Lock’，且执行时间已超过 `lock_timeout` (30s)。检查 `pg_stat_activity` 时也注意到大量会话的‘state_change’时间很久但状态仍是‘active’。",
+        "observed_obs": [
+          "OB-005",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01 被排除，证据见 red_herrings 部分。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "既然不是线程池容量不足，那么可能是连接数超过了线程池能处理的并发数。检查当前总连接数和线程池队列。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*) FROM dbe_perf.session WHERE pid <> pg_backend_pid();\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.threadpool_status;\""
+        ],
+        "findings": "当前总连接数高达480+，接近 `max_connections` 上限。`dbe_perf.threadpool_status` 视图显示，`queue_size`（队列大小）指标持续在100以上，且 `queue_wait_time` 很高。这表明大量连接请求在排队等待工作线程。",
+        "observed_obs": [
+          "OB-014"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-04"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "根因确认。与应用团队沟通并检查其连接池配置。",
+        "confirmed_rc": "B4-RC-04",
+        "evidence": "1. 当前数据库连接数（480+）远大于线程池工作线程数（256）。2. `dbe_perf.threadpool_status` 显示高 `queue_size` 和 `queue_wait_time`，直接证明线程池队列积压。3. 应用团队确认，在流量高峰前调整了应用服务实例数，但未同步下调每个实例的数据库连接池最大大小，导致总连接需求激增，超过了线程池的并发处理能力。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时扩容线程池以缓解，长期需调整应用连接池配置。",
+        "actions_taken": [
+          "1. 临时动态调整线程池参数（需评估内存）：`gs_guc reload -Z coordinator -N all -I all -c 'thread_pool_attr=\\'thread_pool_size=64, thread_pool_workers=512\\''`。",
+          "2. 通知应用团队立即调整其连接池配置，将每个实例的 `maxPoolSize` 减半，使总连接数预期值低于300。",
+          "3. 监控 `dbe_perf.threadpool_status` 队列大小和查询响应时间，确认问题缓解。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

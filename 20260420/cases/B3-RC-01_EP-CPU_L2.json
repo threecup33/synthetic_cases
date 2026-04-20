@@ -1,0 +1,128 @@
+{
+  "case_id": "B3-RC-01_EP-CPU_L2",
+  "rc_node": {
+    "id": "B3-RC-01",
+    "canonical_name": "长事务未及时提交持锁"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-01",
+        "type": "RC",
+        "canonical_name": "长事务未及时提交持锁",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-01",
+        "to": "OB-010",
+        "mechanism": "一个长时间运行的事务（例如，一个未提交的批量数据修改操作）持有对关键业务表的排他锁（ExclusiveLock）。后续到达的并发查询（如SELECT或UPDATE）需要获取共享锁（AccessShareLock）或行锁，但被该长事务阻塞，在pg_stat_activity中形成锁等待队列。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-005",
+        "mechanism": "被阻塞的会话在等待锁资源释放期间，其查询状态持续显示为‘active’且‘wait_event_type’为‘Lock’。由于锁持有者（长事务）未提交，这些被阻塞的查询无法获得执行所需的锁，因此长时间处于‘running’状态但无实际进展，查询响应时间急剧升高。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-016",
+        "mechanism": "大量并发查询被阻塞并长时间占用数据库连接和线程资源。应用端因未收到响应而不断重试或发起新的连接/查询，导致活跃会话数激增。数据库需要持续调度和管理这些大量处于等待或活跃状态的会话/线程，上下文切换和进程管理开销巨大，最终表现为系统级CPU使用率持续超过90%。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "长事务持锁引发连锁反应，导致系统CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "lockwait_timeout": "20min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发CPU使用率告警，显示数据库主节点CPU使用率持续在95%以上，持续时间超过10分钟。通过操作系统命令top观察，占用CPU的主要是多个gaussdb进程。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录数据库，检查当前活跃会话和慢查询，试图定位消耗CPU的SQL。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query, wait_event_type, wait_event FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state = 'active';\""
+        ],
+        "findings": "发现pg_stat_activity中有超过200个活跃会话（state='active'），其中大量会话的查询语句是简单的业务SELECT，但已运行数分钟未返回。这些会话的wait_event_type均为'Lock'。同时，发现一个运行时间超过30分钟的事务，其查询是一个复杂的UPDATE ... WHERE ... 语句。",
+        "observed_obs": [
+          "OB-005",
+          "OB-010"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02 (高并发短查询CPU争抢)：虽然并发高，但观察到的会话大多在等待，而非处于‘running’并消耗CPU的执行状态，与典型CPU争抢场景不符。",
+          "B1-RC-10 (连接数过高致资源争抢)：连接数确实高，但根本原因是大量连接被阻塞在锁等待上，而非纯粹的连接数超过处理能力。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析锁等待链，确认阻塞源头。",
+        "confirmed_rc": "B3-RC-01",
+        "evidence": "执行查询 `SELECT pg_blocking_pids(pid), pid, query FROM pg_stat_activity WHERE wait_event_type = 'Lock';` 发现，几乎所有被阻塞的会话都在等待同一个PID（即那个运行了30分钟的UPDATE事务）。进一步检查该长事务的详细信息（使用 `SELECT * FROM pg_stat_activity WHERE pid = <blocking_pid>;`），确认其处于‘idle in transaction’状态，且开始时间很早。该事务持有了目标表的排他锁，但一直未提交，导致后续所有需要访问该表的操作全部被阻塞。"
+      },
+      {
+        "phase": "resolution",
+        "description": "定位到问题事务后，采取紧急措施恢复业务，并制定预防策略。",
+        "actions_taken": [
+          "1. 尝试联系应用负责人，确认该长事务是否可以强制结束。在获得授权后，使用 `SELECT pg_terminate_backend(<blocking_pid>);` 终止该阻塞事务。",
+          "2. 事务终止后，观察到被阻塞的会话迅速获得锁并开始执行，系统CPU使用率在几分钟内回落至正常水平（~30%）。",
+          "3. 事后分析：审查应用代码，发现该UPDATE操作在一个未设置超时的事务中执行，且业务逻辑复杂。建议修改：a) 为批量操作设置合理的语句超时（statement_timeout）。b) 将大事务拆分为小批次提交。c) 在非高峰时段执行此类维护性操作。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

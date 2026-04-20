@@ -1,0 +1,131 @@
+{
+  "case_id": "B2-RC-03_EP-QRY_L2",
+  "rc_node": {
+    "id": "B2-RC-03",
+    "canonical_name": "客户端未读取结果致发送缓冲区满"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B2-RC-03",
+        "type": "RC",
+        "canonical_name": "客户端未读取结果致发送缓冲区满",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B2-RC-03",
+        "to": "OB-005",
+        "mechanism": "客户端应用在处理完业务逻辑后，未及时调用 fetch 或 close 方法读取查询结果，导致数据库服务端发送缓冲区（TCP send buffer）被占满。服务端进程因无法向网络发送更多数据而阻塞在 write 系统调用上，从数据库视角看，该查询语句状态持续为 ‘running’，但实际执行计划已完成，只是在等待网络发送。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-014",
+        "mechanism": "多个服务端进程因发送缓冲区满而长时间处于‘active’状态，持续占用线程池中的工作线程。由于线程池大小有限（例如 max_thread_num），这些被阻塞的线程无法释放，导致新的客户端连接请求无法分配到工作线程，只能在队列中等待，形成线程池队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-004",
+        "mechanism": "新到达的查询请求因线程池队列积压，需要等待较长时间才能被工作线程处理。从客户端感知到的查询响应时间（从发送请求到收到第一条结果）显著增加，表现为整体查询响应时间异常升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "应用未及时读取结果集导致线程池积压与查询响应飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_thread_num": "100",
+        "thread_pool_attr": "'100,2,(cpubindinfo)'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个业务模块的查询接口响应时间（P99）从平时的几十毫秒飙升至数秒，部分请求超时。通过监控大盘，观察到数据库主节点的平均查询响应时间曲线出现尖峰。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主节点，使用gsql连接数据库，检查当前活动会话和资源使用情况。",
+        "commands_run": [
+          "gsql -d postgres -p 5432 -c \"SELECT pid, application_name, state, query, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state = 'active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -p 5432 -c \"SELECT count(*) as active_count FROM dbe_perf.session_stat WHERE state = 'active';\"",
+          "gsql -d postgres -p 5432 -c \"SELECT count(*) as waiting_count FROM dbe_perf.session_stat WHERE state = 'active' AND wait_event_type = 'Client';\"",
+          "gsql -d postgres -p 5432 -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE thread_name LIKE '%worker%' AND status = 'wait';\"",
+          "gsql -d postgres -p 5432 -c \"SHOW thread_pool_attr;\""
+        ],
+        "findings": "1. 发现大量会话状态为‘active’，但 wait_event_type 为 ‘Client’，wait_event 为 ‘ClientWrite’，且执行时间（now()-query_start）很长。\n2. 这些会话的查询语句本身并不复杂（如简单SELECT）。\n3. 线程池状态显示，几乎所有工作线程（worker）都处于‘wait’状态，且线程池队列中有积压的请求。\n4. 活跃会话数接近线程池配置上限（max_thread_num）。",
+        "observed_obs": [
+          "OB-005",
+          "OB-014"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B2-RC-02",
+          "B2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01：排除。检查pg_locks视图，未发现这些‘active’会话持有或等待行锁（relation锁）。",
+          "B2-RC-02：排除。检查OS层iostat和数据库dbe_perf.session_iostat视图，磁盘I/O等待（await）和读写延迟均在正常范围，未发现存储子系统瓶颈。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合‘ClientWrite’等待事件和线程池积压现象，怀疑是客户端问题。DBA联系应用团队，获取其中一个响应慢的应用实例的网络连接信息，并在数据库端进行深入跟踪。",
+        "confirmed_rc": "B2-RC-03",
+        "evidence": "1. 在数据库端使用 `ss -tnp | grep <数据库PID>` 查看其中一个阻塞进程的网络状态，发现其TCP发送缓冲区（Send-Q）持续有大量数据堆积，而接收缓冲区（Recv-Q）为0，说明数据已送达客户端OS但未被应用层读取。\n2. 与应用团队共同排查，发现其使用了某个ORM框架的默认配置，在一次事务中执行了多个查询，但在处理完业务逻辑后，未对最后一个结果集调用 `close()` 方法，导致连接池中的该物理连接一直持有未读取的结果集。\n3. 该问题在应用发布新版本后集中出现，与故障时间点吻合。数据库端大量会话因同样原因阻塞在发送阶段，吃满线程池，导致新请求排队。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施分为紧急恢复和长期根治。",
+        "actions_taken": [
+          "紧急恢复：与应用团队协调，重启有问题的应用实例，强制释放数据库连接，使被占用的数据库工作线程得以释放。",
+          "长期根治：1. 应用侧修复代码，确保在所有代码路径上正确关闭数据库结果集和连接。2. 数据库侧考虑临时调高 `tcp_keepalives_idle` 和 `tcp_keepalives_interval` 参数，以便更快地检测和清理僵死的TCP连接（需评估对正常连接的影响）。3. 建议应用侧配置合理的查询超时（statement_timeout）和连接池超时。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

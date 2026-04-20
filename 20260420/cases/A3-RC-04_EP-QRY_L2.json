@@ -1,0 +1,132 @@
+{
+  "case_id": "A3-RC-04_EP-QRY_L2",
+  "rc_node": {
+    "id": "A3-RC-04",
+    "canonical_name": "脑裂致多节点同时竞选"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-04",
+        "type": "RC",
+        "canonical_name": "脑裂致多节点同时竞选",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-04",
+        "to": "OB-044",
+        "mechanism": "网络分区导致集群分裂为两个或多个无法通信的组，每个组内的节点都认为对方已下线，并各自触发选主流程，试图选举出新的主DN。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "由于多个节点同时发起选主，且无法感知到对方的存在，选票无法达成多数派共识，导致选主流程反复启动但始终无法成功选举出唯一的主DN，集群因此陷入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-004",
+        "mechanism": "集群无主状态意味着没有可用的主DN来处理写请求和协调读请求。客户端发起的查询要么被拒绝，要么在尝试连接或等待主节点出现时超时，从应用视角看就是查询响应时间异常升高或完全失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络分区引发脑裂，集群无主致查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "cmserver_heartbeat_timeout": "10s",
+        "cmserver_arbitration_delay_timeout": "20s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用告警，多个业务模块报告数据库查询超时，响应时间从平时的毫秒级飙升至数十秒甚至超时失败。通过监控大盘查看，发现集群整体QPS骤降，TP99延迟曲线出现断崖式上升。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接集群CN节点，发现连接缓慢但最终成功。执行简单查询`SELECT 1;`耗时数秒。检查集群状态是首要任务。",
+        "commands_run": [
+          "source /opt/gaussdb/env.sh",
+          "cm_ctl query -Cv",
+          "gsql -d postgres -p 25308 -c \"SELECT node_name, node_type, node_state, instance_role FROM pgxc_node;\""
+        ],
+        "findings": "`cm_ctl query`命令输出显示集群状态为“Unavailable”。`pgxc_node`视图查询结果显示，三个DN节点的`instance_role`均为“Unknown”，且`node_state`显示为“Down”或“Unknown”，没有节点显示为“Primary”。",
+        "observed_obs": [
+          "OB-041",
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-02",
+          "A3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (网络抖动致选主超时)：检查CM日志(`/var/log/gaussdb/cm/cm_server-*.log`)未发现频繁的选主超时记录，且当前状态是持续无主，而非间歇性主备切换。",
+          "A3-RC-02 (备DN同步落后超阈值致接管被拒)：查询`gs_ctl querybuild`或WAL发送状态需要主节点存在，当前无主，无法执行。但日志中未发现备库因同步落后而被明确拒绝接管的记录。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入分析CM和DN日志，寻找选主失败的根本原因。重点查看心跳和仲裁相关的日志条目。",
+        "confirmed_rc": "A3-RC-04",
+        "evidence": "1. 分别查看三个DN节点上的CM Server日志(`/var/log/gaussdb/cm/cm_server-*.log`)。发现日志时间戳在故障发生点附近，Node1和Node2的日志显示它们彼此能通信，但都报告与Node3心跳超时。而Node3的日志显示它与Node1和Node2的心跳均超时。\n2. 进一步分析发现，Node1和Node2组成的“分区”认为Node3已故障，并启动了选主流程，试图在它们之间选举出新主。同时，Node3认为自己孤身一人，但也触发了选主流程（根据配置，少数派也可能尝试升主）。\n3. 日志中出现了类似“start to elect new master”和“arbitration timeout”的交替信息，表明两个分区都在尝试选举，但都无法获得法定多数票（3节点集群需要至少2票），导致选主循环启动又失败。这正是脑裂（Split-Brain）的典型现象。根本原因是机房网络设备短暂故障，导致Node3与其他两个节点之间的网络链路中断，形成了网络分区。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络分区，并手动干预恢复集群。",
+        "actions_taken": [
+          "1. 联系网络团队，确认并修复了Node3与Node1、Node2之间的网络链路中断问题。",
+          "2. 在网络恢复后，由于集群仍处于无主僵局，需要手动指定一个主节点以打破僵局。选择数据相对最新的Node1作为强制升主目标。",
+          "3. 在Node1上执行：`cm_ctl switchover -n 1 --force` (具体命令和参数可能因版本而异，目的是强制指定Node1为主)。",
+          "4. 使用`cm_ctl query -Cv`和`gs_ctl querybuild`确认Node1成功升为主DN，Node2和Node3作为备库开始追赶同步。",
+          "5. 监控主备同步延迟，直到延迟消除，集群状态恢复为“Normal”。应用连接和查询响应时间恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

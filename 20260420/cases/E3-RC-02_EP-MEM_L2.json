@@ -1,0 +1,133 @@
+{
+  "case_id": "E3-RC-02_EP-MEM_L2",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-005",
+        "mechanism": "运维人员执行在线表重建（REINDEX CONCURRENTLY）时，主备节点间网络中断，导致备库无法接收WAL流，主库上的REINDEX CONCURRENTLY操作在等待备库确认时被阻塞，长时间处于running状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-018",
+        "mechanism": "被阻塞的REINDEX CONCURRENTLY操作持有一个AccessShareLock，后续大量对该表的查询请求（包括应用业务查询）因等待该锁而排队，导致pg_stat_activity中积累了大量active状态的查询会话。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-019",
+        "mechanism": "大量活跃查询会话持续消耗内存（如work_mem、维护临时结果集），而REINDEX CONCURRENTLY操作本身也在消耗内存构建新索引。系统总内存需求超出物理内存上限，触发OOM Killer杀死数据库进程以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络中断致在线重建索引阻塞，并发查询积压触发OOM",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出OOM告警，显示数据库主机内存耗尽，OOM Killer已杀死进程。随后应用报错，大量数据库连接中断。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主机，通过dmesg确认OOM Killer杀死了gaussdb进程。重启数据库后，立即通过gsql连接，检查当前活动会话。",
+        "commands_run": [
+          "dmesg | grep -i kill",
+          "gsql -d postgres -c \"SELECT pid, state, query, wait_event_type, wait_event FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY query_start;\""
+        ],
+        "findings": "dmesg显示gaussdb进程因内存不足被杀死。重启后，session_stat_activity视图显示大量对同一张大表（tbl_order）的查询处于active状态，且大部分在等待'Lock'事件。同时发现一个REINDEX CONCURRENTLY进程长时间运行。",
+        "observed_obs": [
+          "OB-018",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-10",
+          "B2-RC-01",
+          "C2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-10 (连接数过高致资源争抢)：连接数未达上限，且问题在重启后立即复现，非持续高并发导致。",
+          "B2-RC-01 (等待行锁被其他事务阻塞)：检查pg_locks未发现异常的行锁争用。",
+          "C2-RC-02 (work_mem过大致并发内存消耗)：单个work_mem配置为64MB，在问题初期不足以直接触发OOM。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析REINDEX CONCURRENTLY阻塞原因。检查主备复制状态和数据库日志。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 执行 `gsql -d postgres -c \"SELECT local_role, db_state FROM pg_stat_get_stream_replications();\"` 发现备库状态为'unknown'，sent_location与flush_location差距巨大。\n2. 检查备库日志（/var/log/gaussdb/pg_log/），发现大量 `FATAL: could not receive data from WAL stream: Connection timed out` 错误，时间点与开始执行REINDEX操作吻合。\n3. 在主库执行 `gsql -d postgres -c \"SELECT pg_current_xlog_location();\"` 与备库位置对比，确认主备复制中断。\n4. 网络团队确认，在运维操作开始后不久，主备节点间的物理链路因交换机故障中断了15分钟。REINDEX CONCURRENTLY需要等待所有事务（包括备库回放）达到一致点，因网络中断导致备库失联，该操作被无限期挂起，阻塞了后续所有查询。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络链路，并安全终止阻塞的运维操作。",
+        "actions_taken": [
+          "1. 协调网络团队修复主备间网络连接。",
+          "2. 在确认网络恢复后，在备库执行 `gs_ctl build -D /gaussdb/data -b full` 重建备库数据。",
+          "3. 在主库，通过 `SELECT pg_terminate_backend(pid)` 终止被阻塞的REINDEX CONCURRENTLY进程。",
+          "4. 在业务低峰期，重新执行对tbl_order表的索引重建操作。",
+          "5. 建议未来执行类似长时间运行的运维操作前，强制检查主备复制状态并设置statement_timeout。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

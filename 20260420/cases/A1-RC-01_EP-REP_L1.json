@@ -1,0 +1,121 @@
+{
+  "case_id": "A1-RC-01_EP-REP_L1",
+  "rc_node": {
+    "id": "A1-RC-01",
+    "canonical_name": "DN工作负载内存突增超出上限"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-01",
+        "type": "RC",
+        "canonical_name": "DN工作负载内存突增超出上限",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-01",
+        "to": "OB-056",
+        "mechanism": "主DN上运行的批量分析任务消耗了大量work_mem，导致进程总内存使用量超过操作系统cgroup或物理内存限制，触发OOM Killer强制终止GaussDB主DN进程。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-034",
+        "mechanism": "主DN进程异常退出后，集群管理组件（CM）会触发备DN升主流程。在新主DN启动并开始接受WAL流之前，备库的WAL接收和回放进程会暂时中断，导致sent_lsn与replay_lsn之间的差距持续拉大，表现为复制延迟持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主DN因内存突增被OOM Killer终止导致主备复制延迟告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "max_connections": "1000",
+        "enable_thread_pool": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主备集群间的复制延迟（replay_lag）持续升高，已超过5分钟阈值。告警信息显示sent_lsn与replay_lsn差距不断拉大。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过gsql连接主库，查询复制状态和WAL发送进程。发现无法连接主库。转而通过操作系统ssh登录主节点，检查GaussDB进程和集群状态。",
+        "commands_run": [
+          "gsql -d postgres -h 192.168.1.10 -p 26000 -U omm -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"",
+          "ssh omm@192.168.1.10 \"ps aux | grep gaussdb | grep -v grep\"",
+          "ssh omm@192.168.1.10 \"cm_ctl query -Cvid\"",
+          "ssh omm@192.168.1.10 \"tail -100 /gaussdb/data/dn1/pg_log/postgresql-$(date +%Y-%m-%d).log\""
+        ],
+        "findings": "1. 无法连接主库（192.168.1.10）。2. 主节点上无gaussdb进程。3. CM查询显示主DN状态为Down。4. 主DN日志最后几行显示进程被信号9（SIGKILL）终止，且之前有大量内存分配失败的警告。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-03",
+          "A1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02：网络分区致多数派DN失联。排除原因：从备节点可以ping通主节点IP，网络连通性正常。",
+          "A1-RC-03：存储介质硬件故障。排除原因：检查操作系统dmesg及磁盘SMART信息，未发现硬件错误告警。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析主DN崩溃前的系统状态和数据库活动，定位内存消耗源头。",
+        "confirmed_rc": "A1-RC-01",
+        "evidence": "1. 查询操作系统/var/log/messages，发现主DN进程崩溃前有内核OOM Killer日志，记录显示gaussdb进程因占用过多内存被终止。2. 分析主DN崩溃前最后时刻的活跃会话记录（从备库的dbe_perf.session_history或pg_log中的审计日志），发现有一个来自BI系统的复杂分析查询正在执行，该查询涉及多张大表的哈希连接和排序，预估需要大量work_mem。3. 结合当时并发连接数较高（接近max_connections），多个会话同时消耗work_mem，导致进程总内存需求远超物理内存上限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施包括紧急恢复服务和长期优化。",
+        "actions_taken": [
+          "1. 紧急恢复：通过cm_ctl手动启动原主DN，使其作为备库重新加入集群，追赶数据。",
+          "2. 参数调优：临时调低work_mem参数（例如从64MB降至32MB），并设置statement_mem限制单个查询内存。",
+          "3. 查询优化：与开发团队沟通，对触发问题的复杂分析查询进行优化，增加索引避免全表哈希连接，或改为分批处理。",
+          "4. 资源监控：增强对DN进程内存使用率的监控，设置预警阈值。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

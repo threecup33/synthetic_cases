@@ -1,0 +1,131 @@
+{
+  "case_id": "A6-RC-04_EP-CLU_L2",
+  "rc_node": {
+    "id": "A6-RC-04",
+    "canonical_name": "进程等待I/O响应无超时机制"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-04",
+        "type": "RC",
+        "canonical_name": "进程等待I/O响应无超时机制",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-04",
+        "to": "OB-056",
+        "mechanism": "主DN进程在执行关键I/O操作（如写入WAL或数据页）时，因底层存储响应超慢而无限期等待，进程自身无I/O超时机制，导致进程表现为‘僵尸’状态（进程存在但无响应）。CM的心跳检测机制无法区分进程是繁忙还是卡死，最终因进程无响应而判定其异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过周期性发送心跳检测DN进程的健康状态。当主DN进程因I/O等待而卡死，无法响应CM的心跳请求时，CM在连续多次心跳超时后，会更新集群状态，将该DN标记为‘下线’状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式（一主一备）部署下，主DN下线后，CM会尝试触发备DN升主。但由于主DN进程并未真正退出（只是卡在I/O等待），仍占用着数据目录和端口等资源，导致备DN在启动接管流程时，因无法获取必要的资源（如锁文件、端口）而失败，最终整个集群因无可用主DN而进入不可用状态。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主DN进程因存储I/O无响应卡死导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "wal_level": "hot_standby"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库集群状态为‘不可用’。业务应用反馈所有数据库连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过集群管理工具检查集群状态，发现主DN节点状态异常。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "gs_ctl query -D /gaussdb/data/dn1"
+        ],
+        "findings": "cm_ctl查询显示集群状态为‘Unavailable’，主DN（node1）状态为‘Down’，备DN（node2）状态为‘Standby’。在node1上执行gs_ctl query命令无响应，进程存在但命令卡住。",
+        "observed_obs": [
+          "OB-040",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-03",
+          "A6-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03: 存储硬件故障。检查存储阵列监控和节点dmesg日志，未发现磁盘SMART错误或坏块报告。",
+          "A6-RC-05: 线程池耗尽。检查备DN（node2）的dbe_perf.thread_wait_status视图，未发现线程池队列积压，且主DN进程卡死非因线程资源不足。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析主DN进程状态，定位到进程阻塞在特定的系统调用上。",
+        "confirmed_rc": "A6-RC-04",
+        "evidence": "1. 在主DN节点（node1）上对GaussDB主进程执行strace -p <pid>，发现进程持续卡在`pwrite64`系统调用上，尝试向某个数据文件写入数据，但无返回。\n2. 使用`iostat -x 1`观察该数据文件所在磁盘，发现`await`（I/O平均等待时间）指标异常高，持续在数秒以上，而`util`（利用率）并不高，表明存储子系统响应极端缓慢，但进程内部无超时或重试机制，导致永久等待。\n3. 结合CM日志，确认在进程卡住后，心跳超时触发了DN下线判定。"
+      },
+      {
+        "phase": "resolution",
+        "description": "强制终止卡死进程，并排查存储层问题。",
+        "actions_taken": [
+          "1. 在主DN节点使用`kill -9`强制终止卡住的GaussDB进程。",
+          "2. 清理残留的postmaster.pid等锁文件。",
+          "3. 使用cm_ctl手动启动备DN升主流程：`cm_ctl switchover -n 2`。",
+          "4. 集群恢复后，协调存储团队排查底层存储网络或HBA卡导致的I/O延迟问题。",
+          "5. 评估并反馈给研发，建议在数据库内核关键I/O路径增加可配置的超时与重试机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,124 @@
+{
+  "case_id": "C5-RC-02_EP-CLU_L1",
+  "rc_node": {
+    "id": "C5-RC-02",
+    "canonical_name": "主备同步数据量突增"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-02",
+        "type": "RC",
+        "canonical_name": "主备同步数据量突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-02",
+        "to": "OB-032",
+        "mechanism": "由于业务执行了大规模历史数据迁移或批量更新操作，导致主库产生大量WAL日志，主备同步进程（WAL sender）需要将这些WAL数据通过网络传输到备库，瞬间占用了主备间网络链路的绝大部分带宽。"
+      },
+      {
+        "from": "OB-032",
+        "to": "OB-041",
+        "mechanism": "主备间网络带宽被同步数据完全占满，导致集群管理器（CM）节点之间的心跳包以及DN节点间的状态同步消息无法在规定时间内送达，CM误判多个节点失联，触发保护机制，将整个集群置为不可用状态以阻止数据不一致。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备同步流量激增致网络拥塞触发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)",
+        "wal_sender_timeout": "60s",
+        "replconninfo1": "localhost=192.168.1.10 localport=26001 remotehost=192.168.1.11 remoteport=26001",
+        "heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，提示GaussDB集群状态异常，所有业务连接中断，应用报错无法连接到数据库。通过cm_ctl查询集群状态，确认集群已进入不可用（Unavailable）状态。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查集群管理器状态和数据库节点进程。尝试使用cm_ctl查询状态，发现命令响应缓慢。登录主CM节点，检查系统资源。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "top -bn1 | head -20",
+          "sar -n DEV 1 3"
+        ],
+        "findings": "cm_ctl query命令超时。top显示系统负载正常，但sar命令显示主备节点间网卡（eth0）的发送带宽利用率持续在95%以上，接收端有少量丢包。同时，观察到大量gaussdb进程处于活跃状态。",
+        "observed_obs": [
+          "OB-032",
+          "OB-033"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "C5-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联)：虽然网络有问题，但初步ping测试显示主备IP仍可通，非完全分区。C5-RC-04 (网络设备配置不当)：网络配置近期未变更，且历史流量正常，暂排除。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于高网络流量的来源。连接到尚未完全挂起的一个CN节点，查询当前活跃的WAL发送进程和复制状态。同时，检查近期是否有大型数据操作。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, application_name, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -p 26000 -c \"SELECT query FROM pg_stat_activity WHERE state='active' AND application_name <> 'WAL Sender' ORDER BY query_start DESC LIMIT 5;\""
+        ],
+        "confirmed_rc": "C5-RC-02",
+        "evidence": "1. pg_stat_get_wal_senders视图显示所有WAL sender进程状态均为'streaming'，但sent_lsn与对端write_lsn的差距持续增大，说明有大量WAL积压正在传输。2. 在活动查询中，发现一条数小时前开始的、来自ETL工具的`INSERT INTO target_table SELECT * FROM huge_source_table`语句仍在运行。该操作涉及数亿行数据，导致主库产生超乎寻常的WAL日志量。正是这些WAL数据的同步，瞬间耗尽了主备间的千兆网络带宽，进而阻塞了CM心跳，触发集群不可用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急终止导致大量数据写入的ETL任务，并临时调整集群网络策略以恢复服务。",
+        "actions_taken": [
+          "1. 使用gsql连接到数据库，通过`SELECT pg_terminate_backend(pid)`终止对应的ETL会话。",
+          "2. 数据写入停止后，主备同步流量迅速下降，网络带宽释放。",
+          "3. 等待约1分钟后，使用`cm_ctl start`命令尝试重启集群服务，集群成功恢复可用状态。",
+          "4. 事后与业务方沟通，将大规模数据迁移任务调整为分批执行，并错开业务高峰，同时在迁移期间监控网络流量。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

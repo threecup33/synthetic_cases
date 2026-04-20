@@ -1,0 +1,211 @@
+{
+  "case_id": "A5-RC-04_EP-DAT_L4",
+  "rc_node": {
+    "id": "A5-RC-04",
+    "canonical_name": "倒换时主集群未完全停止"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-04",
+        "type": "RC",
+        "canonical_name": "倒换时主集群未完全停止",
+        "role": "root_cause"
+      },
+      {
+        "id": "A5-RC-03",
+        "type": "RC",
+        "canonical_name": "备集群数据未追齐主集群",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-04",
+        "to": "OB-039",
+        "mechanism": "容灾倒换脚本执行时，强制停止主集群命令（gs_ctl stop）执行不彻底，部分DN进程（如WAL sender）仍在运行并尝试与备集群通信，但由于网络配置变更，心跳包无法正常送达CM，导致CM连续收不到心跳。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM（Cluster Manager）在连续多个心跳周期内未收到主集群DN的心跳信号，根据集群仲裁规则，判定这些DN节点已下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "由于主集群多数派DN被CM判定下线，集群无法满足多数派存活要求，CM将集群状态标记为不可用（Unavailable），停止所有客户端服务。"
+      },
+      {
+        "from": "A5-RC-03",
+        "to": "OB-034",
+        "mechanism": "在倒换前，备集群因网络波动或自身负载过高，WAL日志回放速度长期慢于主集群发送速度，导致复制延迟持续累积升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-035",
+        "mechanism": "当倒换指令下发，备集群尝试提升为主时，旧主集群未完全停止的WAL sender进程可能仍在尝试连接新的主（原备），但连接因角色冲突或网络策略被拒绝，导致WAL sender进程异常断开。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-055",
+        "mechanism": "备集群在提升前检测到与旧主集群的WAL连接异常断开，且自身数据并非最新（存在复制延迟），出于数据一致性保护，拒绝执行接管（Promote）操作，或接管后立即进入只读模式。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-048",
+        "mechanism": "在混乱的倒换过程中，旧主集群未停止的进程可能仍在向共享存储写入数据，而新主（原备）也可能尝试写入。这种‘脑裂’场景导致同一数据文件被两个独立的主库实例写入，破坏了数据页的一致性，后续读取时触发checksum校验失败。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-048",
+        "mechanism": "集群进入不可用状态后，运维人员尝试强制启动或修复集群。在数据不一致的环境下，启动进程读取数据文件进行恢复或验证时，发现因双主写入导致的数据页损坏，从而报出checksum错误。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA检查了主备集群间的网络设备和防火墙日志，未发现倒换期间有网络中断或策略变更的记录。同时，查询备库的`pg_stat_get_wal_senders()`视图历史快照，显示在倒换前一刻`sent_lsn`和`write_lsn`仍在缓慢前进，证明网络链路在倒换前是通的，延迟是由于备库回放慢（OB-034）而非网络中断。"
+    },
+    {
+      "wrong_rc_id": "A5-RC-02",
+      "wrong_rc_name": "倒换脚本配置错误",
+      "supporting_obs": [
+        "OB-041",
+        "OB-055"
+      ],
+      "refutation_evidence": "DBA逐行审核了容灾倒换脚本，并进行了沙箱模拟测试。脚本中停止主集群的命令`gs_ctl stop -D $PGDATA -m fast`语法正确，路径变量也准确。测试中该命令能正常停止集群。问题不在于脚本配置，而在于命令执行时的环境状态（部分进程未响应终止信号）。通过检查操作系统日志（`journalctl`），发现倒换时存在`gsql`和`gaussdb`进程收到SIGTERM但未退出的记录，指向进程Hang住而非脚本错误。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换引发数据页损坏：双主写入与延迟未追齐的叠加故障",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "2000",
+        "wal_level": "logical",
+        "synchronous_commit": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "容灾演练执行倒换后，备集群（新主）启动过程中，监控系统告警显示多个DN实例日志中出现大量‘invalid page checksum’错误。同时，集群管理界面显示集群状态异常，部分CN无法连接。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录告警的DN节点，检查`pg_log`目录下的日志，确认checksum错误。尝试使用`gsql`连接本地实例，部分DN可以连接但执行简单查询报错，部分DN拒绝连接。检查CM状态。",
+        "commands_run": [
+          "tail -100f /gaussdb/data/dn1/pg_log/postgresql-2024-*.log",
+          "cm_ctl query -Cvid",
+          "gsql -p 15400 -d postgres -c \"SELECT * FROM pg_stat_get_wal_receiver();\""
+        ],
+        "findings": "1. 日志明确显示数据页校验和失败。2. `cm_ctl query`显示集群状态为‘Unavailable’，多个DN状态为‘Down’。3. 在能连接的DN上，查询显示WAL接收器进程不存在（角色已是主）。",
+        "observed_obs": [
+          "OB-041",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (通过检查网络日志和WAL发送历史排除)",
+          "A5-RC-02 (通过审核和测试倒换脚本排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+60m",
+        "description": "深入调查倒换时间点的详细日志。首先排查为何备库拒绝接管或接管后数据损坏。检查旧主集群节点的进程和资源状态。分析备集群在倒换前的复制延迟情况。",
+        "commands_run": [
+          "ssh old_primary_node 'ps aux | grep gaussdb'",
+          "ssh old_primary_node 'ss -tlnp | grep 15400'",
+          "gsql -p 15400 -d postgres -c \"SELECT slot_name, confirmed_flush FROM pg_replication_slots;\"",
+          "检查备集群倒换前监控：gsql -h standby -p 15400 -d postgres -c \"SELECT now(), replay_lag FROM dbe_perf.replication_stat;\""
+        ],
+        "confirmed_rc": "A5-RC-04, A5-RC-03",
+        "evidence": "1. 在旧主集群节点上，发现仍有`gaussdb`进程在运行，监听端口15400，且`ps`输出显示其启动时间早于倒换时间。证明`gs_ctl stop`未完全生效。2. 检查备集群历史监控，发现倒换前3小时内，`replay_lag`持续在小时级别，且越来越大。3. 结合两者：旧主进程未停（A5-RC-04）持续产生数据，备库有巨大延迟未追齐（A5-RC-03）。倒换触发后，形成短暂双主，双方写入同一共享存储（或基于复制的数据文件），导致数据页覆盖和checksum失效。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即停止所有集群节点进程，从最近的可靠备份中恢复数据。修复流程：1. 确保旧主集群所有进程被强制终止。2. 使用备份和归档日志，在备集群位置重建一致的数据副本。3. 重新初始化CM配置，以修复后的备集群作为新主启动。4. 恢复业务后，审查并增强倒换流程，增加进程存在性检查和强制终止步骤，并设置复制延迟硬性阈值作为倒换前提。",
+        "actions_taken": [
+          "在所有旧主节点执行 `kill -9 <gaussdb_pid>`",
+          "使用 `gs_basebackup` 从完好的备份介质重建DN数据目录",
+          "使用 `cm_ctl set --param --server -k cluster_status -v Normal` 配合其他命令重置集群状态",
+          "修改容灾剧本，增加 `pg_ctl stop` 后的进程检查循环和 `sync` 后延迟阈值检查"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

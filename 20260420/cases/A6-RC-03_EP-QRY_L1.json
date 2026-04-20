@@ -1,0 +1,123 @@
+{
+  "case_id": "A6-RC-03_EP-QRY_L1",
+  "rc_node": {
+    "id": "A6-RC-03",
+    "canonical_name": "内核bug致进程卡在系统调用"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-03",
+        "type": "RC",
+        "canonical_name": "内核bug致进程卡在系统调用",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-03",
+        "to": "OB-005",
+        "mechanism": "数据库后端进程在处理特定查询时，触发了一个内核级别的bug，导致进程在执行某个系统调用（如futex等待、文件I/O）时陷入无限等待状态，无法返回用户态，查询执行被永久挂起。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "由于多个后端进程被内核bug卡住，无法完成查询处理，导致应用端发起的请求长时间得不到响应，整体查询响应时间（P99/P999）从正常的毫秒级飙升至数十秒甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "GaussDB主节点查询响应时间飙升，因内核bug导致后端进程卡在系统调用",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_workers": "64",
+        "statement_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统触发告警，显示核心交易应用的数据库查询平均响应时间从5ms陡增至15秒，大量请求超时。应用日志显示大量数据库连接等待响应超时（statement_timeout）。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查数据库整体状态和活跃会话。发现大量会话状态为‘active’，但执行时间远超正常范围。尝试分析这些慢查询，发现它们并非复杂SQL，且执行计划正常。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, state, query_start, now()-query_start as duration, query FROM pg_stat_activity WHERE state='active' AND backend_type='client backend' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active' AND now()-query_start > interval '10 seconds';\""
+        ],
+        "findings": "发现超过20个会话的‘active’状态持续时间超过30秒，但查询语句非常简单（如单行点查）。这些会话的CPU使用率在操作系统层面显示为0%。",
+        "observed_obs": [
+          "OB-005",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (等待行锁被其他事务阻塞)：检查pg_locks视图，未发现这些被卡住的会话持有或等待任何用户表级别的锁。",
+          "B4-RC-02 (大量慢查询长期占用线程)：线程池监控显示仍有空闲工作线程，且被卡住的查询本身并非慢查询，其执行计划成本极低。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "怀疑是进程本身Hang住。对其中一个长时间‘active’但CPU为0的后端进程PID进行操作系统层面的深度诊断。使用strace跟踪其系统调用，发现进程卡在某个futex系统调用上，且没有任何进展。结合数据库日志和内核日志，发现同一时间点有多个后端进程出现类似情况。查询社区已知问题，发现与当前使用的操作系统内核版本（特定小版本）的一个已知bug匹配，该bug在特定并发场景下会导致futex等待异常。",
+        "commands_run": [
+          "strace -p <pid_of_hung_backend>",
+          "cat /var/log/messages | grep -i \"futex\" | tail -20",
+          "uname -a"
+        ],
+        "confirmed_rc": "A6-RC-03",
+        "evidence": "1. 多个后端进程状态为‘active’但执行无进展（OB-005）。2. strace跟踪显示这些进程均卡在‘futex(..., FUTEX_WAIT, ...)’系统调用，且参数显示其在等待一个不可能被唤醒的条件变量。3. 操作系统内核版本与已知存在该futex bug的版本完全一致。4. 重启单个受影响进程后，该进程恢复正常，但同一内核环境下其他进程随后也可能随机触发此问题，符合内核bug的特征。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时规避：在业务低峰期，分批重启受影响的数据库后端进程（通过pg_terminate_backend）。长期解决：联系操作系统供应商，升级内核至已修复该bug的版本。在升级前，调整数据库连接池配置，降低单个节点的连接并发压力，以减少触发该内核bug的概率。",
+        "actions_taken": [
+          "在业务低峰期，使用 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE state='active' AND now()-query_start > interval '300 seconds';` 清理僵尸进程。",
+          "安排停机窗口，将数据库服务器操作系统内核升级至推荐版本。",
+          "优化应用连接池配置，将最大连接数从1000降至800，并设置更快的空闲连接超时。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

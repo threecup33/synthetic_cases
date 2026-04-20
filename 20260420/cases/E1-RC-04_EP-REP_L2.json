@@ -1,0 +1,133 @@
+{
+  "case_id": "E1-RC-04_EP-REP_L2",
+  "rc_node": {
+    "id": "E1-RC-04",
+    "canonical_name": "归档命令长期失败"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-04",
+        "type": "RC",
+        "canonical_name": "归档命令长期失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-04",
+        "to": "OB-037",
+        "mechanism": "归档脚本配置的远程存储路径权限错误，导致每次执行归档命令（archive_command）时都因权限不足而失败，返回非零退出码。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令持续失败，导致已写满的WAL段文件（.xlog）无法被成功归档并删除。主库会持续生成新的WAL文件，但旧的WAL文件因未归档而堆积在pg_xlog目录下，导致该目录占用空间持续快速增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-034",
+        "mechanism": "WAL目录空间被未归档的旧文件占满，导致主库无法写入新的WAL日志。这阻塞了所有需要生成WAL的事务提交，进而导致WAL发送进程（WAL sender）无法获取新的WAL数据发送给备库。备库的replay_lsn因此停滞不前，与主库的sent_lsn差距（复制延迟）持续增大。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "归档命令权限错误导致WAL堆积与主备延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "gs_archive -X log -D /data/gaussdb/data/db1 -C \"scp %p backup_server:/archive/%f\"",
+        "wal_keep_segments": "1024",
+        "max_size_for_xlog_prune": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主备集群间复制延迟（replay_lag）持续升高，已超过10分钟，且延迟曲线呈线性增长趋势。同时收到备库日志中关于等待WAL的告警。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库，首先检查主备复制状态和WAL发送进程。发现备库的replay_lsn长时间未变化，而主库的current_lsn仍在增长，但sent_lsn与replay_lsn的差值在持续扩大。检查WAL发送进程状态，发现进程存在但似乎处于等待状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, state, sent_location, write_location, flush_location, replay_location FROM pg_stat_get_wal_senders();\"",
+          "gsql -d postgres -c \"SELECT pg_current_xlog_location();\"",
+          "du -sh /data/gaussdb/data/db1/pg_xlog/",
+          "df -h /data"
+        ],
+        "findings": "1. WAL发送进程状态为‘streaming’，但sent_location与主库current_xlog_location差距不大，而备库replay_location远落后。2. pg_xlog目录占用空间异常，达到120GB，远超正常范围。3. 数据盘剩余空间不足5%。",
+        "observed_obs": [
+          "OB-034",
+          "OB-025",
+          "OB-024"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-02",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": "1. 排除E1-RC-01（网络带宽不足）：检查网络监控，主备间带宽使用率正常，无丢包。2. 排除E1-RC-02（备库I/O不足）：检查备库I/O监控和pg_stat_database_conflicts，未发现明显I/O瓶颈或冲突。3. 排除E1-RC-03（大事务）：查询pg_stat_activity和当前长事务，未发现运行时间极长、产生大量WAL的事务。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "WAL目录异常增长是直接线索。检查数据库日志（pg_log），发现大量连续的归档失败错误。进一步检查归档命令的执行情况和配置。",
+        "confirmed_rc": "E1-RC-04",
+        "evidence": "1. 主库日志（/data/gaussdb/data/db1/pg_log/postgresql-*.log）中持续出现错误：'archive command failed with exit code 1'，并伴随'scp: Permission denied'的详细错误。2. 手动执行归档命令 `gs_archive -X log -D /data/gaussdb/data/db1 -C 'scp /data/gaussdb/data/db1/pg_xlog/0000000100000001000000AA backup_server:/archive/0000000100000001000000AA'`，同样返回权限错误。3. 检查备份服务器（backup_server）上的/archive目录，发现属主和权限被意外修改，运行数据库的操作系统用户（例如omm）无写入权限。这导致归档命令长期失败，WAL无法清理。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复归档目标路径权限，并清理积压的WAL文件以恢复复制。",
+        "actions_taken": [
+          "在备份服务器上，修正/archive目录的权限：`chown omm:dbgrp /archive && chmod 750 /archive`。",
+          "手动执行一次成功的归档测试：`gs_archive -X log -D /data/gaussdb/data/db1 -C 'scp %p backup_server:/archive/%f' -t`。",
+          "观察数据库日志，确认归档命令开始成功执行，旧的WAL段文件被逐步归档和删除。",
+          "监控显示pg_xlog目录大小开始下降，主库的WAL发送恢复，备库的replay_lsn开始追赶，复制延迟逐渐减少直至归零。",
+          "建议后续增加对归档成功率的监控，并设置合理的max_size_for_xlog_prune作为防护。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

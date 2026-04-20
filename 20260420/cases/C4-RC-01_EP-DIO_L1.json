@@ -1,0 +1,120 @@
+{
+  "case_id": "C4-RC-01_EP-DIO_L1",
+  "rc_node": {
+    "id": "C4-RC-01",
+    "canonical_name": "随机读负载突增"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C4-RC-01",
+        "type": "RC",
+        "canonical_name": "随机读负载突增",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-031",
+        "type": "OB",
+        "canonical_name": "存储读写延迟突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-01",
+        "to": "OB-031",
+        "mechanism": "业务应用启动了一个新的报表生成任务，该任务并发执行大量基于非索引列的随机点查询，导致存储设备（如SSD）的随机读IOPS需求瞬间超出其稳态处理能力，引发读写延迟显著上升。"
+      },
+      {
+        "from": "OB-031",
+        "to": "OB-028",
+        "mechanism": "存储设备读写延迟的突增，直接导致操作系统层面监控到的磁盘I/O等待时间（await）指标持续处于高位，因为数据库进程（如backend进程）在发起I/O请求后，需要等待更长时间才能获得存储设备的响应。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "报表任务引发随机读风暴导致数据库I/O延迟告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "64MB",
+        "checkpoint_timeout": "15min",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，显示数据库主节点（Primary）所在服务器的磁盘I/O等待时间（await）指标持续超过100ms，已超过20分钟，告警阈值为50ms。同时，业务侧反馈部分查询响应变慢。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主节点服务器，使用iostat命令确认了磁盘await指标确实持续高位。随后连接到数据库，检查当前活跃会话和系统负载。",
+        "commands_run": [
+          "iostat -x 1 10",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_stat_activity WHERE state NOT LIKE 'idle%' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, seq_scan, seq_tup_read, idx_scan FROM dbe_perf.stat_all_tables WHERE schemaname NOT IN ('pg_catalog', 'dbe_perf') ORDER BY seq_tup_read DESC LIMIT 10;\""
+        ],
+        "findings": "iostat显示磁盘util接近100%，await在120ms左右。数据库中发现大量状态为‘active’的会话，执行着结构相似但WHERE条件值不同的SELECT语句，目标表是同一张大型报表基础表。stat_all_tables视图显示该表的seq_scan（全表扫描）计数正常，但idx_scan（索引扫描）计数在过去几分钟内急剧上升。",
+        "observed_obs": [
+          "OB-018",
+          "OB-031"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-02",
+          "C4-RC-03",
+          "C4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-02：检查pg_stat_bgwriter和最近checkpoint时间，未发现异常密集的checkpoint活动。C4-RC-03：shared_buffers配置为32GB，结合pg_buffercache视图采样分析，目标表的热点数据缓存命中率较高，排除因shared_buffers过小导致大量物理读的可能。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA进一步分析问题SQL的执行计划，并与应用团队沟通，确认了突增负载的来源。",
+        "confirmed_rc": "C4-RC-01",
+        "evidence": "1. 对一条典型活跃SQL执行`EXPLAIN (ANALYZE, BUFFERS) ...`，显示其使用了索引扫描，但`Buffers: shared hit=XX read=大量`表明产生了大量物理读（read）。2. 该索引并非高选择性聚集索引，导致大量随机IO。3. 与应用团队确认，在告警开始时间点，一个新的后台报表生成服务上线，该服务并发发起数十个线程，每个线程执行大量基于用户ID（散列分布）的点查询，这正是随机读负载的源头。4. 在负载突增期间，存储设备的监控显示随机读IOPS达到了平时峰值的3倍以上，触及性能瓶颈。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时限制并发报表任务，长期优化数据访问模式或升级存储。",
+        "actions_taken": [
+          "1. 与应用团队协调，立即暂停或限流新上线的报表生成任务。",
+          "2. 建议应用侧将随机点查询改为批量查询，或调整任务调度，避免集中爆发。",
+          "3. 评估存储性能指标，如长期存在此类需求，考虑升级存储硬件（如更换更高IOPS的SSD）或使用读写分离将报表查询路由至备库。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,121 @@
+{
+  "case_id": "C1-RC-01_EP-QRY_L1",
+  "rc_node": {
+    "id": "C1-RC-01",
+    "canonical_name": "大量并发全表扫描"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C1-RC-01",
+        "type": "RC",
+        "canonical_name": "大量并发全表扫描",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C1-RC-01",
+        "to": "OB-016",
+        "mechanism": "多个应用会话同时发起对大型表的全表扫描（Seq Scan），每个扫描进程都需要遍历所有数据页并进行过滤计算，导致CPU核心被密集的计算任务完全占用，系统整体CPU使用率持续超过90%。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-004",
+        "mechanism": "由于CPU资源被大量全表扫描进程耗尽，其他正常查询（包括部分全表扫描查询自身）无法及时获得CPU时间片，查询执行被严重延迟，导致整体查询响应时间从毫秒级飙升至秒级甚至分钟级。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高并发全表扫描耗尽CPU资源导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB",
+        "cpu_cores": "16"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务监控系统触发告警，多个核心应用的数据库查询响应时间（P99）从平时的50ms左右突然升高至5秒以上，大量用户操作超时。告警集中在主库节点。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先检查数据库负载和会话状态，排除锁等待和I/O瓶颈。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT datname, pid, usename, application_name, client_addr, query_start, query FROM pg_stat_activity WHERE state='active' AND query NOT LIKE '%pg_stat_activity%' ORDER BY query_start;\"",
+          "top -H -p `head -1 /home/omm/data/dbnode/postmaster.pid`"
+        ],
+        "findings": "1. `pg_stat_activity` 显示有超过30个活跃会话，其查询语句模式相似，都在对同一张超过1亿行的大表（`user_behavior_log`）进行条件查询，但WHERE条件字段各不相同。2. `top`命令显示，多个`gaussdb`进程CPU使用率接近100%，系统整体load average达到25（远超16核）。3. 会话状态多为`active`，且`wait_event_type`多为`CPU`，无明显锁或I/O等待。",
+        "observed_obs": [
+          "OB-016",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-02",
+          "C1-RC-03",
+          "C1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-02 (高并发短查询CPU争抢)：检查发现活跃查询并非简单的点查，而是对大数据表的复杂过滤，执行时间本应较长，不符合‘短查询’特征。",
+          "C1-RC-03 (autovacuum进程CPU占用过高)：通过`pg_stat_activity`查询，未发现autovacuum worker进程处于活跃状态，且相关表近期无大量更新，排除此可能。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析慢查询的执行计划，确认CPU消耗的来源。",
+        "confirmed_rc": "C1-RC-01",
+        "evidence": "对其中一个慢查询执行`EXPLAIN (ANALYZE, BUFFERS) SELECT ... FROM user_behavior_log WHERE ...`，发现其执行计划为`Seq Scan on user_behavior_log`，且执行时间中绝大部分为`Execution Time`，过滤了大量行（Rows Removed by Filter）。同时，检查`pg_stat_user_tables`确认`user_behavior_log`表在相关查询字段上缺少索引：`SELECT schemaname, tablename, indexname FROM pg_indexes WHERE tablename = 'user_behavior_log';` 结果中无对应索引。结合之前观察到的数十个类似查询并发执行，确认为大量并发全表扫描导致CPU资源耗尽。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时通过终止部分会话缓解，长期通过添加索引和优化查询避免全表扫描。",
+        "actions_taken": [
+          "1. 紧急操作：使用`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%user_behavior_log%' AND state='active' AND pid <> pg_backend_pid();` 终止部分并发全表扫描会话，立即降低CPU负载。",
+          "2. 索引优化：与开发团队确认查询模式后，在`user_behavior_log`表的常用过滤字段（如`action_type`, `create_time`）上创建复合索引：`CREATE INDEX idx_log_action_time ON user_behavior_log(action_type, create_time);`。",
+          "3. 应用优化：推动应用修改，将部分实时全表扫描查询改为基于时间范围的查询，并考虑将历史数据归档。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

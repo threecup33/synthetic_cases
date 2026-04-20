@@ -1,0 +1,161 @@
+{
+  "case_id": "E3-RC-02_EP-CLU_L3",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-039",
+        "mechanism": "DBA在备DN节点执行`gs_basebackup`进行物理备份，备份进程需要与主DN建立网络连接以拉取数据文件。网络中断导致备份进程与主DN的连接断开，同时该网络中断也影响了CM（Cluster Manager）与备DN之间的心跳通信，导致CM无法收到备DN的心跳响应，连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM在连续多个心跳周期（例如默认5次）内未收到备DN的响应，根据集群管理协议，CM判定该备DN节点已下线，并更新集群状态视图，触发DN下线事件。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-044",
+        "mechanism": "CM检测到备DN下线后，认为当前集群的DN副本数不足以保证高可用，需要触发选主流程以重新选举一个主DN。但由于网络分区，CM与剩余DN节点的通信也不稳定，导致选主消息无法在法定节点间达成一致，选主流程反复启动但无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-045",
+        "mechanism": "选主流程长时间无法完成，导致集群在超过预设的超时时间后，仍然没有成功选举出主DN。此时，所有DN节点均处于等待或候选状态，没有节点能提供读写服务，集群进入无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-041",
+        "mechanism": "集群处于无主状态，意味着没有可用的数据服务节点（DN）来处理客户端请求。CM将集群整体状态标记为不可用，并拒绝所有新的业务连接请求，集群对外表现为完全不可用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E3-RC-01",
+      "wrong_rc_name": "前置环境条件检查未通过",
+      "supporting_obs": [
+        "OB-040",
+        "OB-041"
+      ],
+      "refutation_evidence": "DBA检查了运维操作（`gs_basebackup`）开始前的日志。在`$GAUSSLOG/pg_log/dn_6001/postgresql-*.log`中，没有发现备份进程因环境检查（如磁盘空间、权限、版本）失败而退出的记录。相反，日志显示备份进程已成功启动并开始传输数据（`streaming replication successfully connected to primary`），随后才出现`could not receive data from WAL stream: Connection timed out`的错误。这表明操作开始时环境是满足条件的，故障发生在执行过程中。"
+    }
+  ],
+  "narrative": {
+    "title": "执行物理备份时网络中断触发集群无主不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "500",
+        "cmserver_heartbeat_timeout": "5s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态异常”告警，显示集群状态为不可用。业务应用反馈所有数据库连接失败，报错“FATAL: The cluster is unavailable.”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA立即登录CM节点，使用`cm_ctl query -Cv`查看集群状态。发现集群状态为`Unavailable`，DN实例列表中，主DN状态为`Unknown`，两个备DN一个状态为`Down`，另一个为`Pending`。告警日志显示有DN下线及选主失败事件。同时，DBA回忆起故障发生前，正在其中一个备DN节点上执行全量物理备份命令`gs_basebackup`。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "tail -100 $GAUSSLOG/cm/cm_agent/current/cm_agent.log",
+          "tail -100 $GAUSSLOG/cm/cm_server/current/cm_server.log"
+        ],
+        "findings": "CM日志显示：1. 备DN_6002心跳连续超时，被标记为Down。2. 随后触发选主，但日志中反复出现“waiting for vote response from dn_xxxx”和“election timeout, restart election”。集群无主。",
+        "observed_obs": [
+          "OB-040",
+          "OB-044",
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "E3-RC-01",
+          "E3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E3-RC-01 (通过检查备份开始日志，未发现环境检查失败)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA登录发生故障的备DN节点（6002），检查系统日志和数据库日志。首先排除了本地磁盘满或OOM的可能。接着检查网络连通性，发现该节点与CM节点及主DN节点之间的网络存在严重丢包和延迟。同时，在数据库日志中发现了备份进程因网络超时而中断的记录。结合CM心跳超时的日志时间点，确认网络中断与运维操作（备份）同时发生，且是导致心跳丢失和备份失败的共同原因。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 在备DN_6002上执行`ping -c 10 <CM_IP>`和`ping -c 10 <Primary_DN_IP>`，显示80%的包丢失，延迟高达数秒。2. 备DN日志`$GAUSSLOG/pg_log/dn_6002/postgresql-*.log`中，在故障时间点有记录：`gs_basebackup: could not receive data from WAL stream: Connection timed out`。3. 系统日志`/var/log/messages`显示同一时间点有网络接口`eth0`的`carrier lost`和`link becomes ready`的波动记录。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 立即联系网络团队，检查并修复底层网络设备（交换机）的故障端口，恢复网络稳定性。2. 网络恢复后，通过CM手动执行`cm_ctl switchover -n <node_id>`，指定一个健康的备DN提升为主DN，快速恢复集群服务。3. 待集群稳定后，重新执行中断的备份任务。4. 制定运维规范：在执行可能影响集群心跳或稳定性的运维操作（如大数据量备份、迁移）前，需在监控中设置更敏感的网络健康度告警，并评估在业务低峰期进行。",
+        "actions_taken": [
+          "修复底层网络故障",
+          "使用cm_ctl switchover手动恢复集群",
+          "重新执行备份操作"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

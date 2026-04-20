@@ -1,0 +1,163 @@
+{
+  "case_id": "B3-RC-03_EP-LCK_L3",
+  "rc_node": {
+    "id": "B3-RC-03",
+    "canonical_name": "锁获取顺序不一致致死锁"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B3-RC-03",
+        "type": "RC",
+        "canonical_name": "锁获取顺序不一致致死锁",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B3-RC-03",
+        "to": "OB-010",
+        "mechanism": "两个并发事务以不同的顺序请求对相同两行数据的行级排他锁（FOR UPDATE），导致每个事务都持有一个锁并等待另一个锁，形成循环等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-005",
+        "mechanism": "事务因等待对方持有的锁而进入阻塞状态，无法继续执行，在 pg_stat_activity 中显示为 `waiting` 状态且持续时间不断增长。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "被死锁阻塞的事务无法完成，导致依赖这些事务返回结果的客户端请求超时或响应时间显著变长，整体业务接口延迟升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-014",
+        "mechanism": "前端应用因查询未返回而不断重试或发起新请求，新连接持续建立并执行查询，这些新查询因等待锁或资源而排队，导致线程池队列长度增加。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-011",
+        "mechanism": "GaussDB 的死锁检测器（deadlock_timeout 后触发）检测到锁的循环等待依赖关系，主动终止其中一个事务并记录死锁详细信息到 pg_log 中。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B3-RC-01",
+      "wrong_rc_name": "长事务未及时提交持锁",
+      "supporting_obs": [
+        "OB-010",
+        "OB-005"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，查询 `SELECT pid, usename, application_name, state, xact_start, query_start, query FROM dbe_perf.session_stat_activity WHERE state = 'active' AND waiting = 't';` 发现阻塞会话的 `xact_start` 时间并不长（均在几分钟内），且应用日志显示事务逻辑设计为短事务。同时，检查 `pg_stat_activity` 中未发现持有锁但长时间 idle in transaction 的会话，排除了长事务持锁导致阻塞的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "并发转账业务因锁顺序不一致触发死锁导致服务延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "deadlock_timeout": "1s",
+        "max_connections": "500",
+        "thread_pool_attr": "'16,2,0'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统显示核心转账服务的平均响应时间从正常的50ms飙升至超过2秒，告警触发。同时，应用日志中开始出现 `ERROR:  deadlock detected` 的数据库报错信息。",
+        "observed_obs": [
+          "OB-004",
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA 首先登录主库，检查当前活动会话和锁等待情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, state, wait_event_type, wait_event, query FROM dbe_perf.session_stat_activity WHERE state NOT LIKE 'idle%' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT w1.pid AS waiting_pid, w1.usename AS waiting_user, w1.query AS waiting_query, w2.pid AS blocking_pid, w2.usename AS blocking_user, w2.query AS blocking_query FROM dbe_perf.waiting_locks w1 JOIN dbe_perf.waiting_locks w2 ON w1.locktype = w2.locktype AND w1.database = w2.database AND w1.relation = w2.relation AND w1.page = w2.page AND w1.tuple = w2.tuple AND w1.virtualxid = w2.virtualxid AND w1.transactionid = w2.transactionid AND w1.classid = w2.classid AND w1.objid = w2.objid AND w1.objsubid = w2.objsubid WHERE NOT w1.granted AND w2.granted;\"",
+          "tail -n 50 /gaussdb/data/pg_log/postgresql-*.log | grep -A 5 -B 2 \"deadlock detected\""
+        ],
+        "findings": "1. 发现多个活跃会话处于 `active` 且 `waiting` 状态，等待事件为 `Lock`。2. 锁等待查询显示存在循环等待：会话A等待会话B持有的行锁，会话B等待会话A持有的另一个行锁。3. 日志中确认了死锁信息，涉及两个更新 `accounts` 表的转账事务。事务1试图先锁用户1再锁用户2，事务2试图先锁用户2再锁用户1。",
+        "observed_obs": [
+          "OB-010",
+          "OB-005",
+          "OB-011"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01：检查后发现阻塞会话的事务开始时间都很短，并非长事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "分析死锁日志和应用代码逻辑，确认根本原因。",
+        "confirmed_rc": "B3-RC-03",
+        "evidence": "1. 死锁日志详细显示了两条 `UPDATE accounts SET balance = ... WHERE user_id = ...` 语句形成的锁等待环。2. 与开发人员核对代码，发现实现“双向转账”和“多笔收款合并”的两个后台服务，在处理涉及相同两个用户账户的场景时，由于业务逻辑不同，对 `user_id` 的更新排序策略不一致：服务A总是按 `user_id` 升序处理，服务B总是按交易时间关联的 `user_id` 顺序处理。当高并发时，两者以相反顺序请求行锁，触发了经典的双线程死锁条件。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复锁获取顺序，消除死锁条件，并临时缓解影响。",
+        "actions_taken": [
+          "紧急方案：通知应用侧暂时降低相关服务的并发度。",
+          "根本方案：推动应用开发修改代码，对于 `accounts` 表的行锁获取，统一约定按照 `user_id` 升序的固定顺序进行。例如，在业务逻辑层先对需要更新的 `user_id` 列表进行排序。",
+          "验证：修改发布后，在测试环境进行高并发压测，使用 `pg_stat_activity` 和死锁日志监控，确认未再出现同类死锁。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

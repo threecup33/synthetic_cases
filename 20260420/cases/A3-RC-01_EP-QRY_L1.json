@@ -1,0 +1,119 @@
+{
+  "case_id": "A3-RC-01_EP-QRY_L1",
+  "rc_node": {
+    "id": "A3-RC-01",
+    "canonical_name": "网络抖动致选主超时"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-01",
+        "type": "RC",
+        "canonical_name": "网络抖动致选主超时",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-01",
+        "to": "OB-044",
+        "mechanism": "集群管理组件（CM）在检测到主DN异常后，启动选主流程。由于网络间歇性丢包和延迟，导致各节点间的心跳和投票报文传输超时或丢失，选主流程无法在规定时间内达成多数派共识，流程持续重试或挂起，无法选出新的主DN。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-004",
+        "mechanism": "选主流程未完成，导致数据节点（DN）处于无主状态。客户端发来的读写请求无法被任何DN处理，连接在协调节点（CN）处排队等待，最终表现为查询响应时间异常升高，直至连接超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络抖动导致DN选主超时，引发集群查询响应异常",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "cmserver_heartbeat_timeout": "10s",
+        "cmserver_connect_timeout": "15s",
+        "cmserver_ha_connect_timeout": "20s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警，多个关键业务查询响应时间从平均100ms飙升至30秒以上，大量请求超时失败。用户投诉应用卡顿。通过gsql连接CN节点执行简单查询也出现明显延迟。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录CN节点，检查当前活动会话和集群状态。发现大量会话状态为‘active’，但查询语句长时间无进展。尝试连接具体DN节点失败。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT datname, pid, usename, application_name, state, query, now()-query_start as duration FROM dbe_perf.session WHERE state='active' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT node_name, node_type, node_host, node_port, status FROM pgxc_node;\"",
+          "gs_ctl query -D /gaussdb/data/dn1"
+        ],
+        "findings": "1. CN上存在大量长时间运行的active会话，查询语句为简单的业务SQL。2. pgxc_node视图中，三个DN节点的状态均为‘unknown’。3. 直接连接DN1端口失败，提示‘Connection refused’。",
+        "observed_obs": [
+          "OB-005",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A4-RC-03",
+          "A1-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A4-RC-03 (CN与DN连接中断)：虽然现象符合，但所有DN同时失联，且CN本身网络正常，指向DN侧或网络底层问题。A1-RC-02 (网络分区致多数派DN失联)：可能性较高，需要进一步检查CM和网络。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "检查集群管理组件CM日志和操作系统网络状况。发现CM日志中频繁出现选主超时和心跳丢失的记录。同时，操作系统层面发现网卡有大量丢包和重传。",
+        "confirmed_rc": "A3-RC-01",
+        "evidence": "1. 查看CM Server日志（/var/log/cm/cm_server/）：发现大量 `[FATAL] cms send heartbeat to dn_6001 timeout` 和 `[WARNING] cms start leader election timeout` 记录，时间点与故障开始时间吻合。选举流程反复启动但未成功。2. 在CM Server节点执行 `netstat -s | grep -E 'segments retransmited|packet receive errors'`，发现重传报文和接收错误计数在故障期间急剧上升。3. 与基础设施团队确认，故障时段该机柜的TOR交换机存在短暂但频繁的端口闪断和广播风暴抑制动作。网络抖动导致CM节点间及CM与DN间的心跳和选举通信超时，选主流程（OB-044）无法完成，集群无主，进而导致所有查询超时（OB-004）。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调网络团队修复底层交换机故障，消除网络抖动源。待网络稳定后，手动通过CM工具重启集群选主流程。",
+        "actions_taken": [
+          "1. 联系网络运维团队，定位并修复引发广播风暴的异常服务器网卡及交换机配置。",
+          "2. 网络恢复后，登录CM主节点，使用命令 `cm_ctl restart -n all` 重启所有CM实例，触发新的健康检查和选主流程。",
+          "3. 监控 `cm_ctl query -Cv` 输出，确认三个DN节点状态陆续恢复为‘Normal’，且主DN选举成功。",
+          "4. 应用侧验证业务查询响应时间恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

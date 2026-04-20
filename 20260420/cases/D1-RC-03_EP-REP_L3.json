@@ -1,0 +1,164 @@
+{
+  "case_id": "D1-RC-03_EP-REP_L3",
+  "rc_node": {
+    "id": "D1-RC-03",
+    "canonical_name": "逻辑复制冲突未正确处理"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D1-RC-03",
+        "type": "RC",
+        "canonical_name": "逻辑复制冲突未正确处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-038",
+        "type": "OB",
+        "canonical_name": "逻辑复制槽积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D1-RC-03",
+        "to": "OB-038",
+        "mechanism": "逻辑复制冲突（如主键冲突）导致备库回放进程（walsender）暂停，无法消费主库发送的WAL日志，使得逻辑复制槽中的WAL位置（restart_lsn）停滞不前，日志持续积压。"
+      },
+      {
+        "from": "OB-038",
+        "to": "OB-035",
+        "mechanism": "逻辑复制槽积压导致主库的WAL发送进程（walsender）因备库长时间无确认而超时，最终被主库强制断开连接，以防止主库WAL无限保留。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-005",
+        "mechanism": "WAL发送进程断开后，主库上依赖该复制槽的DDL操作（如DROP TABLE）或VACUUM操作，会因等待复制槽推进而被阻塞，在pg_stat_activity中显示为长时间running状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-012",
+        "mechanism": "被阻塞的DDL操作持有AccessExclusiveLock，后续对该表的所有DML操作（INSERT/UPDATE/DELETE）都会因等待该锁而超时，触发lock_timeout错误。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-034",
+        "mechanism": "主库上对关键业务表的DML操作因锁等待超时而失败或重试，导致事务提交变慢，WAL生成速度受影响。同时，由于复制链路中断，备库无法接收新的WAL，sent_lsn与replay_lsn的差距持续拉大，复制延迟监控告警持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "D1-RC-01",
+      "wrong_rc_name": "主备切换旧主未完全停止（脑裂）",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "使用 cm_ctl query 和 gsql 分别连接主备库，确认集群角色稳定，未发生切换。查询 pg_controldata 显示两库的Timeline ID一致且未递增。检查主备库pg_log均无‘promoting’或‘new timeline’相关日志，排除了脑裂导致数据分叉进而引发复制问题的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "逻辑复制冲突致WAL发送中断引发主备延迟与业务锁超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "logical",
+        "max_connections": "1000",
+        "max_replication_slots": "10",
+        "lock_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发‘主备复制延迟持续升高’告警，延迟曲线从几分钟陡增至数小时。同时，业务应用日志开始出现‘Lock wait timeout’错误。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库，首先检查复制状态和集群健康度。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"",
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT slot_name, plugin, slot_type, database, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;\""
+        ],
+        "findings": "pg_stat_replication视图为空，表明WAL发送进程已断开。cm_ctl显示集群状态为Normal，主备角色正常。pg_replication_slots显示名为‘sub_app_to_report’的逻辑复制槽状态为active，但restart_lsn在过去几小时内未变化，存在严重积压。",
+        "observed_obs": [
+          "OB-035",
+          "OB-038"
+        ],
+        "hypotheses_considered": [
+          "D1-RC-01",
+          "D1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "D1-RC-01 (通过检查集群角色和Timeline ID排除脑裂)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦逻辑复制槽问题，检查备库回放日志和主库被阻塞的进程。",
+        "confirmed_rc": "D1-RC-03",
+        "evidence": "1. 登录备库，检查pg_log，发现大量错误日志：‘ERROR: duplicate key value violates unique constraint \"pk_report_table\" on table \"report_table\"’，确认存在逻辑复制冲突。2. 返回主库，查询pg_stat_activity，发现一个VACUUM进程状态为‘active’，等待事件为‘ReplicationSlotDrop’。该进程因等待逻辑复制槽‘sub_app_to_report’推进而被挂起。3. 该VACUUM进程正试图清理‘report_table’表，并持有AccessExclusiveLock。这正是导致后续业务DML操作锁等待超时(OB-012)的直接原因。根因为备库上的逻辑复制冲突未被应用层或监控正确处理，导致回放停止，进而引发连锁反应。"
+      },
+      {
+        "phase": "resolution",
+        "description": "解决逻辑复制冲突，恢复复制链路。",
+        "actions_taken": [
+          "在备库上使用 gsql 连接订阅端数据库，执行 SELECT * FROM pg_replication_origin_status 确认冲突位置。",
+          "根据业务规则，在备库上手动处理冲突数据（例如，使用逻辑复制提供的冲突解决函数，或跳过有冲突的事务）。",
+          "在备库上执行 ALTER SUBSCRIPTION sub_app_to_report SKIP (lsn) 跳过已处理的冲突点。",
+          "观察备库pg_log确认回放恢复，主库pg_stat_replication视图重现WAL发送进程，复制延迟开始下降。",
+          "建议业务侧完善逻辑复制冲突检测与自动处理机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

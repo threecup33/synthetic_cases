@@ -1,0 +1,132 @@
+{
+  "case_id": "B4-RC-04_EP-THR_L2",
+  "rc_node": {
+    "id": "B4-RC-04",
+    "canonical_name": "连接数超过线程池容量"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B4-RC-04",
+        "type": "RC",
+        "canonical_name": "连接数超过线程池容量",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B4-RC-04",
+        "to": "OB-015",
+        "mechanism": "应用端连接池配置过大，并发连接请求数超过数据库线程池配置的 max_thread_num，导致所有工作线程被占用，活跃线程数达到上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "所有工作线程被占用后，新到达的查询请求无法立即获得执行线程，必须在队列中等待，导致查询的整体响应时间（包含等待时间）显著升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-014",
+        "mechanism": "由于查询响应时间变长，每个查询占用线程的时间增加，导致线程周转率下降，新请求在队列中的等待时间变长，队列积压现象更加明显和持续。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "应用连接池配置过大导致线程池队列积压与查询响应延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_attr": "'16,2,(cpubind:0-3)'",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库主节点查询平均响应时间（P99）从正常的10ms内飙升至超过5秒。同时，应用侧反馈部分业务接口超时。登录数据库后，使用 gsql 连接时偶现连接缓慢。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查数据库负载和资源使用情况，排除CPU、内存、磁盘I/O等基础资源瓶颈。然后聚焦于数据库内部的并发处理能力。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE node_name = 'dn_6001';\"",
+          "gsql -d postgres -c \"SHOW thread_pool_attr;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.global_threadpool_status;\""
+        ],
+        "findings": "1. pg_stat_activity 显示大量（约300个）状态为 'active' 的会话。2. thread_wait_status 显示大量线程状态为 'wait cmd'。3. thread_pool_attr 配置为 '16,2,(cpubind:0-3)'，表示线程池大小为16。4. global_threadpool_status 显示 'stream_thread_num' 为16（已达上限），'waiting_task_cnt' 队列中有超过50个任务在等待。",
+        "observed_obs": [
+          "OB-015",
+          "OB-014",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B4-RC-01",
+          "B4-RC-02",
+          "B4-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "B4-RC-01：线程池大小16对于当前硬件（4核）是常规配置，非明显不足。",
+          "B4-RC-02：检查 pg_stat_activity 中 active 会话的 query 和执行时间，未发现大量异常慢查询。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "确认线程池饱和的根本原因是并发连接数超过了线程池的处理能力。",
+        "confirmed_rc": "B4-RC-04",
+        "evidence": "1. 与应用团队确认，其业务服务在高峰时段启动了50个实例，每个实例连接池配置为 minIdle=10, maxTotal=20。理论最大连接数可达1000。2. 对比数据库 max_connections(5000) 和实际并发活跃连接数（~300），连接数并未超过数据库总连接限制，但远超过线程池工作线程数（16）。3. 在压力测试中，逐步增加并发连接发起简单查询，观察到当并发连接数超过20时，global_threadpool_status 中的 waiting_task_cnt 开始线性增长，与生产现象吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调应用与数据库配置，限制并发连接数，并优化线程池配置。",
+        "actions_taken": [
+          "紧急措施：与应用团队协调，临时将应用连接池的 maxTotal 参数从20下调至8，总理论连接数从1000降至400，以快速缓解队列压力。",
+          "配置优化：评估业务负载模式后，将数据库的 thread_pool_attr 参数从 '16,2,(cpubind:0-3)' 调整为 '32,4,(cpubind:0-7)'，增加工作线程数和分组，以匹配更高的并发请求。",
+          "长期规划：推动应用架构优化，引入连接中间件或优化业务逻辑，减少不必要的数据库连接持有时间，并建立连接池配置与数据库线程池容量的联动评审机制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

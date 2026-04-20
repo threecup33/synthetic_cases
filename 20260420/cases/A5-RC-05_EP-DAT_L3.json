@@ -1,0 +1,169 @@
+{
+  "case_id": "A5-RC-05_EP-DAT_L3",
+  "rc_node": {
+    "id": "A5-RC-05",
+    "canonical_name": "备集群资源不足无法启动"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-05",
+        "type": "RC",
+        "canonical_name": "备集群资源不足无法启动",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-05",
+        "to": "OB-019",
+        "mechanism": "容灾倒换时，备集群节点内存资源严重不足（如物理内存远小于主集群配置），当DN进程尝试启动并加载数据到shared_buffers时，内存需求瞬间超过物理内存上限，触发操作系统OOM Killer。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-056",
+        "mechanism": "OOM Killer强制终止了备集群DN进程（gaussdb），导致该DN实例异常退出，进程消失。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳检测发现备集群的DN进程已不存在，连续多次心跳超时后，CM将该DN标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在容灾倒换场景下，备集群本身节点数就少（例如仅2节点），一个DN被CM检测下线后，导致集群无法满足多数派存活要求，整个备集群进入不可用状态，无法对外提供服务。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-048",
+        "mechanism": "在集群不可用状态下，运维人员尝试通过gsql连接进行数据校验或巡检时，连接请求被拒绝或超时。但运维脚本可能在连接失败前，从之前建立的连接中获取到了部分数据页信息，这些信息可能来自故障前的内存缓存或损坏的TCP包，被误报为checksum校验失败。更常见的是，监控系统在集群不可用期间，对之前采集的、但未及时处理的数据进行校验，触发了checksum告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA检查了容灾网络链路监控，发现网络带宽和延迟均正常。进一步查询备集群故障前的日志（`/gaussdb/log/pg_log/`），使用 `grep -E 'wal sender|streaming'` 命令，未发现WAL sender进程异常断开或流复制中断的报错。相反，日志显示在DN进程退出前，流复制状态是正常的。这排除了因网络中断导致数据不同步，进而引发启动问题的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换因备集群内存不足触发OOM导致集群不可用及误报checksum告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 4,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "256MB",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "容灾演练启动倒换流程后，监控平台触发告警：在备集群的某个DN上检测到数据页checksum校验失败（OB-048）。同时，Zabbix监控显示该备集群所有节点状态异常。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试连接备集群进行验证。使用gsql连接备集群CN，连接失败，提示“无法连接到服务器”。通过ssh登录备集群节点，检查集群状态。",
+        "commands_run": [
+          "gsql -h standby_cn_ip -p 25308 -d postgres -U omm -W '******' -c 'select * from pg_stat_replication;'",
+          "cm_ctl query",
+          "ssh omm@standby_node 'tail -100 /gaussdb/log/cm/cm_agent.log'"
+        ],
+        "findings": "gsql连接被拒绝。cm_ctl query显示集群状态为“Unavailable”。CM Agent日志显示有DN状态为“Down”。",
+        "observed_obs": [
+          "OB-042",
+          "OB-041",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01 (证据见red_herrings部分)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于DN下线原因。登录被标记下线的备DN所在主机，检查操作系统日志和数据库日志。",
+        "commands_run": [
+          "ssh omm@failed_standby_dn_host 'sudo dmesg | tail -50'",
+          "ssh omm@failed_standby_dn_host 'grep -i \"killed process\" /var/log/messages'",
+          "ssh omm@failed_standby_dn_host 'free -h'",
+          "ssh omm@failed_standby_dn_host 'cat /gaussdb/data/dbnode/postgresql.conf | grep -E \"shared_buffers|work_mem\"'"
+        ],
+        "confirmed_rc": "A5-RC-05",
+        "evidence": "1. 操作系统dmesg和/var/log/messages中明确记录：\"Out of memory: Killed process XXXX (gaussdb)\"。2. 该备DN主机物理内存仅为32GB，而其postgresql.conf中配置的shared_buffers为32GB，未为操作系统和其他进程预留足够内存。3. 主集群对应DN的物理内存为64GB。容灾倒换时，备DN进程启动加载数据，瞬间内存需求超过物理上限，触发OOM Killer。"
+      },
+      {
+        "phase": "resolution",
+        "description": "根本原因是备集群硬件资源（内存）规划不足，且数据库参数配置未适配实际硬件。",
+        "actions_taken": [
+          "1. 临时方案：调整备集群故障DN的postgresql.conf，将shared_buffers从32GB降低至16GB。",
+          "2. 使用gs_ctl启动该DN：`gs_ctl start -D /gaussdb/data/dbnode -Z datanode`。",
+          "3. 观察CM状态恢复：`cm_ctl query`，等待集群状态恢复为Normal。",
+          "4. 长期方案：申请对备集群进行硬件扩容，将内存升级至与主集群同规格（64GB），并重新评估和调整所有内存相关参数。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

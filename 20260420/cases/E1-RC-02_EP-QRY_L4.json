@@ -1,0 +1,252 @@
+{
+  "case_id": "E1-RC-02_EP-QRY_L4",
+  "rc_node": {
+    "id": "E1-RC-02",
+    "canonical_name": "备库I/O能力不足（apply lag）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-02",
+        "type": "RC",
+        "canonical_name": "备库I/O能力不足（apply lag）",
+        "role": "root_cause"
+      },
+      {
+        "id": "C4-RC-05",
+        "type": "RC",
+        "canonical_name": "存储硬件性能退化",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-038",
+        "type": "OB",
+        "canonical_name": "逻辑复制槽积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-023",
+        "type": "OB",
+        "canonical_name": "共享内存使用率接近上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-012",
+        "type": "OB",
+        "canonical_name": "锁等待时间超过lock_timeout",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C4-RC-05",
+        "to": "E1-RC-02",
+        "mechanism": "备库存储硬件（磁盘）性能退化，导致其I/O吞吐和响应时间变差，无法及时回放主库发送的WAL日志，从而造成备库I/O能力不足，apply lag持续增加。"
+      },
+      {
+        "from": "E1-RC-02",
+        "to": "OB-034",
+        "mechanism": "备库I/O能力不足，无法及时消费和回放主库发送的WAL日志流，导致备库的replay_lsn持续落后于主库的sent_lsn，复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-038",
+        "mechanism": "主备复制延迟升高，意味着备库消费WAL的速度慢于主库生产WAL的速度。对于启用了逻辑复制的场景，逻辑解码进程产生的逻辑日志无法被下游及时消费，导致逻辑复制槽中的WAL段文件积压，无法被主库回收。"
+      },
+      {
+        "from": "OB-038",
+        "to": "OB-025",
+        "mechanism": "逻辑复制槽积压，导致其关联的WAL段文件无法被pg_wal目录清理，WAL段文件持续累积，使得pg_wal目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-023",
+        "mechanism": "WAL目录异常增长，占用了大量文件系统空间和内核缓存。同时，为了管理积压的WAL段文件，数据库需要更多的共享内存来维护WAL相关的元数据和缓冲区，导致共享内存使用率接近配置上限。"
+      },
+      {
+        "from": "OB-023",
+        "to": "OB-010",
+        "mechanism": "共享内存资源紧张，加剧了进程间对共享内存锁（如LWLock）的争抢。当多个后台进程（如WAL writer、checkpointer）或用户进程需要频繁访问共享内存时，更容易发生锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-012",
+        "mechanism": "锁等待的进程数量增多或单个锁被长时间持有，导致其他等待该锁的进程等待时间变长，最终超过了数据库配置的lock_timeout参数值，触发语句超时错误。"
+      },
+      {
+        "from": "OB-012",
+        "to": "OB-004",
+        "mechanism": "大量查询因等待锁超时而失败或长时间等待，从应用视角看，表现为查询响应时间异常升高，甚至出现超时错误，引发用户投诉。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E1-RC-01",
+      "wrong_rc_name": "网络带宽不足致同步延迟",
+      "supporting_obs": [
+        "OB-034"
+      ],
+      "refutation_evidence": "使用 `gsql -d postgres -c \"SELECT sender_sent_location, receiver_replay_location, sync_percent FROM pg_stat_get_wal_senders();\"` 查看WAL发送状态，发现sent_lsn与replay_lsn的差距在持续拉大，但使用 `sar -n DEV 1 5` 和 `ifstat` 监控主备间网络流量，发现网络带宽利用率仅为30%，且无丢包。同时，`ping` 测试主备间网络延迟稳定在1ms以内，排除了网络带宽或延迟问题。"
+    },
+    {
+      "wrong_rc_id": "E1-RC-03",
+      "wrong_rc_name": "大事务致WAL日志量突增",
+      "supporting_obs": [
+        "OB-025",
+        "OB-034"
+      ],
+      "refutation_evidence": "使用 `gsql -d postgres -c \"SELECT pid, xact_start, state, query FROM dbe_perf.session_history WHERE state = 'active' AND xact_start IS NOT NULL ORDER BY xact_start;\"` 检查长时间运行的事务，未发现运行时间超过1小时的大事务。同时，查询 `SELECT pg_current_wal_lsn(), pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')/1024/1024 as wal_size_mb;` 并结合 `pg_wal` 目录文件列表，发现WAL生成速率平稳，并未出现短时间内WAL日志量激增的情况，排除了大事务导致WAL洪峰的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "备库磁盘性能退化引发复制延迟连锁反应致查询超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_keep_segments": "1024",
+        "max_connections": "1000",
+        "shared_buffers": "16GB",
+        "lock_timeout": "30s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个业务查询出现超时，响应时间从平时的毫秒级飙升到数十秒甚至超时失败。监控大盘显示数据库主节点负载正常，但应用连接池报错增多。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA首先登录主库，检查当前活动会话和锁信息。发现大量会话处于‘active’状态，但实际执行时间很短，更多时间在等待。进一步检查锁等待情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, wait_event_type, wait_event, state, query FROM dbe_perf.session_history WHERE state NOT LIKE 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT locktype, database, relation::regclass, pid, mode, granted FROM pg_locks WHERE NOT granted ORDER BY pid;\"",
+          "gsql -d postgres -c \"SHOW lock_timeout;\""
+        ],
+        "findings": "发现大量会话的wait_event_type为‘Lock’，等待的是‘transactionid’或‘relation’锁。部分会话已持续等待超过30秒，触发了lock_timeout。初步判断是锁竞争导致查询堆积。",
+        "observed_obs": [
+          "OB-010",
+          "OB-012"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01: 检查pg_stat_activity和pg_locks，未发现持有锁超过数分钟的长事务。",
+          "B3-RC-03: 分析被阻塞的查询和持有锁的查询，未发现明显的循环等待（死锁）模式，且未在日志中发现死锁记录。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "锁等待可能由资源紧张引发。DBA检查主库资源使用情况，发现共享内存使用率异常高。同时注意到WAL目录大小远超预期。怀疑WAL相关活动影响了系统稳定性。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.shared_memory_detail;\"",
+          "du -sh /gaussdb/data/db1/pg_wal/",
+          "ls -lh /gaussdb/data/db1/pg_wal/ | tail -20",
+          "gsql -d postgres -c \"SELECT slot_name, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots;\""
+        ],
+        "findings": "共享内存使用率已达95%。pg_wal目录占用超过200GB，远超wal_keep_segments配置应保留的大小。发现一个逻辑复制槽的restart_lsn远落后于当前WAL LSN，导致大量WAL文件无法被清理。",
+        "observed_obs": [
+          "OB-023",
+          "OB-025",
+          "OB-038"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-04",
+          "E1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-04: 检查归档日志命令和归档状态（`gsql -d postgres -c \\\"SELECT * FROM pg_stat_archiver;\\\"`），归档成功，无失败记录。",
+          "E1-RC-05: 检查逻辑复制槽状态和下游消费者，确认下游应用正常，无报错日志，排除了逻辑复制冲突阻塞回放。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+40m",
+        "description": "逻辑复制槽积压通常由于下游消费慢或主备延迟导致。DBA检查主备复制状态，发现备库复制延迟非常高且持续增长。开始排查延迟原因。",
+        "commands_run": [
+          "gsql -h primary_ip -d postgres -c \"SELECT sender_sent_location, receiver_replay_location, sync_state FROM pg_stat_get_wal_senders();\"",
+          "gsql -h standby_ip -d postgres -c \"SELECT pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), pg_last_xact_replay_timestamp();\"",
+          "ssh standby_ip \"iostat -x 1 5\""
+        ],
+        "findings": "主库sent_lsn与备库replay_lsn差距达数百GB，且每秒拉大的速度很快。登录备库执行iostat，发现备库数据盘（`/dev/sdb`）的`%util`持续接近100%，`await`（平均I/O等待时间）高达数百毫秒，远高于正常值（<20ms）。",
+        "observed_obs": [
+          "OB-034"
+        ],
+        "hypotheses_considered": [
+          "E1-RC-01",
+          "E1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01: 网络监控显示带宽充足，延迟低。",
+          "E1-RC-03: 主库未发现产生大量WAL的大事务。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+55m",
+        "description": "综合以上证据，锁等待和WAL积压的源头指向了备库的复制延迟，而延迟的根本原因是备库磁盘I/O性能急剧下降。DBA进一步对备库磁盘进行深度检查。",
+        "confirmed_rc": "E1-RC-02, C4-RC-05",
+        "evidence": "1. 备库磁盘I/O性能指标异常：`iostat`显示`await`>500ms，`%util`=100%，`svctm`（平均服务时间）异常高。2. 使用`fio`进行磁盘基准测试，发现随机写IOPS和顺序写带宽均低于该磁盘型号标称值的20%。3. 检查磁盘SMART信息（`smartctl -a /dev/sdb`），发现多项错误计数增加，`Reallocated_Sector_Ct`（重映射扇区计数）非零且持续增长，表明磁盘存在物理坏道，硬件性能已严重退化。此硬件问题直接导致备库I/O能力不足，无法及时回放WAL，引发连锁反应。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施",
+        "actions_taken": [
+          "1. 紧急预案：在运维窗口期，使用`gs_basebackup`从当前主库为备库重建数据目录到新的、健康的磁盘上。",
+          "2. 硬件更换：协调硬件团队更换备库故障磁盘。",
+          "3. 临时缓解：在重建期间，临时调整主库参数`wal_keep_segments`为一个更大的值，并监控主库磁盘空间，防止WAL目录撑满。同时，与应用团队沟通，对非关键查询临时调高`lock_timeout`或增加重试机制。",
+          "4. 预防措施：将磁盘SMART监控纳入日常巡检，并设置磁盘性能基线告警（如`await`、`%util`）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

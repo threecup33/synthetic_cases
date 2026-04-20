@@ -1,0 +1,122 @@
+{
+  "case_id": "D2-RC-01_EP-DAT_L1",
+  "rc_node": {
+    "id": "D2-RC-01",
+    "canonical_name": "硬件故障致数据页损坏"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-01",
+        "type": "RC",
+        "canonical_name": "硬件故障致数据页损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-01",
+        "to": "OB-056",
+        "mechanism": "存储介质（如SSD/HDD）出现物理坏块或控制器故障，导致数据库进程在尝试读取或写入损坏的数据页时，因底层I/O系统调用（如read/pwrite）返回错误或超时，触发数据库进程保护性崩溃。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-048",
+        "mechanism": "DN进程因读取损坏页而崩溃后重启，在启动恢复过程中，数据库会读取WAL日志并重放以恢复一致性。当重放过程需要再次访问之前导致崩溃的损坏数据页时，checksum校验机制会检测到页内容与存储的checksum值不匹配，从而抛出checksum校验失败错误，阻止数据库继续启动。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "DN节点因磁盘坏块导致进程崩溃，重启时触发数据页checksum校验失败",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "data_checksums": "on",
+        "shared_buffers": "32GB",
+        "wal_level": "hot_standby"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示，集群中一个DN节点（dn_6002）进程异常退出，随后该节点尝试自动重启失败，日志中报出数据页checksum校验失败错误。",
+        "observed_obs": [
+          "OB-056",
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到CM管理节点，查看集群状态，确认dn_6002处于Down状态。随后登录到故障节点，检查数据库日志（pg_log）。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log"
+        ],
+        "findings": "cm_ctl查询显示dn_6002状态为Down。数据库日志显示，在进程退出前有一条I/O错误记录（PANIC: could not read block 12345 of relation 1663/16384/24576: read only 0 of 8192 bytes）。重启日志显示，在恢复阶段报错（ERROR: invalid page in block 12345 of relation base/16384/24576）。",
+        "observed_obs": [
+          "OB-056",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "A1-RC-03",
+          "D2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03 (存储介质硬件故障): 虽然怀疑硬件，但需要进一步确认是物理坏块还是其他硬件问题。",
+          "D2-RC-04 (存储层静默错误): 日志明确显示I/O读取失败（read only 0 bytes），这更倾向于物理I/O错误，而非静默的数据位翻转。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "为了确认是物理坏块，DBA尝试使用操作系统工具对磁盘进行健康检查，并尝试在数据库外读取损坏的文件块。",
+        "confirmed_rc": "D2-RC-01",
+        "evidence": "1. 执行 `smartctl -a /dev/sdb` 检查磁盘，发现 `Reallocated_Sector_Ct`（重映射扇区计数）和 `Current_Pending_Sector`（当前待处理扇区）数值异常增高，表明磁盘存在物理坏块。2. 使用 `dd` 命令尝试读取报错的数据文件对应偏移位置（根据块号12345和块大小8192计算），命令卡住或返回I/O错误，确认该磁盘区域无法正常读写。结合数据库日志中的I/O错误和checksum失败，根因为磁盘物理坏块导致数据页损坏。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是物理坏块，需要更换磁盘并从其他健康副本（如同AZ的其他DN）恢复数据。",
+        "actions_taken": [
+          "通过CM将故障dn_6002节点设置为不可用状态，防止业务路由到该节点。",
+          "联系基础设施团队更换故障磁盘。",
+          "在新磁盘上，使用 `gs_basebackup` 从该分片的另一个健康DN节点拉取全量数据，进行重建。",
+          "重建完成后，通过CM将新节点重新加入集群。",
+          "对集群中其他节点的磁盘进行一轮SMART健康检查。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

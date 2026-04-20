@@ -1,0 +1,118 @@
+{
+  "case_id": "E3-RC-04_EP-QRY_L1",
+  "rc_node": {
+    "id": "E3-RC-04",
+    "canonical_name": "版本兼容性问题"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-04",
+        "type": "RC",
+        "canonical_name": "版本兼容性问题",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-04",
+        "to": "OB-005",
+        "mechanism": "在GaussDB 6.0版本中，执行了针对5.0版本设计的运维脚本，该脚本包含一个使用旧版本语法（已废弃）的复杂查询。数据库进程在解析该查询时，因语法兼容性问题，内部解析器进入异常处理循环，导致查询进程长时间处于‘running’状态但无法产出结果。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-004",
+        "mechanism": "该运维脚本中的查询被应用层定时调用。由于查询进程卡住（OB-005），无法返回结果，导致应用连接池中的连接被长时间占用。后续业务查询因无法获取连接或需要等待该卡住的查询释放资源，整体响应时间从毫秒级飙升至数十秒甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "跨版本运维脚本导致数据库查询Hang死及响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "2000",
+        "thread_pool_attr": "'16, 2, (nobind)'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发大量应用超时告警，业务反馈核心交易接口响应时间从平均50ms升高至15秒以上，部分请求超时失败。DBA登录数据库后，通过gsql连接CN节点，查询`dbe_perf.session_stat_activity`视图，发现大量业务SQL状态为‘active’，但执行时间（duration）异常长。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "初步排查锁和资源竞争。首先检查锁信息：`SELECT * FROM pg_catalog.pg_locks WHERE granted = false;` 未发现大量阻塞锁。检查线程池状态：`SELECT * FROM dbe_perf.threadpool_status;` 显示活跃线程数未达上限，但队列中有少量等待。进一步检查长时间运行的会话，发现一个来自运维主机的连接，其查询语句已运行超过1小时，状态为‘active’，但`wait_event`为空，且没有明显的I/O或锁等待。该查询是一个复杂的多表关联统计语句。尝试在另一个会话中执行`EXPLAIN`分析该语句，解析器也长时间无返回。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query_start, state, wait_event_type, wait_event, query FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_catalog.pg_locks WHERE granted = false;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.threadpool_status;\""
+        ],
+        "findings": "找到一个来自运维IP的会话，其复杂查询长时间处于‘active’状态且无等待事件，是异常源头。其他业务查询因连接池资源被其占用或受其影响而变慢。",
+        "observed_obs": [
+          "OB-005",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01：检查pg_locks未发现行锁阻塞。",
+          "B4-RC-02：线程池未满，该卡住查询是独立会话，并非因线程池调度导致。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "与运维团队沟通后得知，该查询来自一个定期的数据巡检脚本，该脚本在旧版本（GaussDB 5.0）环境中一直运行正常。近期数据库刚升级至6.0版本。对比GaussDB 5.0和6.0的SQL语法手册，发现该复杂查询中使用了一个用于子查询优化的旧版Hint注释语法（`/*+ nestloop*/`），该语法在6.0版本中已被废弃并替换为新的格式（`/*+ NestLoop*/`）。数据库在解析废弃语法时，未正确报错，而是导致查询优化器模块进入了一个未预料的状态循环，使得整个查询进程hang住。通过`kill -9`终止该卡住的查询进程后，数据库整体响应立即恢复正常。",
+        "confirmed_rc": "E3-RC-04",
+        "evidence": "1. 问题查询来自为旧版本（5.0）编写的运维脚本。2. 脚本中使用了6.0版本已废弃的Hint语法。3. 终止该进程后系统立即恢复，证明是该单一查询引发的问题。4. 在测试环境6.0版本中，使用新语法格式执行相同逻辑的查询，执行正常。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 立即终止故障查询进程：`SELECT pg_terminate_backend(pid);`。2. 通知运维团队立即下线并审查所有用于生产环境的运维脚本。3. 要求运维团队在数据库版本升级后，必须依据新版本的《SQL参考》和《兼容性说明》文档，对所有脚本进行语法兼容性测试和必要的修改。4. 将此次案例纳入版本升级检查清单，强调应用和运维脚本的兼容性验证。",
+        "actions_taken": [
+          "终止卡住的查询后台进程",
+          "下线并修订存在版本兼容性问题的运维脚本",
+          "更新版本升级流程规范"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,120 @@
+{
+  "case_id": "A6-RC-05_EP-THR_L1",
+  "rc_node": {
+    "id": "A6-RC-05",
+    "canonical_name": "线程池耗尽新请求无法处理"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-05",
+        "type": "RC",
+        "canonical_name": "线程池耗尽新请求无法处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-05",
+        "to": "OB-015",
+        "mechanism": "线程池配置的线程总数（thread_pool_size）过小，而并发连接请求数持续超过此上限，导致所有工作线程均被占用，活跃线程数达到配置上限。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "所有工作线程被占用后，新到达的客户端连接请求无法立即获得处理线程，只能进入线程池的等待队列中排队，导致队列长度不断增长，形成积压。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置不足导致业务高峰期连接排队积压",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_size": "16",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警显示，多个应用服务连接到数据库的响应时间（P99）从平时的10ms内飙升至5秒以上，部分连接请求超时失败。DBA收到告警后，尝试通过gsql连接数据库，发现连接建立缓慢，有时会卡住数秒。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过gsql连接到主库，检查数据库整体状态。发现连接数并未达到max_connections上限，但大量会话状态为‘active’。进一步检查线程池状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.thread_wait_status;\"",
+          "gsql -d postgres -c \"SHOW thread_pool_size;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.global_threadpool_status;\""
+        ],
+        "findings": "1. 活跃会话数（active）为16个，与thread_pool_size配置值一致。2. dbe_perf.global_threadpool_status视图显示，waiting_request_count（等待队列中的请求数）高达数百，且持续增长。3. thread_pool_size配置为16，而max_connections为1000。",
+        "observed_obs": [
+          "OB-015",
+          "OB-014"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-10",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-10 (连接数过高致资源争抢)：检查pg_stat_activity，总连接数约为200，远未达到max_connections上限，且CPU、内存使用率正常，排除单纯连接数过高问题。",
+          "B4-RC-02 (大量慢查询长期占用线程)：检查活跃会话的执行语句，多为简单的点查和更新，执行计划正常，单条语句执行时间在正常范围内（<100ms），并非长期不释放的慢查询。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "结合监控发现，问题发生在业务流量高峰时段。线程池状态显示所有16个工作线程均处于忙碌状态（active），而新的连接请求在队列中等待。根本原因在于线程池的容量（thread_pool_size=16）配置过低，无法承载高峰期的并发请求压力。当并发活跃请求超过16个时，超出部分全部进入队列等待，导致响应时间飙升。",
+        "confirmed_rc": "A6-RC-05",
+        "evidence": "1. `SHOW thread_pool_size;` 返回值为16。2. `dbe_perf.global_threadpool_status` 显示 `group_thread_count`（组内总线程数）为16，`waiting_request_count` 持续高位。3. 业务监控显示并发请求峰值超过50，远超线程池容量。三者结合证实线程池容量是瓶颈。"
+      },
+      {
+        "phase": "resolution",
+        "description": "在业务低峰期，动态调整线程池大小参数，并评估服务器资源以确定合理值。",
+        "actions_taken": [
+          "评估主库节点的CPU核心数（32核）和内存使用情况，确定可适当增加线程数。",
+          "执行在线参数修改：`gsql -d postgres -c \\\"ALTER SYSTEM SET thread_pool_size TO 64;\\\"`。",
+          "通知业务方参数已调整，观察监控。连接队列积压迅速下降，应用响应时间恢复正常。",
+          "将参数变更写入配置文件postgresql.conf，确保重启后生效。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

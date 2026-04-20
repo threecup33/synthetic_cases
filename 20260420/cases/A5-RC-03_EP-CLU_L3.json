@@ -1,0 +1,162 @@
+{
+  "case_id": "A5-RC-03_EP-CLU_L3",
+  "rc_node": {
+    "id": "A5-RC-03",
+    "canonical_name": "备集群数据未追齐主集群"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-03",
+        "type": "RC",
+        "canonical_name": "备集群数据未追齐主集群",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-03",
+        "to": "OB-034",
+        "mechanism": "由于备集群与主集群之间的数据同步存在巨大差距，备库的replay_lsn持续落后于主库的sent_lsn，导致复制延迟指标持续升高且无法收敛。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-055",
+        "mechanism": "当主集群发生故障，触发容灾倒换时，备集群的DN节点检测到自身数据与旧主的数据差距过大，超过了允许接管的阈值（如max_size_for_xlog_replay），因此拒绝提升为主节点。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-044",
+        "mechanism": "由于所有备DN节点均因数据差距过大而拒绝接管，集群管理器（CM）无法成功选出新的主节点，导致选主流程反复启动但始终无法完成。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-043",
+        "mechanism": "选主流程长时间无法完成，集群无法形成有效多数派，CM将集群状态标记为降级运行（Degraded），此时部分只读查询可能仍可执行，但写入操作已被禁止。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-041",
+        "mechanism": "在降级状态下，由于长时间无法恢复主节点，CM最终判定集群无法提供正常服务，将状态更新为不可用（Unavailable），并触发最高级别的告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A5-RC-01",
+      "wrong_rc_name": "容灾网络中断致数据未同步",
+      "supporting_obs": [
+        "OB-034",
+        "OB-035"
+      ],
+      "refutation_evidence": "DBA检查了主备集群间的网络状态，使用 `ping` 和 `netstat` 命令确认网络连通性正常，WAL sender进程（`gs_walreceiver`）与备库的连接状态为 `streaming`，并未断开。同时，查询 `pg_stat_replication` 视图显示 `sync_state` 为 `async`，`write_lag` 和 `flush_lag` 数值巨大但稳定增长，表明网络链路通畅，数据正在传输但备库应用缓慢，排除了网络中断导致同步停止的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "容灾倒换因备集群数据严重落后导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_size_for_xlog_replay": "1GB",
+        "recovery_time_target": "0"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发“集群状态不可用”告警。DBA登录CM管理节点，使用 `cm_ctl query -Cv` 命令查看集群状态，显示集群状态为“Unavailable”，所有业务连接均被拒绝。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先检查各节点进程状态。使用 `cm_ctl query` 发现所有DN实例进程都在运行，但集群无主。尝试手动切换 `cm_ctl switchover` 失败，日志显示备DN拒绝提升。检查备DN日志（`$GAUSSLOG/pg_log/dn_6001/postgresql-*.log`），发现大量“WARNING: the gap between current LSN and remote LSN is too large”的警告。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl switchover -D /data/dn1",
+          "tail -100 $GAUSSLOG/pg_log/dn_6001/postgresql-*.log"
+        ],
+        "findings": "集群处于无主状态，备DN日志明确提示与旧主的数据差距过大，拒绝接管。",
+        "observed_obs": [
+          "OB-055",
+          "OB-044"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-01",
+          "A5-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-01：通过检查网络和复制连接状态，确认网络通畅，数据在传输。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "为量化数据差距，DBA连接到幸存的备CN节点，查询系统视图确认复制延迟的具体情况。发现延迟已达数小时，且差距仍在缓慢扩大。进一步检查发现，在故障发生前，主集群曾执行了长时间、大数据量的批处理作业，产生了海量WAL日志。而备集群所在存储的I/O性能较低，导致WAL回放速度远低于主库WAL生成速度，数据差距不断累积，最终远超 `max_size_for_xlog_replay` 参数限制。",
+        "confirmed_rc": "A5-RC-03",
+        "evidence": "1. 查询 `select * from dbe_perf.gs_get_global_barriers_status();` 显示备集群的同步位点严重落后。2. 查询备DN：`select pg_last_xlog_replay_location(), pg_current_xlog_location();` 并与从旧主日志中解析出的最后发送位点对比，差距超过100GB。3. 检查历史监控，确认在故障前主库有持续高写入，而备库`dbe_perf.session_iostat`视图显示其磁盘写延迟持续偏高。这共同证明了备集群因自身性能瓶颈，长期无法追齐主集群数据，是倒换失败的根因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于数据差距过大，常规倒换无法进行。采取紧急恢复措施。",
+        "actions_taken": [
+          "1. 暂停所有向旧主集群（已故障）的写入流量。",
+          "2. 使用 `gs_basebackup` 工具，从数据相对最新的一个备DN拉取全量备份，搭建新的备节点。",
+          "3. 修改CM配置，暂时调高 `max_size_for_xlog_replay` 阈值（风险操作，仅用于应急），并优先让数据最新的节点尝试强制提升为主。",
+          "4. 提升成功后，以该新主为基础重建整个容灾集群。",
+          "5. 事后优化：提升备集群存储性能，并设置基于复制延迟的告警，避免差距累积至危险范围。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

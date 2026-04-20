@@ -1,0 +1,184 @@
+{
+  "case_id": "B1-RC-14_EP-CPU_L3",
+  "rc_node": {
+    "id": "B1-RC-14",
+    "canonical_name": "优化器跨版本行为变更"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-14",
+        "type": "RC",
+        "canonical_name": "优化器跨版本行为变更",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-003",
+        "type": "OB",
+        "canonical_name": "执行计划发生突变",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-017",
+        "type": "OB",
+        "canonical_name": "load average超过CPU核数",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-14",
+        "to": "OB-003",
+        "mechanism": "数据库从 openGauss 5.0.0 升级到 5.1.0 后，优化器对特定复杂查询（如多表关联、子查询）的成本估算模型发生变更，导致原本使用索引的计划被错误地评估为成本更高，从而选择了新的、低效的执行计划。"
+      },
+      {
+        "from": "OB-003",
+        "to": "OB-001",
+        "mechanism": "新的执行计划错误地放弃了原有的高效索引访问路径，转而选择对大型表进行全表扫描，以获取查询所需的数据。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-017",
+        "mechanism": "大量并发查询同时进行全表扫描，需要从磁盘读取大量数据页并进行内存中的过滤计算，导致系统负载急剧上升，load average 指标超过 CPU 物理核心数。"
+      },
+      {
+        "from": "OB-017",
+        "to": "OB-018",
+        "mechanism": "高负载导致 CPU 调度队列积压，大量执行全表扫描的查询无法快速完成，在 `pg_stat_activity` 视图中表现为长时间处于 'active' 状态的查询数量激增。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量活跃的、进行全表扫描的查询持续消耗 CPU 周期进行数据遍历和条件判断，使得数据库进程的 CPU 使用率持续超过 90%，触发告警。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001",
+        "OB-016"
+      ],
+      "refutation_evidence": "DBA 使用 `\\d+` 命令检查了相关表结构，确认涉及查询的关键字段（如 `user_id`, `order_time`）上已存在 B-tree 索引。进一步使用 `EXPLAIN (ANALYZE, BUFFERS)` 分析慢查询，发现执行计划中明确显示了索引的存在，但优化器在成本估算后仍然选择了 `Seq Scan`，排除了索引缺失的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "数据库升级后优化器行为变更引发全表扫描，导致CPU持续高负载",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.1.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA 收到监控系统告警，显示数据库主节点 CPU 使用率持续超过 95%，且 load average 达到 48（机器为 32 核）。通过 `top` 命令确认，占用 CPU 的主要是多个 `gaussdb` 进程。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA 首先登录数据库，使用 `gsql` 连接，查询当前活跃会话以定位问题源头。",
+        "commands_run": [
+          "gsql -d postgres -p 26000 -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_history WHERE state='active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT datname, usename, client_addr, application_name, state, count(*) FROM pg_stat_activity GROUP BY 1,2,3,4,5 ORDER BY count(*) DESC;\""
+        ],
+        "findings": "发现大量 `active` 状态的查询都指向同一个业务报表接口，其 SQL 模式类似，涉及多张大表的关联和聚合。`pg_stat_activity` 中此类查询的并发数异常高。",
+        "observed_obs": [
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-10",
+          "B1-RC-14"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-10：虽然连接数较高，但通过 `show max_connections;` 和活动会话对比，未达到上限，且问题集中在特定SQL模式，非全局性连接争抢。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+25m",
+        "description": "DBA 抓取一个典型慢查询，分析其执行计划。同时，检查相关表是否存在索引。",
+        "commands_run": [
+          "gsql -d mydb -p 26000 -c \"\\d+ orders\"",
+          "gsql -d mydb -p 26000 -c \"\\d+ order_items\"",
+          "gsql -d mydb -p 26000 -c \"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) SELECT o.user_id, SUM(oi.amount) FROM orders o JOIN order_items oi ON o.order_id = oi.order_id WHERE o.create_time > '2024-01-01' AND o.status = 'COMPLETED' GROUP BY o.user_id HAVING SUM(oi.amount) > 1000;\""
+        ],
+        "findings": "确认 `orders` 表的 `create_time` 和 `status` 字段上有复合索引，`order_items` 表的 `order_id` 上也有索引。但 `EXPLAIN` 结果显示，优化器对 `orders` 表选择了全表扫描（Seq Scan），而不是使用索引。执行时间长达数十秒，且 `BUFFERS` 显示读取了大量数据块。与运维记录对比，该查询在升级前执行计划是使用索引的，执行时间在秒级。",
+        "observed_obs": [
+          "OB-001",
+          "OB-003",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01：索引确实存在，但未被使用。排除‘缺少必要索引’的假设。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+40m",
+        "description": "DBA 回顾近期变更记录，发现一周前数据库从 openGauss 5.0.0 升级到了 5.1.0。怀疑是优化器行为变更导致。通过对比升级前后该SQL的执行计划（从历史性能视图或测试环境获取），并查阅 5.1.0 的 release notes 进行验证。",
+        "confirmed_rc": "B1-RC-14",
+        "evidence": "1. 在保留的 5.0.0 测试环境中执行相同查询，`EXPLAIN` 显示使用 `(create_time, status)` 索引的 `Index Scan`。2. 在生产环境 5.1.0 中，强制使用索引（如 `set enable_seqscan=off;`）后，查询性能恢复。3. 查阅 openGauss 5.1.0 发布说明，确认优化器在‘多表关联成本估算’和‘子查询扁平化’方面有行为调整，可能导致对某些复杂查询的成本计算产生偏差，从而选择了次优计划。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时规避措施和长期解决方案。",
+        "actions_taken": [
+          "【临时措施】在业务应用层对该特定报表SQL使用优化器提示（Hint），强制其使用索引，例如：`SELECT /*+ IndexScan(orders idx_orders_time_status) */ ...`。",
+          "【长期方案】收集更详细的表统计信息：`ANALYZE VERBOSE orders, order_items;`。",
+          "评估并调整可能影响优化器选择的参数，如 `random_page_cost`（如果存储是SSD，可适当调低），使成本估算更贴近新版本的实际I/O性能。",
+          "将案例反馈给开发团队，考虑在后续版本中优化相关查询的代价模型，或为受影响的SQL创建更合适的索引。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

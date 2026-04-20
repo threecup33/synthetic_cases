@@ -1,0 +1,125 @@
+{
+  "case_id": "A6-RC-05_EP-QRY_L1",
+  "rc_node": {
+    "id": "A6-RC-05",
+    "canonical_name": "线程池耗尽新请求无法处理"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-05",
+        "type": "RC",
+        "canonical_name": "线程池耗尽新请求无法处理",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-05",
+        "to": "OB-014",
+        "mechanism": "线程池大小（thread_pool_size）配置过小，无法处理突发的并发连接请求。当活跃线程数达到上限后，新到达的客户端连接请求无法立即分配到工作线程，只能在队列中等待，导致队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-004",
+        "mechanism": "由于线程池队列积压，新提交的SQL查询无法立即被处理，必须在队列中等待空闲线程。这个等待时间被计入查询总响应时间，导致从应用视角看，查询响应时间（包括排队时间）异常升高，甚至触发应用超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "线程池配置过小导致查询响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "thread_pool_size": "16",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "业务应用监控告警，显示多个核心交易接口的数据库查询平均响应时间从平时的50ms左右飙升至5秒以上，大量请求超时失败。用户投诉系统卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录其中一个CN节点，首先检查数据库负载和活动会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session_stat_activity WHERE usename NOT LIKE 'gs%' GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT pid, application_name, state, wait_event, query FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 10;\"",
+          "top -H -p `head -1 /proc/`pidof gaussdb`/task 2>/dev/null | head -1 | awk '{print $2}'`"
+        ],
+        "findings": "发现大量会话状态为‘active’，但执行的SQL本身并不复杂。CPU使用率（OB-016）和Load Average（OB-017）均处于高位，但并未达到极限。初步怀疑是锁竞争或资源争抢。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01：检查pg_locks视图，未发现大量阻塞的锁等待（OB-010）。",
+          "B1-RC-10：活跃会话数并未达到max_connections上限，且连接数本身不是直接原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步排查线程池状态，这是GaussDB/opengauss管理并发连接的核心机制。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.threadpool_status;\"",
+          "gsql -d postgres -c \"SHOW thread_pool_size;\"",
+          "gsql -d postgres -c \"SELECT count(*) as waiting_conns FROM dbe_perf.session_stat_activity WHERE state = 'active' AND wait_event_type = 'IPC' AND wait_event = 'ThreadPoolTask';\""
+        ],
+        "confirmed_rc": "A6-RC-05",
+        "evidence": "关键证据来自dbe_perf.threadpool_status视图。发现‘waiting_task_cnt’字段值持续高达数十甚至上百，而‘thread_pool_size’配置仅为16。同时，大量会话的wait_event显示为‘ThreadPoolTask’，表明它们正在等待线程池分配工作线程。这直接证明了线程池资源已耗尽（OB-015的等效现象），新请求在队列（OB-014）中积压，导致整体响应时间恶化（OB-004）。根本原因是静态配置thread_pool_size=16，远小于业务高峰期的并发需求。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整线程池大小以缓解当前压力，并规划长期优化。",
+        "actions_taken": [
+          "1. 在线调整参数（需重启部分线程池worker生效，非完全重启实例）：gs_guc reload -Z coordinator -N all -I all -c \"thread_pool_size=64\"",
+          "2. 监控dbe_perf.threadpool_status，观察‘waiting_task_cnt’是否下降至0附近。",
+          "3. 观察业务监控，确认查询响应时间恢复至正常水平。",
+          "4. 后续与业务侧沟通，评估常态并发量，并考虑设置连接池（如PgBouncer）或在应用层控制并发，避免直接冲击数据库线程池。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

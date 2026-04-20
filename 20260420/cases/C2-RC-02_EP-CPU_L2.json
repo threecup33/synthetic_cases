@@ -1,0 +1,130 @@
+{
+  "case_id": "C2-RC-02_EP-CPU_L2",
+  "rc_node": {
+    "id": "C2-RC-02",
+    "canonical_name": "work_mem过大致并发内存消耗"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-02",
+        "type": "RC",
+        "canonical_name": "work_mem过大致并发内存消耗",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-02",
+        "to": "OB-019",
+        "mechanism": "work_mem参数设置过高（如1GB），当大量并发查询（如报表生成）同时执行排序、哈希连接等操作时，每个会话都会尝试分配其配置的work_mem内存。并发数乘以work_mem值迅速耗尽系统可用内存，触发Linux OOM Killer以终止进程来回收内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-005",
+        "mechanism": "OOM Killer随机或根据策略（如oom_score_adj）杀死了部分关键的数据库后台进程（如WAL writer、checkpointer）或应用连接进程。这导致依赖这些进程的查询（如等待WAL刷盘、等待检查点完成）被阻塞，在pg_stat_activity中显示为长时间running但无实际进展。同时，新的查询可能因连接进程被杀死而失败或重试，加剧系统混乱。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-016",
+        "mechanism": "大量查询处于‘running’但被阻塞的状态，并未释放CPU。数据库主进程（gaussdb）和存活的连接进程会持续进行轮询、锁等待检查、尝试恢复等操作，这些活动消耗大量CPU周期。同时，系统因进程异常退出和重连产生额外调度开销，导致整体CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "高work_mem配置下并发查询触发OOM导致CPU饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "1GB",
+        "max_connections": "500",
+        "shared_buffers": "16GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点CPU使用率持续超过95%，持续10分钟。通过gsql连接数据库感觉响应迟缓。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录数据库主节点，首先检查当前活跃会话和系统负载。",
+        "commands_run": [
+          "top -c -u omm",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM pg_stat_activity WHERE state != 'idle' ORDER BY query_start;\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.session_stat WHERE pid IN (SELECT pid FROM pg_stat_activity WHERE state = 'active');\""
+        ],
+        "findings": "1. top显示gaussdb进程CPU占用率合计达98%，load average为48（机器为32核）。2. pg_stat_activity显示有超过50个会话状态为‘active’，但很多查询的query_start时间已是数分钟前，且查询内容多为涉及大表排序和连接的报表SQL。3. 系统内存使用率显示可用内存极低，swap有轻微使用。",
+        "observed_obs": [
+          "OB-005",
+          "OB-016",
+          "OB-017"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01 (大量并发全表扫描)：检查pg_stat_user_tables未发现异常的全表扫描激增。C1-RC-05 (大量复杂排序聚合)：虽然查询包含排序，但CPU高企时查询已阻塞，并非正在执行计算。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步检查系统日志和内存相关指标，定位到内存耗尽是初始诱因。",
+        "confirmed_rc": "C2-RC-02",
+        "evidence": "1. 检查/var/log/messages发现约在CPU告警开始前1分钟，有日志条目‘Out of memory: Killed process XXXX (gaussdb)’。2. 查询数据库参数：`gsql -d postgres -c 'SHOW work_mem;'` 结果显示work_mem为1GB。3. 结合pg_stat_activity中大量并发报表查询（每个都可能消耗大量work_mem进行排序）的时间点，估算峰值内存需求：50个并发 * 1GB >> 物理内存总量。4. 检查备库（负载正常）的pg_stat_statements，确认同一批报表SQL在正常情况下执行计划包含‘Sort Method: external merge Disk’，而在主库问题发生前，因内存充足可能是在内存中排序。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时降低work_mem并重启受影响服务，长期优化查询和参数。",
+        "actions_taken": [
+          "1. 在业务低峰期，通过gsql动态调整work_mem参数为更合理的值：`ALTER SYSTEM SET work_mem TO '128MB'; SELECT pg_reload_conf();`",
+          "2. 重启因OOM被杀死的数据库主进程（使用gs_ctl restart），确保服务完整恢复。",
+          "3. 长期措施：与开发团队协作，优化报表SQL，减少不必要的排序和数据量；根据典型并发数和查询内存需求，将work_mem静态配置在postgresql.conf中调整为更安全的值（如64MB-256MB），并考虑使用资源组（resource group）对报表任务进行内存限制。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

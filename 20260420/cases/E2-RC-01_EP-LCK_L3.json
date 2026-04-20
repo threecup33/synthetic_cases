@@ -1,0 +1,183 @@
+{
+  "case_id": "E2-RC-01_EP-LCK_L3",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-051",
+        "mechanism": "备份任务（如gs_basebackup）尝试写入备份文件时，目标磁盘空间不足，导致备份进程无法完成文件写入。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-050",
+        "mechanism": "备份进程因磁盘空间不足而无法写入数据，最终异常退出，返回非零退出码。"
+      },
+      {
+        "from": "OB-050",
+        "to": "OB-037",
+        "mechanism": "备份进程异常退出后，依赖备份进程完成的归档操作（例如，备份后触发归档清理或状态更新）也连带失败，归档命令执行失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-034",
+        "mechanism": "归档命令失败导致WAL日志无法被及时清理，主库需要保留更多WAL日志以等待归档成功，这增加了备库需要回放的WAL量，同时可能影响主备间WAL的发送和清理逻辑，导致复制延迟升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-011",
+        "mechanism": "主备复制延迟升高期间，应用层可能因读取到延迟过高的备库数据而触发重试或补偿逻辑，多个并发事务在重试时以非预期的顺序访问相同资源（如表、行），从而引发死锁。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E2-RC-02",
+      "wrong_rc_name": "备份期间长事务阻塞备份进程",
+      "supporting_obs": [
+        "OB-050"
+      ],
+      "refutation_evidence": "DBA通过gsql连接到数据库，查询`dbe_perf.session_stat_activity`视图，未发现运行时间超过备份开始时间的长事务。同时，检查备份日志，未发现`AccessShareLock`等待超时或相关锁等待信息，排除了长事务阻塞备份进程的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "备份磁盘空间不足引发连锁反应，最终导致应用死锁",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/wal_archive/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用告警，日志中频繁出现数据库死锁错误（deadlock detected）。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA首先登录数据库主节点，检查当前活动会话和锁等待情况。发现死锁涉及的业务表并无异常锁。同时，注意到监控系统显示主备复制延迟（replay_lag）在过去几小时内持续升高。检查数据库日志（pg_log），发现大量归档命令执行失败的记录。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events WHERE wait_event='Deadlock' ORDER BY query_start DESC LIMIT 5;\"",
+          "gsql -d postgres -c \"SELECT application_name, client_addr, replay_lag FROM pg_stat_replication;\"",
+          "tail -100 /gaussdb/data/pg_log/postgresql-*.log | grep -E '(archive_command failed|ERROR.*archive)'"
+        ],
+        "findings": "1. 确认存在死锁事件。2. 备库replay_lag持续在数十分钟高位。3. 数据库日志中频繁出现“archive command failed with exit code 1”错误。",
+        "observed_obs": [
+          "OB-011",
+          "OB-034",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-02",
+          "E1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E1-RC-01（网络带宽不足致同步延迟）：检查网络监控，主备间网络带宽使用率正常，无丢包。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+45m",
+        "description": "DBA怀疑归档失败是问题的源头。检查定时任务日志，发现凌晨进行的全量备份（gs_basebackup）任务失败。查看备份脚本日志，发现备份进程异常退出。DBA首先考虑是否是备份期间有长事务阻塞（E2-RC-02），但排查后排除了此可能。随后检查备份目标目录。",
+        "commands_run": [
+          "cat /var/log/backup.log | grep -A 5 -B 5 'gs_basebackup'",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND query_start < now() - interval '2 hours';\"",
+          "df -h /backup"
+        ],
+        "findings": "1. 备份日志显示gs_basebackup进程以非0退出码（1）结束。2. 未找到运行超过2小时的长事务。3. 备份目标挂载点`/backup`使用率达到99%。",
+        "observed_obs": [
+          "OB-050",
+          "OB-051"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-02：通过查询未发现阻塞备份的长事务，且备份日志无锁等待超时记录。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+60m",
+        "description": "DBA确认备份失败的直接原因是目标磁盘空间不足。进一步分析，由于备份失败，可能触发了备份后处理脚本（如清理旧归档）的异常，导致归档命令持续失败。归档失败又阻碍了WAL的正常清理，主库堆积WAL，增大了备库回放压力，导致复制延迟。高延迟环境下，应用的重试逻辑引发了死锁。",
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "1. `df -h`命令显示备份目标路径`/backup`磁盘使用率99%。2. 备份日志明确记录gs_basebackup因“No space left on device”错误而退出。3. 时间线吻合：备份失败时间点早于归档命令开始失败和复制延迟升高的时间点。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理备份目录过期文件，扩容存储，重启归档进程，监控复制延迟恢复。",
+        "actions_taken": [
+          "清理/backup目录下过期的备份文件和WAL归档日志，释放磁盘空间。",
+          "联系存储管理员对`/backup`文件系统进行扩容。",
+          "手动执行归档命令测试：`cp $(find /gaussdb/data/pg_xlog -name \"*.ready\" | head -1) /backup/wal_archive/`，确认成功。",
+          "监控`pg_stat_replication`视图，确认复制延迟逐渐下降至正常水平。",
+          "优化备份策略，增加磁盘空间监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,163 @@
+{
+  "case_id": "E2-RC-05_EP-DSK_L3",
+  "rc_node": {
+    "id": "E2-RC-05",
+    "canonical_name": "WAL归档失败致备份不完整"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-05",
+        "type": "RC",
+        "canonical_name": "WAL归档失败致备份不完整",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-053",
+        "type": "OB",
+        "canonical_name": "备份文件大小异常（过小或为空）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-05",
+        "to": "OB-037",
+        "mechanism": "由于归档命令配置的远程NFS挂载点权限变更，导致归档进程（archiver）执行归档脚本时因权限不足而失败，无法将已切换的WAL日志文件移动到归档目录。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档命令持续失败，导致pg_xlog（或pg_wal）目录下已切换的WAL日志文件无法被清理，WAL文件在数据目录下不断累积，占用大量磁盘空间。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-053",
+        "mechanism": "当执行gs_basebackup进行物理全量备份时，备份进程需要读取所有数据文件，并依赖归档位置来获取备份开始后产生的WAL日志以确保备份一致性。由于归档位置不可用，备份进程无法获取必要的WAL日志，导致备份提前终止，生成的备份文件不完整且大小远小于正常值。"
+      },
+      {
+        "from": "OB-053",
+        "to": "OB-050",
+        "mechanism": "备份进程（gs_basebackup）在尝试从配置的archive_command获取WAL日志失败后，会因无法保证备份的一致性而报错退出，返回非零的退出码。"
+      },
+      {
+        "from": "OB-050",
+        "to": "OB-024",
+        "mechanism": "备份任务失败后，运维人员通常会重试备份。每次重试的gs_basebackup进程都会在临时目录生成部分数据文件，这些临时文件在进程异常退出后可能未被完全清理。同时，WAL目录（pg_xlog）因归档失败持续膨胀。两者共同作用，导致数据库主节点数据盘使用率快速达到告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E2-RC-01",
+      "wrong_rc_name": "备份目标路径磁盘空间不足",
+      "supporting_obs": [
+        "OB-050",
+        "OB-053"
+      ],
+      "refutation_evidence": "DBA检查了gs_basebackup命令中指定的备份目标路径（/backup/gaussdb/），使用`df -h`命令发现该路径所在磁盘剩余空间超过500GB，远大于数据库预估大小200GB。同时，查看备份日志未发现与‘No space left on device’相关的错误信息，排除了备份目标磁盘满的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "归档失败引发WAL堆积与备份异常，最终导致数据盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "'cp %p /nfs/archive_gaussdb/%f'",
+        "wal_keep_segments": "64"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示生产环境GaussDB主节点（IP: 10.0.0.1）的根分区磁盘使用率超过90%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主节点，首先使用`df -h`确认根分区使用率达92%。然后定位大文件目录，发现`/gaussdb/data/pg_xlog`目录异常巨大。同时，收到应用团队反馈，凌晨的定时全量备份任务连续失败。",
+        "commands_run": [
+          "df -h /",
+          "du -sh /gaussdb/data/*",
+          "tail -20 /gaussdb/data/pg_log/postgresql-*.log"
+        ],
+        "findings": "1. 根分区使用率92%。2. `/gaussdb/data/pg_xlog`目录占用180GB空间。3. 日志中有大量‘archive command failed’错误。4. 凌晨的备份任务日志显示备份进程异常退出。",
+        "observed_obs": [
+          "OB-025",
+          "OB-050"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01 (通过检查备份目标路径磁盘空间充足且无相关错误日志排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "深入检查归档配置和备份日志。手动测试归档命令，并检查备份文件的完整性。",
+        "confirmed_rc": "E2-RC-05",
+        "evidence": "1. 使用gsql连接数据库，执行`SELECT * FROM pg_catalog.pg_stat_archiver;`，发现`last_failed_wal`和`last_failed_time`持续有值，而`last_archived_wal`已停滞。2. 在OS层面手动执行归档命令`cp /gaussdb/data/pg_xlog/0000000100000001000000A1 /nfs/archive_gaussdb/`失败，提示‘Permission denied’。确认是归档目标NFS目录的权限在前一日变更，导致数据库运行用户无写入权限。3. 检查失败的备份文件`/backup/gaussdb/base.tar.gz`，大小仅1GB（正常应为~200GB），使用`gs_tar -tf`查看内容不完整。备份日志明确报错：‘could not get write-ahead log end position from archive: ERROR: could not find WAL file’。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复归档目录权限，清理积压WAL，重新执行备份。",
+        "actions_taken": [
+          "1. 协调存储管理员修复NFS挂载点`/nfs/archive_gaussdb`的权限，确保数据库运行用户有写权限。",
+          "2. 在数据库主节点执行`gs_ctl archive`手动触发归档，观察pg_xlog目录大小开始下降。",
+          "3. 为避免WAL目录继续膨胀，临时调整参数`wal_keep_segments`并重启（非必要情况下不建议），并设置更激进的归档重试参数。",
+          "4. 清理旧的失败备份产生的临时文件。",
+          "5. 在确认归档恢复正常后，重新执行`gs_basebackup -D /backup/gaussdb/new_full_backup -h 10.0.0.1 -p 15400`进行全量备份，并验证备份文件大小和完整性。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

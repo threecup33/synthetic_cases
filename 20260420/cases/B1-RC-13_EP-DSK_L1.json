@@ -1,0 +1,123 @@
+{
+  "case_id": "B1-RC-13_EP-DSK_L1",
+  "rc_node": {
+    "id": "B1-RC-13",
+    "canonical_name": "绑定变量偏斜（bind peeking）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-13",
+        "type": "RC",
+        "canonical_name": "绑定变量偏斜（bind peeking）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-13",
+        "to": "OB-002",
+        "mechanism": "应用使用绑定变量查询，首次执行时参数为高选择性值（如 status='active'），优化器基于此生成使用索引的计划并缓存。后续查询传入低选择性值（如 status='inactive'），但计划未重编译，仍使用索引扫描，导致大量随机I/O和内存消耗，work_mem不足时产生大量临时文件到磁盘。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-024",
+        "mechanism": "大量并发查询因绑定变量偏斜产生海量临时文件，堆积在 pg_tblspc 或临时表空间目录下，快速消耗磁盘空间，触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "绑定变量偏斜引发海量临时文件致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "4MB",
+        "shared_buffers": "8GB",
+        "max_connections": "1000",
+        "temp_file_limit": "-1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发主库磁盘使用率超过90%的告警，告警显示数据盘（/data/gaussdb）使用率在2小时内从70%快速上升至92%。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主库，首先检查数据库对象大小和表空间使用情况，未发现异常增长。随后检查操作系统层面，发现 /data/gaussdb/pg_tblspc 目录下的临时文件目录占用空间巨大。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pg_size_pretty(pg_database_size('业务库'));\"",
+          "gsql -d 业务库 -c \"SELECT schemaname, tablename, pg_size_pretty(pg_total_relation_size(schemaname||'.'||tablename)) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY pg_total_relation_size(schemaname||'.'||tablename) DESC LIMIT 10;\"",
+          "df -h /data/gaussdb",
+          "du -sh /data/gaussdb/pg_tblspc/*",
+          "ls -lh /data/gaussdb/pg_tblspc/xxx/PG_xxx_xxx/temp/ | head -20"
+        ],
+        "findings": "数据库总大小稳定，但 /data/gaussdb/pg_tblspc/xxx/PG_xxx_xxx/temp/ 目录下存在大量以 'pgsql_tmp' 开头的临时文件，总大小超过100GB。通过 pg_stat_activity 和 dbe_perf.statement 视图发现大量运行缓慢的查询，其执行计划显示为索引扫描，但扫描行数巨大。",
+        "observed_obs": [
+          "OB-002",
+          "OB-004"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-04",
+          "C3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-04 (work_mem不足致磁盘排序)：检查发现 work_mem 配置为4MB，但单个查询产生的临时文件可达数GB，远超 work_mem 不足的预期规模，且查询计划本身异常。",
+          "C3-RC-02 (大量临时文件未清理)：临时文件是当前活跃查询产生的，非残留文件。问题根源在于为何会产生如此多临时文件。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "深入分析慢查询语句，发现是同一SQL模板（使用绑定变量）被高频执行。通过查询 dbe_perf.statement_history 和 pg_stat_statements，对比不同参数值下的执行计划（planid）和执行时间。发现对于参数值 'inactive'（占比95%），查询使用了为 'active'（占比5%）生成的索引扫描计划，导致性能极差并产生临时文件。",
+        "confirmed_rc": "B1-RC-13",
+        "evidence": "1. 执行 `gsql -d 业务库 -c \"SELECT query, plans, calls, total_time, rows FROM dbe_perf.statement_history WHERE query LIKE '%WHERE status = %' ORDER BY total_time DESC LIMIT 5;\"` 显示同一SQL模板有两种截然不同的执行时间分布。\n2. 通过 `EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = $1;` 分别绑定 'active' 和 'inactive' 值，发现两者使用了相同的计划（Plan Hash Value），但 'inactive' 的执行计划显示为低效的索引扫描并伴随大量 Buffers: temp read=xxx written=xxx。\n3. 检查 pg_plan_cache 相关视图，确认该计划在首次执行（参数为'active'）后被缓存，后续所有查询均复用此计划。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时清理磁盘空间并解决计划缓存问题。",
+        "actions_taken": [
+          "紧急清理部分历史临时文件释放空间：`find /data/gaussdb/pg_tblspc/xxx/PG_xxx_xxx/temp/ -name \"pgsql_tmp*\" -mtime +1 -delete`",
+          "对受影响的业务表执行 `ANALYZE` 更新统计信息。",
+          "在应用侧，对于已知存在数据分布倾斜的列，对高频查询的SQL模板在应用启动时或定期使用 `DEALLOCATE` 或 `DISCARD PLANS` 命令清除缓存的执行计划，迫使优化器重新生成。",
+          "长期方案：评估并测试使用 `plan_cache_mode` 参数（如设置为 'force_custom_plan'）或对特定查询禁用计划缓存的可能性。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

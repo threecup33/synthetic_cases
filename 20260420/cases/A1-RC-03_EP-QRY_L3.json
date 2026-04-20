@@ -1,0 +1,161 @@
+{
+  "case_id": "A1-RC-03_EP-QRY_L3",
+  "rc_node": {
+    "id": "A1-RC-03",
+    "canonical_name": "存储介质硬件故障（SMART/坏块）"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-03",
+        "type": "RC",
+        "canonical_name": "存储介质硬件故障（SMART/坏块）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-03",
+        "to": "OB-056",
+        "mechanism": "存储介质出现坏块，导致DN进程在读取或写入特定数据页时遭遇I/O错误，进程因无法处理该致命错误而崩溃退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-039",
+        "mechanism": "DN进程异常退出后，其上的CM Agent进程也随之终止，无法响应来自其他节点（如主CM）的心跳检测请求，导致心跳连续超时。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM（Cluster Manager）监控到多个DN节点（因故障导致）的心跳连续丢失，根据集群仲裁规则，判定这些DN节点已下线，并更新集群状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式部署中，多数派DN下线导致集群无法满足数据一致性和可用性的法定人数（quorum）要求，CM将集群状态置为不可用（Unavailable），停止对外服务。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-004",
+        "mechanism": "集群进入不可用状态后，CN节点无法连接到可用的DN节点执行查询，所有新发起的查询请求要么被直接拒绝，要么在等待可用DN时超时，从应用视角看表现为查询响应时间异常升高或超时失败。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A1-RC-01",
+      "wrong_rc_name": "DN工作负载内存突增超出上限",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "通过检查故障DN节点在崩溃前的操作系统日志（/var/log/messages）和GaussDB的pg_log，未发现OOM Killer记录或数据库内存超限告警。使用gs_ssh工具连接到故障节点，检查其/proc/meminfo历史记录（若有监控）或分析coredump（若生成），未发现内存耗尽迹象。同时，其他正常DN节点的内存使用率在故障时刻处于正常水平，排除了全局性内存压力导致进程退出的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因存储坏块导致DN进程崩溃及集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用团队告警，多个关键业务查询出现大面积超时，响应时间从平时的毫秒级飙升到数十秒甚至超时失败。通过监控大盘初步观察，业务TPS骤降，错误日志中频繁出现连接超时或执行失败的信息。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过gsql连接CN节点，查询dbe_perf.session_stat视图，发现大量会话状态为‘idle in transaction’或‘active’但执行时间极长。尝试执行简单查询如`SELECT 1;`也异常缓慢。随即使用cm_ctl工具检查集群状态。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT node_name, state, reason FROM pgxc_node;\"",
+          "cm_ctl query -Cvd"
+        ],
+        "findings": "`pgxc_node`查询显示多个DN节点状态为‘Unknown’。`cm_ctl query`命令输出显示集群状态为‘Unavailable’，且详细状态信息指出DN1、DN3、DN4三个节点心跳丢失，已被CM标记为Down。",
+        "observed_obs": [
+          "OB-040",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-01",
+          "A1-RC-02",
+          "A1-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-01：通过检查OS和DB日志无OOM记录，监控显示内存未突增。A1-RC-02：网络工程师确认集群内网无分区告警，通过ping和ssh测试，运维网络到故障节点物理连通性正常，排除纯网络问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦于多个DN同时异常退出的问题。DBA通过gs_ssh工具登录到其中一个故障DN节点（如DN1）。首先检查GaussDB日志，发现进程退出前有明确的I/O错误信息。进而检查操作系统日志和存储健康状态。",
+        "confirmed_rc": "A1-RC-03",
+        "evidence": "1. 故障DN的pg_log日志中存在类似`PANIC: could not read block XXX in file \"base/16384/12345\": read only 0 of 8192 bytes`的错误，随后进程终止。2. 操作系统日志（/var/log/messages）中在相近时间点有磁盘驱动报错或SCSI错误信息。3. 使用`smartctl -a /dev/sdX`命令检查疑似故障磁盘的SMART属性，发现`Reallocated_Sector_Ct`（重映射扇区计数）或`Current_Pending_Sector`（当前待处理扇区）数值异常高，确认存在物理坏块。多个DN节点部署在同一台物理服务器或共享存储上，该存储设备的局部硬件故障导致了多个DN实例同时遭遇I/O错误而崩溃。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急隔离：通过CM将故障存储节点上的所有DN实例强制下线，防止集群反复尝试重启失败实例。2. 数据恢复：从最近的物理备份（gs_basebackup创建）中恢复受影响DN的数据目录到新的健康存储节点上。3. 重建节点：使用gs_om工具或手动步骤，将恢复好的数据目录配置为新的DN节点，并加入集群。4. 数据追平：新DN节点启动后，作为备节点从其他正常DN同步数据，追平后提升为主节点。5. 硬件更换：更换故障的存储硬件。",
+        "actions_taken": [
+          "cm_ctl set --mode single --param -D failed_node_index",
+          "gs_basebackup -h healthy_primary -p port -D /new_data_dir -X stream",
+          "gs_ctl start -D /new_data_dir -Z datanode",
+          "更换故障磁盘并执行坏道检测"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,134 @@
+{
+  "case_id": "B1-RC-03_EP-DIO_L2",
+  "rc_node": {
+    "id": "B1-RC-03",
+    "canonical_name": "autovacuum被禁用或配置不当"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-03",
+        "type": "RC",
+        "canonical_name": "autovacuum被禁用或配置不当",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-007",
+        "type": "OB",
+        "canonical_name": "死元组比例超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-03",
+        "to": "OB-007",
+        "mechanism": "autovacuum进程被禁用或配置的触发阈值过高，导致无法及时清理UPDATE/DELETE操作产生的死元组，死元组在表中持续累积。"
+      },
+      {
+        "from": "OB-007",
+        "to": "OB-001",
+        "mechanism": "表中死元组比例过高，导致优化器认为全表扫描的成本低于使用索引扫描（因为需要访问大量无效数据页），执行计划选择全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "大量并发查询执行全表扫描，产生密集的随机I/O和顺序I/O，远超磁盘处理能力，导致I/O队列堆积，磁盘await指标持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因autovacuum配置不当导致死元组堆积引发全表扫描和磁盘I/O饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "autovacuum": "off",
+        "autovacuum_vacuum_threshold": "10000",
+        "autovacuum_analyze_threshold": "10000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘I/O延迟告警。DBA登录主机，使用 `iostat -x 1` 命令观察到数据库数据盘（/dev/sdb）的 await 指标持续在 200ms 以上，util 接近 100%。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先怀疑是业务查询压力突增。使用 gsql 连接数据库，查询当前活跃会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT query, calls, total_time, rows, shared_blks_hit, shared_blks_read FROM dbe_perf.statement ORDER BY total_time DESC LIMIT 10;\""
+        ],
+        "findings": "发现大量活跃会话在执行相同的几个报表查询，状态为 'active'，等待事件为 'DataFileRead'。TOP SQL 显示这些查询执行时间很长，且 shared_blks_read（从磁盘读取的块数）异常高。",
+        "observed_obs": [
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C4-RC-01",
+          "B1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C4-RC-01: 存储硬件性能退化。但同一磁盘上的其他非数据库文件读写测试正常，排除硬件问题。",
+          "B1-RC-01: 缺少必要索引。通过 `\\d+ table_name` 检查相关表，发现存在相关索引。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA分析慢查询的执行计划，并检查表的状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"EXPLAIN (ANALYZE, BUFFERS) SELECT ... FROM report_table WHERE ...;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, n_live_tup, n_dead_tup, last_autovacuum, last_autoanalyze FROM pg_stat_all_tables WHERE relname LIKE 'report_%' ORDER BY n_dead_tup DESC;\""
+        ],
+        "confirmed_rc": "B1-RC-03",
+        "evidence": "1. 执行计划显示关键查询对 `report_table` 使用了 Seq Scan（全表扫描），而非预期的索引扫描。\n2. `pg_stat_all_tables` 显示 `report_table` 的 `n_dead_tup`（死元组数）高达 1.2 亿，`n_live_tup`（活元组）约为 3000 万，死元组比例超过 80%。`last_autovacuum` 和 `last_autoanalyze` 时间均为数月前。\n3. 检查数据库参数：`gsql -d postgres -c 'SHOW autovacuum;'` 返回 `off`。`SHOW autovacuum_vacuum_threshold;` 返回 `10000`。结合高死元组比例和全表扫描，确认根因为 autovacuum 被禁用且阈值配置不当，导致死元组无法清理，进而影响优化器决策。"
+      },
+      {
+        "phase": "resolution",
+        "description": "启用autovacuum并调整参数，对问题表进行手动清理以快速恢复。",
+        "actions_taken": [
+          "1. 在业务低峰期，使用 gsql 执行 `VACUUM (VERBOSE, ANALYZE) report_table;` 手动清理该表死元组并更新统计信息。",
+          "2. 修改 postgresql.conf 配置文件，设置 `autovacuum = on`，并调低 `autovacuum_vacuum_threshold = 50` 和 `autovacuum_vacuum_scale_factor = 0.1`，以更积极地触发清理。",
+          "3. 执行 `gs_ctl reload` 使配置生效。",
+          "4. 建议业务侧对核心大表建立定期手动VACUUM维护窗口。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

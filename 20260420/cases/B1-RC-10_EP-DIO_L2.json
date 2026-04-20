@@ -1,0 +1,134 @@
+{
+  "case_id": "B1-RC-10_EP-DIO_L2",
+  "rc_node": {
+    "id": "B1-RC-10",
+    "canonical_name": "连接数过高致资源争抢"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用层连接池配置不当，导致短时间内向数据库建立了远超正常业务需求的连接。每个连接都执行查询，使得活跃会话数激增，在 pg_stat_activity 视图中表现为大量 active 状态的查询。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-001",
+        "mechanism": "大量并发活跃查询同时执行，竞争数据库的共享资源（如 shared_buffers）。当缓冲区被频繁换出，或查询本身因资源争抢而无法高效利用缓存时，即使原本可以使用索引的查询，也可能因优化器成本估算变化或缓冲区压力而退化为全表扫描，以更直接但低效的方式获取数据。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-028",
+        "mechanism": "大量并发查询同时进行全表扫描，需要从磁盘读取大量数据页。这种密集的、随机的I/O请求超出了存储子系统的处理能力，导致I/O队列深度增加，每个I/O请求的平均等待时间（await）显著升高，表现为磁盘I/O等待率持续高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "应用连接池配置错误引发连接风暴，并发全表扫描导致磁盘I/O饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发磁盘I/O延迟告警。DBA登录主机，使用 iostat -x 1 命令观察，发现数据盘（/dev/sdb）的 await 指标持续在 150ms 以上，远高于平时的 5-10ms，%util 接近 100%。数据库整体响应变慢，业务方报告大量查询超时。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先怀疑是数据库内部有大量磁盘排序或写入操作。使用 gsql 连接数据库，检查当前活动会话和资源消耗。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT datname, usename, application_name, client_addr, state, query FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 20;\"",
+          "gsql -d postgres -c \"SELECT schemaname, relname, seq_scan, seq_tup_read, idx_scan FROM pg_stat_user_tables ORDER BY seq_tup_read DESC LIMIT 10;\"",
+          "gsql -d postgres -c \"SELECT pg_size_pretty(pg_database_size(current_database()));\"",
+          "gsql -d postgres -c \"SHOW shared_buffers;\""
+        ],
+        "findings": "1. pg_stat_activity 显示有超过 800 个 active 状态的会话，远超平日水平（约100）。2. 这些活跃会话执行的 SQL 五花八门，但很多是针对同一张大表的简单查询。3. 该大表的 seq_scan 计数在短时间内急剧上升，而 idx_scan 增长缓慢。4. 数据库总大小和 shared_buffers 配置未见异常。",
+        "observed_obs": [
+          "OB-018",
+          "OB-001"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "C4-RC-01",
+          "B1-RC-10"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01（缺少必要索引）：虽然观察到全表扫描，但检查表结构发现相关查询字段上存在索引。且历史监控显示该索引一直有效，性能突变与索引缺失的特征不符。",
+          "C4-RC-01（随机读负载突增）：确实是随机读负载高，但需要找到源头。直接原因是大并发全表扫描，而非某个特定业务模块的负载模式改变。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "DBA将排查重点转向为何突然出现如此多并发查询。与应用团队沟通后发现，不久前某应用服务重启，其连接池配置参数（maxPoolSize）被误配置为一个极大值（如1000），且该服务有多个实例。重启后，所有实例同时建立到数据库的大量连接并开始处理积压请求，导致数据库瞬间承受远超设计容量的并发查询压力。",
+        "confirmed_rc": "B1-RC-10",
+        "evidence": "1. 通过 `SELECT count(*) FROM pg_stat_activity WHERE application_name = '问题应用名称';` 确认来自该应用的连接数异常高（>1500）。2. 与应用团队核对，确认其连接池配置错误。3. 问题发生时间点与应用服务重启时间完全吻合。大量并发连接争抢有限的 shared_buffers 和 CPU 资源，导致许多本应走索引的查询因资源紧张和优化器评估变化退化为全表扫描，最终压垮磁盘I/O。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急降低数据库并发压力，并修正应用配置。",
+        "actions_taken": [
+          "通过运维平台，分批重启问题应用实例，并在重启前将连接池 maxPoolSize 参数修正为合理的数值（如50）。",
+          "在数据库层面，使用 `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '问题应用名称' AND state = 'idle';` 清理部分空闲连接，快速缓解压力。",
+          "观察 iostat 和数据库活跃会话数，确认指标逐渐恢复正常。",
+          "与开发团队制定规范，对连接池等关键配置进行评审和监控告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,186 @@
+{
+  "case_id": "B1-RC-10_EP-DSK_L3",
+  "rc_node": {
+    "id": "B1-RC-10",
+    "canonical_name": "连接数过高致资源争抢"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-021",
+        "type": "OB",
+        "canonical_name": "checkpoint频率异常高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用层连接池配置过大或连接泄漏，导致大量并发连接涌入数据库，每个连接执行查询，使得活跃会话数激增。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-016",
+        "mechanism": "大量并发活跃查询同时执行，争抢CPU资源进行解析、优化、计算和I/O请求处理，导致系统CPU使用率持续处于高位。"
+      },
+      {
+        "from": "OB-016",
+        "to": "OB-028",
+        "mechanism": "高CPU使用率导致系统处理I/O请求的软中断和上下文切换开销增大，同时大量查询产生的物理I/O请求在存储队列中堆积，导致平均I/O等待时间（await）显著升高。"
+      },
+      {
+        "from": "OB-028",
+        "to": "OB-021",
+        "mechanism": "磁盘I/O延迟高导致checkpoint写入脏页的速度变慢，checkpoint进程需要更长时间才能完成，为了在checkpoint_timeout内完成检查点，系统被迫更频繁地启动checkpoint以处理持续产生的脏数据。"
+      },
+      {
+        "from": "OB-021",
+        "to": "OB-024",
+        "mechanism": "checkpoint频率异常高，导致短时间内向数据文件写入大量脏页，同时频繁的checkpoint也意味着WAL日志的快速生成和切换，两者共同作用使得数据目录和pg_xlog目录的磁盘空间被快速消耗，使用率超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-004",
+        "OB-028"
+      ],
+      "refutation_evidence": "通过gsql连接数据库，使用`EXPLAIN (ANALYZE, BUFFERS)`分析几个典型慢查询，发现其执行计划均使用了合适的索引扫描（Index Scan或Index Only Scan），且`dbe_perf.statement`视图中未观察到全表扫描（Seq Scan）比例异常升高。同时检查相关表的索引定义完整，与业务查询条件匹配。因此排除缺少索引导致全表扫描进而引发高I/O等待的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "高并发连接引发连锁反应，最终导致数据盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "5000",
+        "shared_buffers": "32GB",
+        "checkpoint_timeout": "5min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库主节点（Primary）`/data`分区磁盘使用率达到95%，超过90%的告警阈值。告警信息包含近24小时磁盘使用率快速上升的趋势图。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主节点，首先使用`df -h`确认`/data`分区使用率确为95%。进入数据库数据目录`/data/gaussdb/data`，使用`du -sh * | sort -rh`发现`base`（数据文件）和`pg_xlog`（WAL日志）目录占用最大且增长迅速。随后连接数据库，检查近期数据库状态。",
+        "commands_run": [
+          "df -h /data",
+          "cd /data/gaussdb/data && du -sh * | sort -rh",
+          "gsql -d postgres -c \"SELECT current_timestamp, pg_database_size('my_db');\"",
+          "gsql -d postgres -c \"SELECT checkpoints_timed, checkpoints_req, buffers_checkpoint FROM dbe_perf.stat_bgwriter;\""
+        ],
+        "findings": "`base`目录大小在24小时内增长约50GB，`pg_xlog`目录大小维持在较高水平。`pg_stat_bgwriter`显示`checkpoints_req`（请求的检查点）数量在过去1小时内异常增多，远超`checkpoints_timed`（定时检查点）。",
+        "observed_obs": [
+          "OB-021",
+          "OB-027"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "C4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (排除原因见red_herrings)"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+45m",
+        "description": "怀疑是checkpoint异常导致磁盘写入暴增。检查系统资源状态和数据库内部活动。使用`top`和`iostat`观察实时状态，并查询数据库活跃会话。",
+        "commands_run": [
+          "top -b -n 1 | head -20",
+          "iostat -x 1 5",
+          "gsql -d postgres -c \"SELECT count(*) FROM pg_stat_activity WHERE state='active';\""
+        ],
+        "findings": "系统CPU使用率持续在95%以上，load average达到24（机器为16核）。磁盘`await`指标持续在150ms以上。数据库活跃会话数高达800+，远超平时水平（约100）。大量会话状态为`active`，执行着各种业务查询。",
+        "observed_obs": [
+          "OB-016",
+          "OB-017",
+          "OB-018",
+          "OB-028"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-10",
+          "C1-RC-02"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+60m",
+        "description": "将高活跃会话数与资源高消耗联系起来。进一步分析连接来源和会话状态，确认连接数异常的原因。",
+        "confirmed_rc": "B1-RC-10",
+        "evidence": "1. 查询`SELECT application_name, client_addr, count(*) FROM pg_stat_activity GROUP BY 1,2 ORDER BY 3 DESC LIMIT 10;`发现大量连接来自少数几个应用服务器IP，且`application_name`相同，指向某个特定服务。2. 联系应用团队确认，该服务在约24小时前进行了重启，新的连接池配置参数`maxPoolSize`被误配为`1000`（原为100），且未设置合理的空闲超时。这导致该服务向数据库建立了远超预期的连接，并且这些连接持续活跃执行查询。3. 高并发查询压垮了CPU和I/O，进而触发了频繁的checkpoint，最终在短时间内写入了大量数据，耗尽了磁盘空间。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取紧急措施降低影响并修复根本问题。",
+        "actions_taken": [
+          "1. 与应用团队协作，立即重启问题应用服务，使用正确的连接池配置（maxPoolSize=100, idleTimeout=5min）。",
+          "2. 在数据库端，使用`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '问题应用名' AND pid <> pg_backend_pid();`清理部分历史异常连接（谨慎操作）。",
+          "3. 临时增加磁盘空间或清理旧备份/日志文件以缓解空间压力。",
+          "4. 建议在数据库层面设置`max_connections`的合理值，并配置连接数监控告警。",
+          "5. 复盘并规范应用配置的发布检查流程。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

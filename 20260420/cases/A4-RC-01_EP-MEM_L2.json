@@ -1,0 +1,130 @@
+{
+  "case_id": "A4-RC-01_EP-MEM_L2",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-022",
+        "type": "OB",
+        "canonical_name": "进程other内存使用率高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-022",
+        "mechanism": "CN进程因内存泄漏或异常内存分配，导致其私有内存（非shared_buffers等共享内存）持续增长，在操作系统层面表现为进程的RSS或USS内存占用（即‘other’内存）不断攀升。"
+      },
+      {
+        "from": "OB-022",
+        "to": "OB-020",
+        "mechanism": "CN进程持续消耗大量物理内存，导致系统可用内存（free memory）快速下降。当物理内存不足时，操作系统内核开始将不活跃的内存页交换（swap out）到磁盘交换分区，以腾出物理内存空间，从而引起swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-019",
+        "mechanism": "随着swap使用率持续升高，系统内存压力达到临界点。当CN进程尝试申请更多内存，而系统已无足够物理内存且swap空间也接近耗尽或系统认为回收内存成本过高时，内核的OOM Killer机制被触发，选择并终止消耗内存最多的进程（即该CN进程）以保护系统稳定。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群CN节点因内存泄漏触发OOM导致服务中断",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 5,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出告警，显示集群中一个CN节点的操作系统内存使用率超过95%，并触发了OOM Killer事件。同时，业务应用反馈连接到该CN节点的查询开始大量失败或超时。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录故障CN节点所在服务器进行排查。首先检查系统日志（/var/log/messages）确认OOM事件详情，然后使用操作系统命令查看内存和进程状态。",
+        "commands_run": [
+          "grep -i 'killed process' /var/log/messages | tail -5",
+          "free -h",
+          "top -b -n 1 | head -20",
+          "ps aux --sort=-%mem | head -10"
+        ],
+        "findings": "系统日志显示，约在告警时间点，内核OOM Killer终止了PID为12345的进程，该进程名为`gaussdb`。`free`命令显示swap使用率高达80%且仍在缓慢增长。`top`和`ps`命令显示，虽然`gaussdb`进程已被杀死，但之前其内存占用（RES）异常高，远超正常CN节点的水平。",
+        "observed_obs": [
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-03",
+          "C2-RC-04",
+          "A4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-03: 长连接内存泄漏未释放。通过gsql连接CN查询`dbe_perf.session_memory`视图，未发现异常大的会话内存占用。",
+          "C2-RC-04: 进程动态内存持续增长未释放。此假设与A4-RC-01（CN进程OOM崩溃）本质相同，但需要更具体的证据指向CN进程本身的问题，而非配置问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA进一步分析CN进程崩溃前的内存使用模式，并检查数据库内部的内存上下文状态。由于进程已重启，通过分析其崩溃前产生的最后一批日志和可能存在的core dump（如果启用）来定位问题。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 检查CN节点的`pg_log/postgresql-*.log`，在进程终止前，发现大量关于`memory context 'ExecutorState'`占用异常增长的WARNING日志，表明查询执行器相关的内存上下文存在泄漏。2. 使用`gdb`分析自动生成的core dump文件（若存在），回溯显示内存分配堆栈集中在处理特定复杂查询的某个算子初始化路径中。3. 对比正常CN节点，故障CN节点在崩溃前一段时间内，通过`gsql`连接查询`select * from dbe_perf.memory_node_detail;`，其`max_used_memory`和`used_memory`差值（即峰值后未释放的内存）持续扩大，验证了内存泄漏的存在。综合判断为CN进程因内部内存泄漏（可能由特定查询触发）导致私有内存耗尽，最终被OOM Killer终止。"
+      },
+      {
+        "phase": "resolution",
+        "description": "采取临时和长期措施恢复服务并防止问题复发。",
+        "actions_taken": [
+          "临时措施：使用`cm_ctl`命令重启故障的CN节点，使其恢复正常服务。重启后监控其内存增长情况。",
+          "长期措施：1. 收集故障时间段的慢查询日志和完整数据库日志，提交给研发团队分析具体的内存泄漏代码路径。2. 在修复补丁发布前，考虑在CN节点配置文件中适度调低`max_process_memory`，并设置`memory_tracking_mode`为`severe`，以便更早发现内存异常。3. 对业务侧可能触发该问题的复杂查询进行优化或限流。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,115 @@
+{
+  "case_id": "D3-RC-02_EP-LCK_L1",
+  "rc_node": {
+    "id": "D3-RC-02",
+    "canonical_name": "目标对象被删除（表/序列/函数）"
+  },
+  "entry_point": "EP-LCK",
+  "entry_ob": {
+    "id": "OB-011",
+    "canonical_name": "死锁日志出现"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-02",
+        "type": "RC",
+        "canonical_name": "目标对象被删除（表/序列/函数）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-011",
+        "type": "OB",
+        "canonical_name": "死锁日志出现",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-02",
+        "to": "OB-010",
+        "mechanism": "应用会话A尝试删除一个正在被会话B使用的序列（例如作为默认值），会话B持有该序列上的AccessShareLock。会话A请求AccessExclusiveLock，被会话B阻塞，形成锁等待。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-011",
+        "mechanism": "在会话A等待会话B释放序列锁的同时，会话B的后续操作（如插入数据）又需要获取被会话A的删除事务以某种方式（如外键约束、触发器）间接锁定的其他资源（如表上的RowExclusiveLock），形成循环等待，触发数据库死锁检测并记录死锁日志。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "因序列被删除引发的应用死锁故障",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "lock_timeout": "1min",
+        "deadlock_timeout": "1s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示数据库死锁日志激增。应用日志同时报出大量‘deadlock detected’错误，导致部分订单提交事务失败。",
+        "observed_obs": [
+          "OB-011"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，首先查询当前的锁等待和活动会话情况。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, locktype, relation::regclass, mode, granted, fastpath FROM pg_locks WHERE NOT granted;\"",
+          "gsql -d postgres -c \"SELECT pid, query, state, wait_event_type, wait_event FROM dbe_perf.session_stat_activity WHERE state='active';\"",
+          "gsql -d postgres -c \"SELECT pg_read_file(pg_current_logfile()) WHERE pg_read_file(pg_current_logfile()) LIKE '%deadlock%' ORDER BY mtime DESC LIMIT 1;\""
+        ],
+        "findings": "1. 发现存在多个会话在等待`AccessExclusiveLock`，对象是一个名为`order_id_seq`的序列。2. 同时，持有该序列`AccessShareLock`的会话正在执行INSERT操作。3. 查看最新的死锁日志详情，显示死锁涉及两个会话：会话A（pid: 1001）等待序列`order_id_seq`的`AccessExclusiveLock`，会话B（pid: 1002）等待表`orders`上某个元组的`RowExclusiveLock`；而会话B持有序列锁，会话A持有表上的某个锁。",
+        "observed_obs": [
+          "OB-010",
+          "OB-011"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "B3-RC-03"
+        ],
+        "hypotheses_eliminated": "B3-RC-01（长事务持锁）：检查`dbe_perf.session_stat_activity`，相关事务开始时间并不长。B3-RC-03（锁顺序不一致）：死锁日志显示锁获取涉及序列和表，非典型的同类型多对象顺序问题。初步怀疑有DDL操作介入。"
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入分析死锁日志中的SQL语句和会话状态，定位引发DDL锁请求的源头。",
+        "confirmed_rc": "D3-RC-02",
+        "evidence": "1. 根据死锁日志中的会话PID（1001），查询其完整历史SQL：`gsql -d postgres -c \\\"SELECT query FROM dbe_perf.session_stat_activity WHERE pid=1001;\\\"`，发现其正在执行 `DROP SEQUENCE order_id_seq CASCADE;`。2. 核查`order_id_seq`的使用情况：`gsql -d postgres -c \\\"SELECT tablename, column_name FROM information_schema.columns WHERE column_default LIKE '%order_id_seq%';\\\"`，确认该序列是`orders`表`id`字段的默认值`nextval('order_id_seq'::regclass)`。3. 因此，当会话B执行INSERT到`orders`表时，会调用`nextval`并在`order_id_seq`上持有`AccessShareLock`。此时会话A执行`DROP SEQUENCE`请求`AccessExclusiveLock`，被会话B阻塞。同时，会话A的删除事务（可能因为CASCADE或事务上下文）已持有`orders`表上的某些锁，与会话B后续需要的锁形成循环依赖，最终触发死锁。根因是应用错误地尝试删除一个正在被活跃事务引用的序列对象。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 立即终止引发问题的DDL会话（pid: 1001）。2. 与应用开发团队确认，该删除操作为误执行，应取消。3. 加强运维流程，禁止在业务高峰时段执行高危DDL。4. 建议应用在类似操作前，先检查对象依赖关系并确保无活跃引用。",
+        "actions_taken": [
+          "使用 `SELECT pg_terminate_backend(1001);` 终止删除序列的会话。",
+          "通知应用团队回滚变更脚本。",
+          "在运维规范中增加DDL执行前检查清单。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

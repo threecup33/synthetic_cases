@@ -1,0 +1,131 @@
+{
+  "case_id": "E3-RC-04_EP-MEM_L2",
+  "rc_node": {
+    "id": "E3-RC-04",
+    "canonical_name": "版本兼容性问题"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-04",
+        "type": "RC",
+        "canonical_name": "版本兼容性问题",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-04",
+        "to": "OB-005",
+        "mechanism": "运维人员执行了跨大版本（如5.x到6.x）的gs_dump/gs_restore数据迁移，由于新版本数据库内核优化器或存储格式变更，导致在恢复过程中，某些复杂DDL语句（如创建包含特定函数索引的表）的语法或执行逻辑在新版本中不兼容，从而卡住，长时间处于running状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-018",
+        "mechanism": "由于gs_restore进程中的卡住语句持有了某些系统锁（如AccessExclusiveLock），阻塞了后续依赖该对象的其他会话的查询。同时，应用端连接池持续尝试重连和发起新查询，这些新查询因等待锁而堆积在活动会话中，导致pg_stat_activity中显示大量active状态的查询。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-019",
+        "mechanism": "大量active状态的查询（包括被阻塞的和持续发起的新查询）会消耗数据库连接的工作内存（work_mem）以及进程的私有内存。当并发堆积的会话数超过系统承载能力时，每个会话累积的内存消耗导致节点总内存使用量急剧上升，最终触发操作系统的OOM Killer，选择性地杀死进程（可能包括数据库进程gsql或gs_restore）以释放内存。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "跨版本数据恢复引发语句阻塞与内存耗尽",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "16GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点操作系统内存耗尽，OOM Killer被触发，杀死了若干进程。数据库连接出现间歇性失败，部分业务查询超时。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录故障节点，首先检查系统内存和数据库进程状态。发现gaussdb进程仍在运行，但存在大量数据库连接。使用gsql连接数据库，尝试查看当前活动会话。",
+        "commands_run": [
+          "free -h",
+          "ps aux | grep -E '(gaussdb|gsql|gs_restore)'",
+          "gsql -d postgres -c \"SELECT count(*), state FROM dbe_perf.session_stat GROUP BY state;\""
+        ],
+        "findings": "系统可用内存极低，swap使用率开始上升。数据库活动会话数（state='active'）异常高，接近max_connections配置上限。",
+        "observed_obs": [
+          "OB-018",
+          "OB-020"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-02",
+          "B4-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-02: work_mem配置过高导致并发内存消耗。检查发现work_mem为64MB，属于常规配置，且当前并无大量复杂排序/哈希操作。",
+          "B4-RC-04: 连接数超过线程池容量。检查线程池配置，确认连接数虽高但仍在配置范围内，且问题表现为内存耗尽而非单纯的连接拒绝。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步分析active会话的具体SQL。发现大量会话在等待同一个锁，锁定的对象是一个正在被创建的索引。追溯发现，有一个gs_restore进程正在执行，且其PID对应的会话处于‘active’状态，执行一个CREATE INDEX语句已超过1小时。询问运维团队得知，当前正在执行从旧版本GaussDB 5.0集群的数据迁移恢复任务。检查gs_restore日志和该卡住语句的详情。",
+        "confirmed_rc": "E3-RC-04",
+        "evidence": "1. 执行 `gsql -d postgres -c \"SELECT query, wait_event_type, wait_event, state FROM dbe_perf.session_stat WHERE pid = <gs_restore_pid>;\"` 显示该会话状态为active，查询为创建特定函数索引的语句。\n2. 检查gs_restore日志文件，发现警告信息：`WARNING: some commands in the dump file were ignored due to version mismatch`。\n3. 对比源库（GaussDB 5.0）和目标库（GaussDB 6.0）的该函数索引依赖的函数的定义，发现函数返回值类型或稳定性标记（如IMMUTABLE/STABLE）存在差异，导致新版本优化器在处理该索引创建时进入异常逻辑循环，无法完成。"
+      },
+      {
+        "phase": "resolution",
+        "description": "终止导致阻塞的gs_restore进程，解除锁等待。针对版本兼容性问题，调整数据迁移方案。",
+        "actions_taken": [
+          "1. 使用 `SELECT pg_terminate_backend(<gs_restore_pid>);` 终止卡住的恢复会话。",
+          "2. 监控系统内存和活动会话数，确认逐渐恢复正常。",
+          "3. 制定新的迁移方案：先在目标库（GaussDB 6.0）中手动创建兼容版本的函数，然后使用gs_dump时加 `--exclude-table-data` 导出表结构，再使用 `--data-only` 和 `--disable-triggers` 仅导入数据，最后手动创建索引。",
+          "4. 建立规范：重大版本升级前，必须在测试环境进行完整的数据迁移演练和兼容性测试。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

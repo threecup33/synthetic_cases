@@ -1,0 +1,126 @@
+{
+  "case_id": "A1-RC-07_EP-CLU_L1",
+  "rc_node": {
+    "id": "A1-RC-07",
+    "canonical_name": "文件系统损坏未完成fsck"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-07",
+        "type": "RC",
+        "canonical_name": "文件系统损坏未完成fsck",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-07",
+        "to": "OB-056",
+        "mechanism": "文件系统损坏导致DN进程在尝试读取或写入数据文件时遭遇I/O错误，进程无法继续运行而异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，多个DN节点（构成多数派）因文件系统损坏相继异常退出，导致集群无法满足多数派存活要求，CM（Cluster Manager）判定集群不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式集群因文件系统损坏导致多数派DN异常退出，集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_xlog_prune": "on",
+        "wal_level": "hot_standby",
+        "max_connections": "5000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出严重告警，显示GaussDB分布式集群状态为不可用（Unavailable）。所有业务应用连接数据库均失败，返回连接被拒绝的错误。通过CM管理界面查看，集群状态显示为“Degraded”并快速变为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA立即登录到集群管理节点，使用cm_ctl工具检查集群状态。发现三个DN节点中，有两个（DN1和DN2）状态为“Down”，仅剩一个DN（DN3）状态为“Normal”。尝试通过gsql连接DN1和DN2均失败。检查DN1和DN2的数据库日志（pg_log）。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "gsql -h <DN1_IP> -p <port> postgres -c \"select 1;\"",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log",
+          "tail -100 /gaussdb/data/dn2/pg_log/postgresql-*.log"
+        ],
+        "findings": "cm_ctl查询确认DN1和DN2已下线。gsql连接DN1和DN2超时。DN1和DN2的数据库日志末尾均显示大量类似的错误信息：\"PANIC: could not read block 8192 in file \\\"base/16384/123456\\\": read only 0 of 8192 bytes\" 和 \"FATAL:  the database system is not accepting connections\"，随后进程终止记录。这表明DN进程在访问数据文件时遇到了严重的I/O错误并崩溃。",
+        "observed_obs": [
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-03",
+          "A1-RC-04",
+          "A1-RC-07"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联)：通过ping和ssh测试，DN1、DN2的管理网络和数据网络均可达，排除网络分区。",
+          "A1-RC-03 (存储介质硬件故障)：检查服务器硬件告警，未发现磁盘控制器或RAID卡告警。初步排除硬件故障。",
+          "A1-RC-04 (DN数据文件损坏)：这是一个可能的方向，但需要进一步定位是单一文件损坏还是更广泛的问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "为了确定I/O错误的范围，DBA登录到DN1和DN2所在物理机，尝试直接读取数据库目录外的其他文件，并检查操作系统日志。",
+        "confirmed_rc": "A1-RC-07",
+        "evidence": "在DN1服务器上执行 `dd if=/dev/zero of=/gaussdb/test bs=1M count=100` 命令失败，报错“Input/output error”。检查操作系统日志 `/var/log/messages`，发现大量内核报错：“EXT4-fs error (device sdb1): ext4_find_entry: reading directory lblock 0” 和 “Buffer I/O error on device sdb1”。这表明承载数据库数据目录的文件系统（/dev/sdb1）已经损坏。进一步询问系统管理员得知，该服务器在前一天非正常断电后，未按要求执行fsck检查文件系统。DN2服务器检查后发现了相同的文件系统损坏错误。因此，根本原因是文件系统损坏未修复，导致DN进程无法正常进行I/O操作而崩溃，进而使集群多数派失效。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于文件系统损坏，无法在原盘直接恢复。采取以下紧急恢复措施：1. 从备份中恢复数据。2. 修复文件系统。",
+        "actions_taken": [
+          "协调系统管理员，将损坏的数据库数据目录所在磁盘从服务器上卸载。",
+          "使用备用服务器，挂载新的干净磁盘，创建文件系统。",
+          "从最近的物理备份（gs_basebackup）中，使用gs_restore将数据恢复到新的磁盘上。",
+          "更新CM配置，将DN1和DN2指向新的数据目录和服务器IP（或主机名）。",
+          "启动新的DN1和DN2节点，并加入集群。",
+          "启动集群，验证数据一致性和业务连接。",
+          "制定运维规范，强制要求服务器异常关机后必须进行fsck检查，并加强监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

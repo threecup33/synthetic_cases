@@ -1,0 +1,122 @@
+{
+  "case_id": "A1-RC-06_EP-REP_L1",
+  "rc_node": {
+    "id": "A1-RC-06",
+    "canonical_name": "shared_buffers与work_mem静态配置超物理内存上限"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-06",
+        "type": "RC",
+        "canonical_name": "shared_buffers与work_mem静态配置超物理内存上限",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-06",
+        "to": "OB-019",
+        "mechanism": "shared_buffers与work_mem配置值之和远超物理内存，导致数据库进程启动后，其常驻内存（shared_buffers）与动态内存（work_mem）需求总和超出操作系统可用内存。当并发查询消耗work_mem时，系统内存耗尽，触发OOM Killer强制终止进程以释放内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-034",
+        "mechanism": "OOM Killer杀死了主DN的wal sender进程或备DN的wal receiver进程，导致主备之间的WAL流传输中断。进程被杀死后，虽然会被CM（Cluster Manager）自动拉起，但进程重启和WAL流重建需要时间，期间备库无法接收和应用新的WAL日志，导致复制延迟持续累积并升高。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "内存配置超限触发OOM Killer导致主备复制延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "shared_buffers": "32GB",
+        "work_mem": "1GB",
+        "max_connections": "100"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示备库的复制延迟（replay_lag）持续升高，已超过10分钟，且延迟量仍在不断增长。通过gsql连接备库查询dbe_perf.replication_stat，确认sent_lsn与replay_lsn差距持续扩大。",
+        "observed_obs": [
+          "OB-034"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "首先检查主备网络和进程状态。使用cm_ctl query -Cv确认集群状态为Normal，但备库状态显示为“Need repair”。通过gsql在主库查询pg_stat_replication，发现对应备库的wal sender进程状态为‘startup’，且sent_lsn长时间未更新。检查备库的pg_log，发现wal receiver进程有频繁重启的记录，且系统日志（/var/log/messages）中存在关键条目：\"Out of memory: Killed process XXXX (gaussdb)\"。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "gsql -p 26000 -d postgres -c \"SELECT pid, application_name, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication;\"",
+          "tail -100 /gaussdb/data/db1/pg_log/postgresql-2024-*.log",
+          "grep -i 'killed process' /var/log/messages"
+        ],
+        "findings": "1. 集群状态正常但备库复制异常。2. 主库wal sender进程状态异常。3. 系统日志明确记录gaussdb进程被OOM Killer杀死。",
+        "observed_obs": [
+          "OB-034",
+          "OB-019"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-05",
+          "A1-RC-06"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02（网络分区致多数派DN失联）：cm_ctl查询显示网络心跳正常，主备间IP可ping通，排除网络问题。",
+          "A1-RC-05（DN进程内存泄漏累积）：观察被杀死后新拉起的进程，其内存占用在短时间内（几分钟）就再次触发OOM，不符合泄漏缓慢累积的特征，更符合静态配置超限的特征。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于内存配置问题。检查数据库关键内存参数，并与服务器物理内存对比。计算潜在的最大内存消耗。",
+        "confirmed_rc": "A1-RC-06",
+        "evidence": "服务器物理内存为48GB。数据库配置shared_buffers=32GB，work_mem=1GB，max_connections=100。理论上，仅shared_buffers和所有连接在最坏情况下占用的work_mem（100*1GB=100GB）就已远超物理内存。通过gsql查询‘show total_memory;’和‘show max_process_memory;’，确认静态配置的内存上限过高。系统日志中OOM Killer在数据库进程启动后不久、并发查询稍多时即被触发，直接印证了静态配置超限导致操作系统内存耗尽的根因。"
+      },
+      {
+        "phase": "resolution",
+        "description": "动态调整内存参数至安全范围，并重启数据库实例使配置生效。",
+        "actions_taken": [
+          "使用gs_guc set命令在线调整work_mem参数：`gs_guc set -Z datanode -N all -I all -c \"work_mem=64MB\"`",
+          "考虑到shared_buffers过大是主要问题，计划在业务低峰期修改：`gs_guc set -Z datanode -N all -I all -c \"shared_buffers=16GB\"`",
+          "重启受影响的DN实例以使shared_buffers生效：`gs_ctl restart -D /gaussdb/data/db1 -Z datanode`",
+          "调整后监控复制延迟恢复正常，且系统日志未再出现OOM Killer记录。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

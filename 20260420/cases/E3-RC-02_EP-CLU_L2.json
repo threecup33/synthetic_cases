@@ -1,0 +1,135 @@
+{
+  "case_id": "E3-RC-02_EP-CLU_L2",
+  "rc_node": {
+    "id": "E3-RC-02",
+    "canonical_name": "网络中断致运维操作中断"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-02",
+        "type": "RC",
+        "canonical_name": "网络中断致运维操作中断",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-039",
+        "type": "OB",
+        "canonical_name": "多个DN心跳连续超时",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-02",
+        "to": "OB-039",
+        "mechanism": "DBA在执行在线扩容（增加DN节点）的运维操作时，由于底层网络交换机发生瞬时故障，导致新加入的DN节点与集群中原有的多数派DN节点之间的网络连接中断。CM（Cluster Manager）无法收到新DN节点的心跳响应，触发心跳超时告警。"
+      },
+      {
+        "from": "OB-039",
+        "to": "OB-040",
+        "mechanism": "CM在连续多个心跳周期（例如，超过`cm_agent.heartbeat_timeout`配置的阈值）内均未收到新DN节点的心跳，根据集群仲裁规则，CM判定该DN节点已下线，并更新集群状态视图，标记该节点状态为`Down`。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "由于本次运维操作是增加节点，新节点被视为集群的一部分。当CM检测到新DN节点下线后，集群的可用节点数未达到维持多数派（Quorum）的要求（例如，3节点集群扩容到4节点，但1个新节点失联，导致有效节点数仍为3，但CM认为集群应为4节点状态，状态不一致）。CM为了保护数据一致性，触发安全机制，将整个集群状态置为`Unavailable`，停止所有数据服务，以防止脑裂或数据不一致。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "在线扩容因网络中断触发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 4,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "500",
+        "shared_buffers": "16GB",
+        "cm_agent.heartbeat_timeout": "10s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA通过运维平台执行在线增加一个DN节点的操作。操作开始后约2分钟，监控系统触发“集群状态异常”告警，显示集群状态为`Unavailable`。通过gsql尝试连接任意CN节点均被拒绝，业务完全中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录到集群管理节点，使用cm_ctl检查集群状态。发现集群状态为`Unavailable`，且新加入的DN节点状态异常。进一步查看CM和数据库日志。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "tail -100 /var/log/gaussdb/cm/cm_agent.log-$(hostname)",
+          "tail -100 /var/log/gaussdb/cm/cm_server.log"
+        ],
+        "findings": "`cm_ctl query`显示集群状态为`Unavailable`。CM日志中显示连续出现关于新DN节点（假设为dn4）的心跳超时告警（`heartbeat timeout`），随后记录`detected dn4 is down`。同时，原集群中的DN节点日志未显示OOM、进程退出或磁盘错误。",
+        "observed_obs": [
+          "OB-039",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-03",
+          "A1-RC-04",
+          "A4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-03（存储硬件故障）：检查新节点`/var/log/messages`及磁盘SMART信息，未发现硬件错误告警。",
+          "A1-RC-04（DN数据文件损坏）：新节点处于刚刚加入、数据同步的初始阶段，尚未有用户数据文件，可能性低。",
+          "A4-RC-01（CN进程OOM）：问题表现为集群不可用，且CM日志指向DN节点心跳问题，而非CN问题。检查CN节点内存使用正常。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "聚焦于新DN节点网络连通性。DBA尝试从原集群的一个DN节点向新DN节点的IP进行网络诊断。同时，联系基础设施团队核查网络设备日志。",
+        "confirmed_rc": "E3-RC-02",
+        "evidence": "1. 从原DN节点执行`ping -c 10 <dn4_ip>`和`ssh <dn4_ip> date`均失败或超时。2. 基础设施团队反馈，在扩容操作开始的时间点，负责该业务区域的接入交换机发生了短暂的端口闪断故障，持续时间约30秒，恰好覆盖了CM与新DN节点建立稳定心跳的初期阶段。3. 新DN节点本地的`cm_agent.log`显示其启动正常，但随后日志中记录了大量连接原有CM Server地址失败的报错。这证实了网络中断发生在运维操作（节点加入集群）的关键阶段，导致集群仲裁失败。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络后，需恢复集群。由于集群已进入不可用状态，且扩容未完成，采取回退操作。",
+        "actions_taken": [
+          "1. 网络团队修复交换机故障，确认原集群节点与新节点之间网络全通。",
+          "2. 由于集群状态为Unavailable，使用cm_ctl强制停止整个集群：`cm_ctl stop -a`。",
+          "3. 清理新节点（dn4）上已初始化的GaussDB数据目录，将其从集群配置中移除。",
+          "4. 使用原集群的备份配置文件，在所有原节点上启动集群：`cm_ctl start -a`。",
+          "5. 集群恢复为3节点可用状态后，验证业务连接和数据一致性。",
+          "6. 制定预案，未来执行类似在线扩容前，需先进行严格的网络健康检查，并考虑在运维窗口期内进行。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

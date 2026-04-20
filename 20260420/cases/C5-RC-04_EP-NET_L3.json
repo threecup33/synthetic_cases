@@ -1,0 +1,164 @@
+{
+  "case_id": "C5-RC-04_EP-NET_L3",
+  "rc_node": {
+    "id": "C5-RC-04",
+    "canonical_name": "网络设备配置不当（限速/双工）"
+  },
+  "entry_point": "EP-NET",
+  "entry_ob": {
+    "id": "OB-032",
+    "canonical_name": "网络带宽使用率接近上限"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-04",
+        "type": "RC",
+        "canonical_name": "网络设备配置不当（限速/双工）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-04",
+        "to": "OB-033",
+        "mechanism": "网络交换机端口被错误配置为半双工模式，导致主备节点间数据包在同时收发时发生冲突和重传，丢包率显著上升。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-034",
+        "mechanism": "主备间WAL日志传输因丢包重传而效率低下，备库接收WAL的速度远低于主库生成速度，导致复制延迟（sent_lsn - replay_lsn）持续增大。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-035",
+        "mechanism": "备库长时间无法追平主库，主库的WAL sender进程因TCP发送缓冲区积压或网络超时而断开连接，pg_stat_replication显示state从'streaming'变为'startup'或'disconnected'。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-040",
+        "mechanism": "CM（Cluster Manager）通过心跳和状态检测发现备库的WAL receiver进程异常，且备库长时间无法建立有效的复制连接，CM判定该备DN节点健康状态异常，将其标记为下线。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-032",
+        "mechanism": "CM尝试自动重建备库连接，触发主库向备库发起全量数据同步（如gs_basebackup），产生巨大的网络数据流，导致主备间网络链路的带宽使用率瞬间飙升至接近物理上限。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-01",
+      "wrong_rc_name": "大量数据复制/迁移占用带宽",
+      "supporting_obs": [
+        "OB-032"
+      ],
+      "refutation_evidence": "通过gsql连接主库，查询dbe_perf.session_stat视图，未发现长时间运行的gs_basebackup、gs_dump或大规模INSERT...SELECT等数据迁移会话。同时检查后台作业调度记录，故障时间段内无计划内的数据复制任务。网络流量突增与CM触发备库重建的时间点完全吻合，而非由业务数据迁移引起。"
+    }
+  ],
+  "narrative": {
+    "title": "网络双工模式配置错误导致备库下线及带宽突发告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "synchronous_standby_names": "'*'",
+        "wal_sender_timeout": "60s",
+        "replconninfo1": "localhost=192.168.1.10 localport=5432 remotehost=192.168.1.11 remoteport=5432"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示主备数据库节点间网络链路（eth1）的带宽使用率持续超过95%，接近1Gbps上限。同时，Zabbix监控显示该链路丢包率有轻微上升。",
+        "observed_obs": [
+          "OB-032"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录主库节点，使用gsql检查数据库状态和会话，并排查是否有大规模数据操作。同时检查CM集群状态。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, state, query FROM dbe_perf.session_stat WHERE query LIKE '%backup%' OR query LIKE '%copy%' OR query LIKE '%insert%select%';\"",
+          "cm_ctl query -Cvid",
+          "gsql -d postgres -c \"SELECT local_role, db_state FROM pg_stat_get_stream_replications();\"",
+          "gsql -d postgres -c \"SELECT * FROM pg_stat_replication;\""
+        ],
+        "findings": "1. 无活跃的数据迁移会话，排除C5-RC-01。2. CM显示备DN状态为'Down'。3. pg_stat_replication中备库连接状态异常，多次出现断开重连，且sent_lsn与flush_lsn差距巨大。",
+        "observed_obs": [
+          "OB-034",
+          "OB-035",
+          "OB-040"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01",
+          "C5-RC-04",
+          "E1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-01：排查未发现任何数据复制任务，流量高峰与CM重建动作同步。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "聚焦网络层排查。在操作系统层面检查网络接口统计和配置，并联系网络管理员检查交换机端口配置。",
+        "confirmed_rc": "C5-RC-04",
+        "evidence": "在主库节点执行`ethtool eth1`，显示'Duplex: Half'。联系网络团队检查连接数据库主备节点的交换机端口，确认该端口被误配置为半双工模式，而数据库服务器网卡为自适应（最终协商为半双工）。半双工模式无法同时收发数据，在数据库持续流式传输WAL日志的高并发场景下，导致冲突和丢包（OB-033），进而引发后续一系列复制和集群状态问题。使用`ethtool -s eth1 duplex full`临时强制为全双工后，丢包停止，复制延迟快速下降。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络设备配置，并恢复集群状态。",
+        "actions_taken": [
+          "协调网络管理员将连接数据库主备节点的交换机端口配置修改为强制全双工（1000full）模式。",
+          "在数据库服务器上，将网卡eth1也配置为强制全双工模式，确保匹配。",
+          "使用`cm_ctl start -n 2`命令，在CM管理下重新启动备DN节点，使其重新加入集群并同步数据。",
+          "观察pg_stat_replication，确认复制状态恢复为'streaming'，且sent_lsn与flush_lsn差距逐渐缩小至0。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

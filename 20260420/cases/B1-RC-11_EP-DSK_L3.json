@@ -1,0 +1,171 @@
+{
+  "case_id": "B1-RC-11_EP-DSK_L3",
+  "rc_node": {
+    "id": "B1-RC-11",
+    "canonical_name": "统计信息采样偏差致数据分布判断失真"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "B1-RC-11",
+        "type": "RC",
+        "canonical_name": "统计信息采样偏差致数据分布判断失真",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-002",
+        "type": "OB",
+        "canonical_name": "磁盘排序/Hash溢出（temp files生成）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-026",
+        "type": "OB",
+        "canonical_name": "temp_files目录占用过大",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "B1-RC-11",
+        "to": "OB-001",
+        "mechanism": "优化器基于失真的统计信息（错误地认为某列数据分布均匀，选择性高），为实际返回大量数据的查询错误地选择了全表扫描而非索引扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-002",
+        "mechanism": "全表扫描产生大量中间结果，在排序或Hash聚合阶段，由于work_mem配置有限，无法在内存中完成，导致大量临时文件写入磁盘。"
+      },
+      {
+        "from": "OB-002",
+        "to": "OB-026",
+        "mechanism": "大量并发查询同时生成临时文件，导致数据库临时文件目录（如 pg_tblspc 下的临时空间）占用空间急剧增长。"
+      },
+      {
+        "from": "OB-026",
+        "to": "OB-027",
+        "mechanism": "临时文件计入数据库目录大小，导致通过 pg_database_size 函数查询到的数据库总大小出现异常突增。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库文件（包括临时文件）的异常增长，最终导致数据库所在分区的磁盘使用率超过告警阈值（如85%）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "B1-RC-01",
+      "wrong_rc_name": "缺少必要索引",
+      "supporting_obs": [
+        "OB-001"
+      ],
+      "refutation_evidence": "DBA通过 gsql 连接到数据库，使用 `\\d+` 命令检查了相关表，发现查询涉及的字段上已存在B-tree索引。进一步使用 `EXPLAIN (ANALYZE, BUFFERS)` 分析慢查询，发现执行计划中确实显示了索引扫描的选项，但优化器估算的行数（rows=100）与实际执行返回的行数（actual rows=500000）相差巨大，说明索引存在但未被正确选择，排除了‘缺少索引’的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "统计信息采样偏差引发全表扫描与临时文件激增导致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "4MB",
+        "maintenance_work_mem": "64MB",
+        "autovacuum": "on",
+        "default_statistics_target": "100"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发磁盘使用率告警，显示主库（Primary）数据盘使用率在2小时内从70%快速上升至92%。告警信息包含磁盘挂载点和数据库实例名。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA登录主库节点，首先确认磁盘空间使用情况，并定位增长最快的目录。随后检查数据库大小和活跃会话。",
+        "commands_run": [
+          "df -h /data/gaussdb",
+          "du -sh /data/gaussdb/base/* | sort -rh | head -5",
+          "gsql -p 26000 -d postgres -c \"SELECT datname, pg_database_size(oid) FROM pg_database ORDER BY 2 DESC;\"",
+          "gsql -p 26000 -d postgres -c \"SELECT query, state, wait_event FROM dbe_perf.session_statistics WHERE state='active';\""
+        ],
+        "findings": "1. `/data/gaussdb` 分区使用率92%。2. `pg_database_size` 显示业务库大小异常增长了约30GB。3. `dbe_perf.session_statistics` 显示有多个活跃会话在执行同一个复杂的报表查询，状态为‘active’，等待事件为‘DataFileRead’。4. 通过 `du` 命令发现 `base/pgsql_tmp` 目录大小异常，占用了近25GB空间。",
+        "observed_obs": [
+          "OB-027",
+          "OB-026",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-04",
+          "B1-RC-11"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01 (排除原因见 red_herrings)",
+          "B1-RC-04 (检查发现work_mem为4MB，虽小，但临时文件总量远超work_mem能解释的范围，且查询计划显示问题始于扫描阶段，而非排序阶段)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "DBA深入分析慢查询的执行计划，并检查相关表的统计信息。",
+        "commands_run": [
+          "gsql -p 26000 -d mydb -c \"EXPLAIN (ANALYZE, BUFFERS, VERBOSE) SELECT user_id, SUM(amount) FROM transaction_log WHERE create_date >= '2023-12-01' AND region_code = 'R001' GROUP BY user_id ORDER BY SUM(amount) DESC LIMIT 100;\"",
+          "gsql -p 26000 -d mydb -c \"SELECT tablename, attname, n_distinct, correlation, most_common_vals FROM pg_stats WHERE tablename = 'transaction_log' AND attname IN ('region_code', 'create_date');\"",
+          "gsql -p 26000 -d mydb -c \"SELECT region_code, COUNT(*) FROM transaction_log WHERE create_date >= '2023-12-01' GROUP BY region_code ORDER BY 2 DESC LIMIT 5;\""
+        ],
+        "confirmed_rc": "B1-RC-11",
+        "evidence": "1. 执行计划显示，优化器对条件 `region_code = 'R001'` 的选择性估算为0.1%（rows=1000），因此选择了全表扫描（Seq Scan）。但实际执行返回了50万行（actual rows=500000），选择性为10%，估算严重偏差。2. 查询 `pg_stats` 发现，`region_code` 列的 `most_common_vals` 中不包含 'R001'，且 `n_distinct` 值很高，导致优化器认为 'R001' 是罕见值。3. 实际查询表数据发现，由于近期业务调整，'R001' 区域的数据在 `create_date >= '2023-12-01'` 后激增，占比达到10%，但最近一次的 `ANALYZE` 采样未能捕捉到这一剧烈变化。统计信息的滞后和采样偏差，导致优化器生成了错误的执行计划。"
+      },
+      {
+        "phase": "resolution",
+        "description": "手动更新统计信息以纠正优化器的判断，并考虑调整统计信息收集策略。",
+        "actions_taken": [
+          "1. 在业务低峰期，对 `transaction_log` 表执行手动分析：`gsql -p 26000 -d mydb -c \\\"ANALYZE VERBOSE transaction_log;\\\"`。",
+          "2. 验证修复：重新执行问题查询的 `EXPLAIN`，确认优化器正确选择了索引扫描，且行数估算接近实际值。",
+          "3. 观察临时文件目录 `pgsql_tmp` 空间逐渐释放，磁盘使用率下降。",
+          "4. 评估后，将 `transaction_log` 表的 `STATISTICS` 目标值提高：`ALTER TABLE transaction_log ALTER COLUMN region_code SET STATISTICS 500;`，以便收集更详细的统计信息。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

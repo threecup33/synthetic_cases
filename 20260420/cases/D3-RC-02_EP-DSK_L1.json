@@ -1,0 +1,123 @@
+{
+  "case_id": "D3-RC-02_EP-DSK_L1",
+  "rc_node": {
+    "id": "D3-RC-02",
+    "canonical_name": "目标对象被删除（表/序列/函数）"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-02",
+        "type": "RC",
+        "canonical_name": "目标对象被删除（表/序列/函数）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-02",
+        "to": "OB-025",
+        "mechanism": "一个关键的应用程序函数被意外删除，导致依赖该函数的批量数据处理作业失败并不断重试。每次重试都会启动新的事务，产生大量WAL日志，但由于函数缺失，事务最终回滚，回滚信息也记录在WAL中，导致WAL目录空间被快速消耗。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL日志文件（位于pg_xlog目录）的持续、高速增长，迅速占用了数据库实例所在分区的磁盘空间，最终触发了磁盘使用率超过阈值的告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "函数被删除引发WAL日志风暴导致磁盘空间告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "wal_level": "logical",
+        "max_wal_size": "64GB",
+        "checkpoint_timeout": "15min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（IP: 192.168.1.10）的 `/data` 分区磁盘使用率在30分钟内从75%飙升至95%。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录主节点，首先检查数据库总体大小和表空间使用情况，未发现异常增长。接着检查数据库日志目录和WAL目录。",
+        "commands_run": [
+          "df -h /data",
+          "gsql -p 26000 -d postgres -c \"SELECT pg_database_size('prod_db')/1024/1024/1024 as db_size_gb;\"",
+          "du -sh /data/gaussdb/data/pg_xlog",
+          "ls -lh /data/gaussdb/data/pg_xlog | head -20",
+          "gsql -p 26000 -d prod_db -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_history WHERE state='active' AND query LIKE '%process_batch%' ORDER BY query_start DESC LIMIT 5;\""
+        ],
+        "findings": "1. `/data/gaussdb/data/pg_xlog` 目录大小超过50GB，远超正常范围（通常<10GB）。2. 发现大量名为 `process_batch_data` 的查询处于 `active` 状态，但启动时间都很新，且查询内容相同。3. 应用日志显示批量作业因“函数 process_core_logic 不存在”错误而不断重试。",
+        "observed_obs": [
+          "OB-025",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-03",
+          "C3-RC-06",
+          "D3-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-03（表/索引膨胀）：检查表大小未发现明显膨胀。",
+          "C3-RC-06（主备复制延迟）：检查备库同步状态 `gs_ctl query -D /data/gaussdb/data` 显示 `streaming` 状态正常，延迟很小。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA连接到数据库，验证应用报错信息，确认关键函数已被删除。",
+        "confirmed_rc": "D3-RC-02",
+        "evidence": "执行命令 `gsql -p 26000 -d prod_db -c \"\\df process_core_logic\"` 返回“未找到任何关系”，确认函数 `process_core_logic` 已被删除。进一步查询 `pg_proc` 系统表确认该函数记录已消失。结合应用日志的报错和WAL目录的异常增长，确认根因为函数被删除导致事务循环失败并产生海量WAL日志。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 立即停止所有相关的批量作业应用。2. 从备份或开发环境获取函数定义脚本并重建函数。3. 清理WAL日志（通过触发checkpoint和必要时调整wal_keep_segments）。4. 审查运维流程，防止未经审核的对象删除操作。",
+        "actions_taken": [
+          "通知应用团队停止批量作业服务。",
+          "使用gsql执行函数重建脚本：`gsql -p 26000 -d prod_db -f /tmp/restore_process_core_logic.sql`。",
+          "执行检查点加速WAL回收：`gsql -p 26000 -d prod_db -c 'CHECKPOINT;'`。",
+          "监控磁盘空间释放情况。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,120 @@
+{
+  "case_id": "E2-RC-01_EP-BKP_L1",
+  "rc_node": {
+    "id": "E2-RC-01",
+    "canonical_name": "备份目标路径磁盘空间不足"
+  },
+  "entry_point": "EP-BKP",
+  "entry_ob": {
+    "id": "OB-050",
+    "canonical_name": "备份进程退出码非0"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-01",
+        "type": "RC",
+        "canonical_name": "备份目标路径磁盘空间不足",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-051",
+        "type": "OB",
+        "canonical_name": "备份目标路径剩余空间不足",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-050",
+        "type": "OB",
+        "canonical_name": "备份进程退出码非0",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-01",
+        "to": "OB-051",
+        "mechanism": "备份任务配置的目标路径 `/backup/gaussdb` 所在磁盘分区容量为 100GB，由于历史备份文件积累和近期业务数据增长，可用空间已不足 1GB，无法容纳本次全量备份所需空间。"
+      },
+      {
+        "from": "OB-051",
+        "to": "OB-050",
+        "mechanism": "当 `gs_basebackup` 进程尝试写入备份数据时，由于目标磁盘空间不足，操作系统返回“No space left on device”错误，导致备份进程异常终止，返回非零退出码。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "全量备份因目标磁盘空间不足而失败",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /backup/wal_archive/%f"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA 收到监控系统告警，显示凌晨 2:00 启动的例行全量备份任务失败。告警信息提示备份进程 `gs_basebackup` 以非零状态码退出。",
+        "observed_obs": [
+          "OB-050"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录到执行备份任务的主节点，首先检查备份进程的日志。",
+        "commands_run": [
+          "tail -n 50 /var/log/gaussdb/gs_basebackup_20241030_0200.log"
+        ],
+        "findings": "备份日志末尾显示错误信息：`could not write to file \"/backup/gaussdb/base.tar.gz\": No space left on device`。这表明备份进程在写入文件时遇到了磁盘空间问题。",
+        "observed_obs": [
+          "OB-051"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-03 (备份工具配置错误)。排除原因：错误信息明确指向磁盘空间不足，而非路径、权限或参数错误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+10m",
+        "description": "进一步验证目标磁盘的空间使用情况。",
+        "commands_run": [
+          "df -h /backup",
+          "du -sh /backup/gaussdb/* | sort -rh | head -10"
+        ],
+        "confirmed_rc": "E2-RC-01",
+        "evidence": "`df -h` 显示 `/backup` 挂载点总容量 100GB，已使用 99.5GB，可用空间仅剩 512MB。`du` 命令显示该目录下存在多个历史全量备份文件，总大小超过 90GB，加上近期的 WAL 归档文件，导致磁盘空间耗尽。确认根因为备份目标路径磁盘空间不足。"
+      },
+      {
+        "phase": "resolution",
+        "description": "清理历史备份文件以释放空间，并重新执行备份任务。同时优化备份保留策略。",
+        "actions_taken": [
+          "1. 根据备份保留策略（保留最近7天），使用 `rm` 命令清理 `/backup/gaussdb/` 目录下过期的备份文件。",
+          "2. 清理后，使用 `df -h` 确认 `/backup` 分区有充足空间（> 50GB）。",
+          "3. 重新手动执行备份命令：`gs_basebackup -D /backup/gaussdb/full_20241030_0215 -h 127.0.0.1 -p 5432 -U backup_user -W`。",
+          "4. 验证备份文件完整性：检查新生成的备份目录大小正常，并使用 `gsql` 连接测试恢复环境。",
+          "5. 将备份目录空间监控纳入日常巡检项，并设置更严格的磁盘使用率告警阈值（如 >85%）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

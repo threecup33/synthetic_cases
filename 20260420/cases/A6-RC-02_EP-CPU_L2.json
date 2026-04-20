@@ -1,0 +1,131 @@
+{
+  "case_id": "A6-RC-02_EP-CPU_L2",
+  "rc_node": {
+    "id": "A6-RC-02",
+    "canonical_name": "长事务未提交持续占用资源"
+  },
+  "entry_point": "EP-CPU",
+  "entry_ob": {
+    "id": "OB-016",
+    "canonical_name": "CPU使用率持续超过90%"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-02",
+        "type": "RC",
+        "canonical_name": "长事务未提交持续占用资源",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-016",
+        "type": "OB",
+        "canonical_name": "CPU使用率持续超过90%",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-02",
+        "to": "OB-010",
+        "mechanism": "一个长时间未提交的事务持有了某些表的锁（如AccessExclusiveLock），后续需要访问这些表的DML/DDL操作（如UPDATE、ALTER TABLE）被阻塞，进入锁等待状态。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-014",
+        "mechanism": "大量被锁阻塞的会话长时间占用数据库连接和线程池中的工作线程，导致线程池资源被耗尽。新的客户端连接请求无法获取到工作线程，只能在队列中等待，形成队列积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-016",
+        "mechanism": "线程池队列中的大量请求虽然未执行，但数据库进程（gaussdb）仍在不断进行上下文切换、尝试调度和检查锁状态，这些管理开销消耗了大量CPU资源，导致系统CPU使用率持续处于高位。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "长事务持锁阻塞业务导致CPU告警",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "thread_pool_attr": "'16,2, (cn,64,4)'",
+        "lockwait_timeout": "20min"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发CPU使用率告警，显示数据库主节点CPU使用率持续超过95%，持续时间超过10分钟。业务侧反馈核心交易接口响应缓慢。",
+        "observed_obs": [
+          "OB-016"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主节点，首先使用top命令确认是gaussdb进程消耗了大量CPU。然后通过gsql连接数据库，检查当前活动会话和锁等待情况。",
+        "commands_run": [
+          "top -c -p `pidof gaussdb`",
+          "gsql -d postgres -p 26000 -c \"SELECT pid, state, query, xact_start, now()-xact_start as duration FROM pg_stat_activity WHERE state != 'idle' ORDER BY duration DESC;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT w.locktype, w.relation::regclass, w.mode, w.pid as waiting_pid, w.query as waiting_query, b.pid as blocking_pid, b.query as blocking_query, b.xact_start as blocking_xact_start FROM pg_locks w JOIN pg_locks b ON w.database = b.database AND w.relation = b.relation AND w.page = b.page AND w.tuple = b.tuple AND w.virtualxid = b.virtualxid AND w.transactionid = b.transactionid AND w.classid = b.classid AND w.objid = b.objid AND w.objsubid = b.objsubid WHERE NOT w.granted AND b.granted AND w.pid != b.pid;\"",
+          "gsql -d postgres -p 26000 -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE wait_status = 'wait cmd';\""
+        ],
+        "findings": "1. 发现一个事务（pid=8848）已运行超过2小时，其查询是一个复杂的UPDATE语句，涉及多张大表。2. 该事务持有了多张表的AccessExclusiveLock。3. 有超过50个会话在等待这些锁，状态为'active'但实际被阻塞。4. dbe_perf.thread_wait_status显示大量线程状态为'wait cmd'，且thread_pool的队列长度（pending）非常高。",
+        "observed_obs": [
+          "OB-010",
+          "OB-014"
+        ],
+        "hypotheses_considered": [
+          "C1-RC-01",
+          "C1-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C1-RC-01 (大量并发全表扫描)：检查pg_stat_statements未发现大量新的全表扫描查询。C1-RC-05 (大量复杂排序/聚合)：被阻塞的查询类型多样，不全是排序/聚合，且CPU高时大部分查询实际未执行。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "进一步分析阻塞链的源头，确认是长事务持锁导致。检查该长事务的详细信息，并关联应用日志。",
+        "confirmed_rc": "A6-RC-02",
+        "evidence": "1. 查询显示阻塞源pid=8848的事务xact_start时间为2小时前，与应用日志中一个批量数据订正任务开始时间吻合。2. 该任务代码存在缺陷，在事务中执行了UPDATE后，未及时提交，而是继续执行其他耗时逻辑（如调用外部API），导致事务长时间打开并持有锁。3. 命令 `SELECT pg_blocking_pids(8848);` 返回空，证明8848是阻塞链的根。大量后续业务请求因等待其释放的锁而被阻塞，进而耗尽线程池资源并引发高CPU开销。"
+      },
+      {
+        "phase": "resolution",
+        "description": "与开发团队确认后，决定终止该长事务以快速恢复业务。随后推动应用侧修复代码逻辑，将事务粒度缩小。",
+        "actions_taken": [
+          "使用超级用户执行 `SELECT pg_terminate_backend(8848);` 终止阻塞源头事务。",
+          "监控显示锁等待立即消失，线程池队列快速清空，CPU使用率在1分钟内下降至正常水平（~30%）。",
+          "与开发团队复盘，要求其修改数据订正任务：将大事务拆分为小批次提交，避免长时间持锁；将事务外的业务逻辑移到事务外执行。",
+          "建议业务侧设置 `idle_in_transaction_session_timeout` 参数，自动清理空闲时间过长的长事务。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

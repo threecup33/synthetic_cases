@@ -1,0 +1,122 @@
+{
+  "case_id": "A3-RC-03_EP-QRY_L1",
+  "rc_node": {
+    "id": "A3-RC-03",
+    "canonical_name": "CM配置错误致选主失败"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-03",
+        "type": "RC",
+        "canonical_name": "CM配置错误致选主失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-045",
+        "type": "OB",
+        "canonical_name": "集群进入无主状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-03",
+        "to": "OB-045",
+        "mechanism": "集群管理器（CM）的仲裁节点（arbiter）配置错误，导致在DN主节点异常宕机后，CM无法正确协调剩余的备DN节点完成选主投票，选主流程无法达成多数派共识，集群长时间处于无主状态。"
+      },
+      {
+        "from": "OB-045",
+        "to": "OB-004",
+        "mechanism": "集群无主节点，所有DN均处于只读或不可用状态，无法处理任何写事务和部分读事务。应用发起的读写请求在等待数据库响应时超时，从应用视角表现为查询响应时间异常升高或完全失败。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CM仲裁节点配置错误导致集群无主，应用查询大面积超时",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_ssl": "off",
+        "cms_enable_arbitration": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到应用告警，大量业务查询出现超时，应用日志显示数据库连接正常但执行SQL时响应时间从毫秒级飙升至数十秒甚至超时。通过监控大盘观察到数据库集群整体TPS骤降，QPS中成功查询比例下降。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接数据库，发现连接可以建立，但执行简单查询如`SELECT 1;`也异常缓慢。检查`pg_stat_activity`视图，发现大量会话状态为‘idle in transaction’或‘active’，但执行时间远超正常范围。初步怀疑是锁竞争或资源瓶颈。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT datname, usename, state, query, now() - xact_start AS xact_duration FROM pg_stat_activity WHERE state != 'idle';\"",
+          "gsql -d postgres -c \"SELECT * FROM dbe_perf.wait_events;\"",
+          "gsql -d postgres -c \"SELECT pg_is_in_recovery();\""
+        ],
+        "findings": "1. 大量会话的`xact_duration`很长。2. `wait_events`显示大量会话在等待‘LWLock’或‘ClientRead’。3. 关键发现：执行`pg_is_in_recovery()`返回`t`，表明当前连接的节点是备库。尝试连接其他节点IP，发现所有节点都返回`t`，意味着整个集群没有主库。",
+        "observed_obs": [
+          "OB-004",
+          "OB-045"
+        ],
+        "hypotheses_considered": [
+          "B3-RC-01",
+          "A3-RC-01",
+          "A3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "B3-RC-01: 长事务持锁导致阻塞。检查了锁视图(`pg_locks`)，未发现广泛的AccessExclusiveLock等待。",
+          "A3-RC-01: 网络抖动导致选主超时。检查操作系统日志和网络监控，在故障时间点附近未发现网络丢包或中断告警。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "确认集群处于无主状态后，立即检查集群管理器（CM）状态。使用cm_ctl查询集群状态，发现CM服务运行正常，但显示集群状态为‘Unavailable’，且DN实例状态异常。进一步检查CM的日志和配置文件。",
+        "confirmed_rc": "A3-RC-03",
+        "evidence": "1. 执行`cm_ctl query -Cvid`显示，两个DN的状态均为‘Unknown’，且`cluster_state`为‘Unavailable’。2. 检查CM日志`/var/log/cm/cm_agent.log`，发现持续打印错误日志“arbitration role is invalid”和“arbitration vote failed”。3. 检查CM配置文件`/gaussdb/app/cm/cm_server/cm_server.conf`，发现参数`cms_enable_arbitration`设置为`on`，但下面配置的仲裁节点IP`cms_arbitration_member`指向了一个不存在或未启动CM服务的IP地址。这个错误的配置导致在原有主DN（node1）故障后，存活的备DN（node2, node3）和错误的仲裁节点无法形成有效的多数派（2+1 > 3/2），选主流程永远无法完成。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修正CM的错误配置，并手动触发集群恢复。",
+        "actions_taken": [
+          "1. 登录CM主节点，停止CM服务：`cm_ctl stop`。",
+          "2. 编辑`cm_server.conf`，将`cms_arbitration_member`参数修正为正确的、可通信的第三方节点IP，或暂时将`cms_enable_arbitration`设置为`off`（取决于环境规划）。",
+          "3. 重新启动CM服务：`cm_ctl start`。",
+          "4. CM启动后，使用`cm_ctl switchover -n <node_id>`手动指定一个健康的DN节点提升为主库。",
+          "5. 验证集群状态：`cm_ctl query -Cvid`显示集群状态恢复为‘Normal’，且有一个DN角色为‘Primary’。",
+          "6. 应用端验证查询响应时间恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

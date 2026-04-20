@@ -1,0 +1,129 @@
+{
+  "case_id": "E3-RC-01_EP-CLU_L2",
+  "rc_node": {
+    "id": "E3-RC-01",
+    "canonical_name": "前置环境条件检查未通过"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 5,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-01",
+        "type": "RC",
+        "canonical_name": "前置环境条件检查未通过",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-01",
+        "to": "OB-024",
+        "mechanism": "运维人员执行主备切换前，未检查备DN数据目录所在磁盘的剩余空间。备DN数据目录磁盘使用率已超过95%，接近写满状态，但此条件检查被跳过。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-055",
+        "mechanism": "当主DN因计划内维护停止后，备DN被触发接管流程。接管过程需要写入新的WAL段文件、更新控制文件等。由于备DN数据目录磁盘空间严重不足，这些关键I/O操作失败，导致备DN的健康检查不通过，拒绝提升为主DN。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-041",
+        "mechanism": "主DN已停止，而备DN因磁盘空间不足拒绝接管，导致该分片（Shard）没有可用的主DN。集群管理器（CM）检测到该分片无主节点，且无法自动恢复，最终判定整个集群进入不可用状态，拒绝所有读写请求。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "主备切换因备库磁盘空间不足失败导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_switchover": "on",
+        "data_directory": "/gaussdb/data/dn1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出严重告警，显示数据库集群状态为“不可用”。业务应用大量报错，提示连接被拒绝或超时。通过CM管理界面查看，集群状态显示为“Unavailable”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先尝试通过gsql连接集群，连接失败。转而使用cm_ctl工具查询集群状态。发现其中一个DN分片（例如DN_6001）的状态异常，其备DN显示为“Standby”，但主DN显示为“Unknown”。检查集群日志（pg_log），发现大量关于该分片选主失败和备DN拒绝接管的错误信息。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -h 127.0.0.1 -p 25308 -d postgres -c \"\\q\"",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log | grep -E '(ERROR|FATAL).*(takeover|switchover|primary)'"
+        ],
+        "findings": "cm_ctl显示集群状态为Degraded，DN_6001分片无主节点。日志中明确记录备DN在尝试接管时失败，报错信息包含“No space left on device”或“could not write to file”。",
+        "observed_obs": [
+          "OB-055",
+          "OB-041"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-02",
+          "A2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-02（备DN同步落后超阈值致接管被拒）：检查备DN的同步状态（sent_lsn, replay_lsn）在故障前是正常的，日志中无同步延迟超限的警告。",
+          "A2-RC-02（少数派DN磁盘故障）：登录备DN主机，使用df -h命令检查，发现磁盘未损坏，但使用率极高。故障原因是空间不足，而非磁盘硬件故障。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "登录到状态异常的备DN主机，检查其数据目录所在磁盘的空间使用情况。确认磁盘使用率超过99%。回顾运维操作记录，发现在触发主备切换（switchover）前，运维人员执行了一个自动化脚本，但该脚本中的“检查备节点磁盘空间”步骤被注释掉了，导致前置条件检查未通过。",
+        "confirmed_rc": "E3-RC-01",
+        "evidence": "1. 备DN数据目录磁盘使用率 > 99%（df -h /gaussdb/data）。2. 备DN的pg_log中有明确的“磁盘空间不足”错误，导致其健康检查失败，拒绝接管。3. 运维操作日志显示，执行切换的脚本中，`check_disk_space()`函数被禁用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即清理备DN服务器上的非必要文件（如旧的日志、临时备份），释放磁盘空间。待磁盘使用率降至安全水平（如80%以下）后，手动启动原主DN。集群恢复正常后，审查并修复自动化运维脚本，确保所有前置条件检查（磁盘空间、内存、同步状态等）强制启用且执行成功后才能进行关键操作。",
+        "actions_taken": [
+          "在备DN主机执行：find /gaussdb/archivedir -type f -mtime +7 -delete",
+          "清理完成后，使用 cm_ctl start -n <原主DN节点ID> -D /gaussdb/data/dn1 启动原主DN",
+          "修改运维脚本，取消对磁盘空间检查步骤的注释，并添加检查失败则中止流程的逻辑"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

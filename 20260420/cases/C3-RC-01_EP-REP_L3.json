@@ -1,0 +1,165 @@
+{
+  "case_id": "C3-RC-01_EP-REP_L3",
+  "rc_node": {
+    "id": "C3-RC-01",
+    "canonical_name": "归档进程长期阻塞致WAL无法释放"
+  },
+  "entry_point": "EP-REP",
+  "entry_ob": {
+    "id": "OB-034",
+    "canonical_name": "主备复制延迟持续升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-01",
+        "type": "RC",
+        "canonical_name": "归档进程长期阻塞致WAL无法释放",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-01",
+        "to": "OB-037",
+        "mechanism": "归档脚本因网络问题或目标存储故障而长期阻塞，导致归档进程无法正常完成，pg_stat_archiver视图显示last_failed_time持续更新且last_archived_time停滞。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-025",
+        "mechanism": "归档失败导致已写满的WAL段文件（pg_xlog/pg_wal目录下）无法被移除，新的WAL日志持续生成，使得WAL目录占用空间不断累积，大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-024",
+        "mechanism": "WAL目录位于数据盘，其异常增长直接导致数据盘使用率快速上升，最终超过预设的告警阈值（如85%）。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-004",
+        "mechanism": "磁盘空间紧张影响所有I/O操作，包括数据文件读写和WAL写入，导致查询执行时I/O等待时间显著增加，整体响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-034",
+        "mechanism": "主库上查询响应变慢，WAL的生成和发送速度受到影响。同时，备库回放也可能因I/O压力而变慢，综合导致sent_lsn与replay_lsn之间的差距持续拉大，复制延迟持续升高。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-02",
+      "wrong_rc_name": "大量临时文件未清理",
+      "supporting_obs": [
+        "OB-024",
+        "OB-026"
+      ],
+      "refutation_evidence": "DBA检查了`dbe_perf.session_memory`和`pg_stat_activity`，未发现大量使用临时文件的查询。同时，使用命令`du -sh $PGDATA/pg_tblspc/*`和`find $PGDATA/base -name \"pgsql_tmp*\"`检查临时表空间和临时文件目录，发现其占用空间极小（<1GB），与磁盘使用率90%的体量不符，因此排除此假设。"
+    }
+  ],
+  "narrative": {
+    "title": "归档失败引发磁盘空间告警与主备延迟",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "gs_archive -a %p -d /backup/archive",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示主备复制延迟持续升高，延迟时间从几分钟增长到超过30分钟。同时收到磁盘使用率超过85%的告警。",
+        "observed_obs": [
+          "OB-034",
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+15m",
+        "description": "DBA首先登录主库，检查复制状态和系统资源。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT pid, application_name, client_addr, state, sync_state, sent_lsn, write_lsn, replay_lsn, write_lag, replay_lag FROM pg_stat_replication;\"",
+          "df -h",
+          "du -sh $PGDATA/pg_xlog --exclude=\"*archive_status*\""
+        ],
+        "findings": "1. 主备连接正常，但replay_lag持续增长。2. 数据盘使用率已达90%。3. WAL目录(pg_xlog)占用空间异常巨大，达到200GB，远超正常范围。",
+        "observed_obs": [
+          "OB-034",
+          "OB-024",
+          "OB-025"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-02",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-02 (通过检查临时文件目录占用空间极小被排除)"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "聚焦WAL目录异常增长的原因，检查归档状态和WAL文件清理情况。",
+        "confirmed_rc": "C3-RC-01",
+        "evidence": "执行命令 `gsql -d postgres -c \"SELECT * FROM pg_stat_archiver;\"` 发现 `last_archived_time` 停留在24小时前，而 `last_failed_time` 为当前时间，`failed_count` 持续增加。检查归档命令日志 `/var/log/gaussdb/archive.log`，发现大量 `'gs_archive' failed with exit code 1` 错误，原因是归档目标 `/backup/archive` 所在的NFS存储因网络分区暂时不可达，导致归档进程长期阻塞失败。由于 `archive_command` 持续失败，已切换的旧WAL文件无法被清理，堆积在pg_xlog目录下，最终占满磁盘并影响主备复制。"
+      },
+      {
+        "phase": "resolution",
+        "description": "恢复归档功能并清理积压的WAL文件。",
+        "actions_taken": [
+          "1. 联系存储团队修复NFS网络问题，恢复 `/backup/archive` 路径的访问。",
+          "2. 手动执行归档命令测试：`gs_archive -a `ls -t $PGDATA/pg_xlog/0000000100000001* | head -1` -d /backup/archive`，确认成功。",
+          "3. 数据库归档进程自动重试后恢复正常，观察 `pg_stat_archiver` 中 `last_archived_time` 开始更新。",
+          "4. 由于空间紧张，在业务低峰期，使用 `pg_switch_wal()` 触发WAL切换并等待归档，逐步释放空间。监控磁盘使用率下降。",
+          "5. 优化监控，对 `pg_stat_archiver.failed_count` 和 `last_failed_time` 设置告警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,121 @@
+{
+  "case_id": "A1-RC-04_EP-CLU_L1",
+  "rc_node": {
+    "id": "A1-RC-04",
+    "canonical_name": "DN数据文件损坏"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A1-RC-04",
+        "type": "RC",
+        "canonical_name": "DN数据文件损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A1-RC-04",
+        "to": "OB-056",
+        "mechanism": "DN进程在启动或运行过程中，尝试读取或写入损坏的数据文件（如表文件、索引文件、控制文件等），由于无法正确解析文件内容或遇到I/O错误，导致进程发生致命错误（FATAL）并异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-041",
+        "mechanism": "在分布式GaussDB集群中，多数派DN（例如3副本中的2个）因数据文件损坏相继异常退出，导致集群无法维持多数派在线，CM（Cluster Manager）判定集群无法提供读写服务，从而将集群状态置为不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "分布式GaussDB集群因多数派DN数据文件损坏导致集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "replication_mode": "1主2备",
+        "enable_xlog_prune": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示生产GaussDB集群状态为“不可用”。业务应用反馈所有数据库连接均失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA立即登录集群管理节点，使用cm_ctl工具检查集群状态。发现集群中多个DN（Data Node）状态异常。",
+        "commands_run": [
+          "source /home/omm/.bashrc",
+          "cm_ctl query -Cvd",
+          "gs_ctl query -D /gaussdb/data/dn1"
+        ],
+        "findings": "`cm_ctl query -Cvd` 输出显示，集群状态为 `Unavailable`。DN实例 `dn_6001` 和 `dn_6002` 的状态为 `Unknown` 或 `Down`，这两个DN属于同一个分片（Shard）的多数派。尝试在对应主机上使用 `gs_ctl query` 查询DN状态，发现DN进程不存在。",
+        "observed_obs": [
+          "OB-041",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "A1-RC-02",
+          "A1-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A1-RC-02 (网络分区致多数派DN失联)：检查节点间网络（ping, ssh），网络连通性正常。CM日志中未出现大规模网络心跳超时告警，只有特定DN进程退出的记录，因此排除网络分区。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "尝试手动启动故障的DN进程，以获取更详细的错误信息。启动失败，日志中明确指出了数据文件损坏的错误。",
+        "confirmed_rc": "A1-RC-04",
+        "evidence": "在主机上尝试启动 `dn_6001`：`gs_ctl start -D /gaussdb/data/dn1 -M primary -Z single_node -l /tmp/start_dn1.log`。查看启动日志 `/tmp/start_dn1.log`，发现关键报错：`FATAL:  could not read block 34816 in file \"base/16384/24601\": read only 0 of 8192 bytes` 和 `PANIC:  invalid page in block 34816 of relation base/16384/24601`。这表明数据文件 `24601`（对应某用户表）在特定数据块（block 34816）处发生损坏，导致DN进程无法启动。检查另一个故障DN `dn_6002` 的日志，发现类似的数据文件读取错误。两个同分片多数派DN因相同原因（数据损坏）无法启动，导致集群不可用。"
+      },
+      {
+        "phase": "resolution",
+        "description": "由于是生产环境且集群不可用，优先目标是恢复服务。由于损坏发生在多数派副本，无法通过副本自动修复。决策从最近的全量备份和归档WAL日志进行恢复。",
+        "actions_taken": [
+          "1. 确认并停止所有残留的数据库进程：`cm_ctl stop` 和 `kill -9` 相关进程。",
+          "2. 清理损坏的DN数据目录：`rm -rf /gaussdb/data/dn1` 和 `/gaussdb/data/dn2`（在操作前已对损坏目录进行备份以供后续分析）。",
+          "3. 使用 `gs_basebackup` 工具从健康的备副本（该分片的第三个副本，状态正常）拉取基础备份，恢复到故障DN的数据目录。",
+          "4. 配置恢复参数（`restore_command`）指向可用的WAL归档，使恢复的DN能够追平数据。",
+          "5. 以 `-M standby` 模式启动恢复后的DN，确认其作为备库回放日志至最新。",
+          "6. 通过CM执行主备切换或重建操作，将恢复的节点重新加入集群。",
+          "7. 集群状态恢复为 `Normal` 后，对受损的表进行数据一致性校验，并根据业务重要性决定是否需要进行更深入的数据修复。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,129 @@
+{
+  "case_id": "E1-RC-02_EP-CLU_L2",
+  "rc_node": {
+    "id": "E1-RC-02",
+    "canonical_name": "备库I/O能力不足（apply lag）"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E1-RC-02",
+        "type": "RC",
+        "canonical_name": "备库I/O能力不足（apply lag）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E1-RC-02",
+        "to": "OB-034",
+        "mechanism": "备库数据节点的磁盘I/O性能（如IOPS、吞吐量、延迟）严重不足，导致WAL日志回放（apply）速度远低于主库WAL发送（send）速度，主备间的LSN差距持续拉大，表现为复制延迟持续升高。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-055",
+        "mechanism": "当主库数据节点（DN）发生故障，集群管理器（CM）触发高可用切换时，备DN需要检查自身回放进度是否满足接管条件（如`recovery_min_apply_delay`、同步状态阈值）。由于备库I/O能力不足导致复制延迟过高，其回放LSN严重落后于故障主库的最后提交LSN，因此备DN判定自身数据不满足一致性要求，拒绝执行接管流程。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-041",
+        "mechanism": "在分布式GaussDB集群中，每个分片（Shard）需要保证多数派可用。当主DN故障且所有符合条件的备DN均因复制延迟过高而拒绝接管时，该分片将无法选举出新的主DN，导致该分片数据不可读写。若多个关键分片同时进入此状态，将导致整个集群对外服务不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "备库磁盘I/O瓶颈致复制延迟过高，主DN故障后集群因备DN拒绝接管而不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "synchronous_standby_names": "ANY 1(dn_6001, dn_6002)",
+        "recovery_min_apply_delay": "0",
+        "wal_receiver_timeout": "60s"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发“集群状态异常”告警。DBA通过CM管理界面或`cm_ctl query`命令查看，发现集群状态为“不可用（Unavailable）”，业务应用报告连接数据库失败。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先检查集群组件状态。使用`cm_ctl query -Cvid`查看详细状态，发现分片组`group_1`的主DN `dn_6001`状态为“Down”，其两个备DN `dn_6002`和`dn_6003`状态均为“Standby”，但该分片无“Primary”角色，集群处于降级运行状态。尝试手动使用`cm_ctl switchover`命令指定`dn_6002`接管，命令执行失败，日志提示“candidate standby lsn is behind”。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "cm_ctl switchover -D /data/dn_6002 -v"
+        ],
+        "findings": "主DN故障，备DN拒绝接管，分片无主。",
+        "observed_obs": [
+          "OB-043",
+          "OB-055"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-02",
+          "E1-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-02：检查备DN日志未发现明显的同步落后阈值配置错误或网络中断导致WAL接收失败的记录。",
+          "E1-RC-01：检查主备节点间网络监控，未发现带宽持续占满或丢包率高的现象。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "深入分析备DN状态。连接到尚可读的备DN `dn_6002`，查询复制延迟和系统性能历史。发现故障前，该备DN的`replay_lsn`长期大幅落后于主DN的`sent_lsn`，延迟达数小时。同时，检查该备DN所在服务器的历史监控，发现其数据盘在业务高峰期间磁盘利用率（util%）持续接近100%，平均等待时间（await）异常高。这表明备DN的磁盘I/O是瓶颈，导致WAL回放缓慢，积累了巨大的复制延迟。当主DN突然故障时，备DN因延迟过高无法满足数据一致性要求，故拒绝接管。",
+        "confirmed_rc": "E1-RC-02",
+        "evidence": "1. 故障前`dbe_perf.replication_stat`视图显示`dn_6002`的`replay_lag`字段持续增长至数小时。2. 服务器监控显示备DN数据盘`await`指标长期高于500ms，`util%`持续在90%以上。3. 备DN日志在拒绝接管时记录“target lsn xxxx, current replay lsn yyyy, lag too large”。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急恢复：因原主DN无法立即恢复，协调业务停机时间，在延迟较低的另一个备DN（`dn_6003`，其I/O压力较小）上，临时调低集群的同步要求或使用`gs_ctl build`从其他完整副本重建，使其优先接管，恢复集群服务。\n2. 根本解决：对I/O性能不足的备DN服务器进行硬件升级或优化（如更换高性能SSD、调整I/O调度策略）。同时，优化GaussDB配置，如调整`wal_receiver_timeout`、检查并优化引起大量WAL的批量操作。\n3. 加强监控：对备库的复制延迟和底层磁盘I/O指标设置更严格的预警阈值。",
+        "actions_taken": [
+          "在dn_6003上执行`cm_ctl switchover -D /data/dn_6003 --force`强制切换（评估数据丢失风险后）",
+          "升级dn_6002服务器磁盘为NVMe SSD",
+          "在集群层面设置`max_standby_archive_delay`和`max_standby_streaming_delay`以控制极端延迟下的行为"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

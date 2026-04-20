@@ -1,0 +1,120 @@
+{
+  "case_id": "D3-RC-03_EP-QRY_L1",
+  "rc_node": {
+    "id": "D3-RC-03",
+    "canonical_name": "数据类型不匹配"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D3-RC-03",
+        "type": "RC",
+        "canonical_name": "数据类型不匹配",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-001",
+        "type": "OB",
+        "canonical_name": "全表扫描（Seq Scan）",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D3-RC-03",
+        "to": "OB-001",
+        "mechanism": "应用传入的查询参数类型与表字段定义类型不匹配（如将字符串传入数值字段），导致优化器无法使用为该字段创建的B-tree索引，查询计划被迫退化为全表扫描。"
+      },
+      {
+        "from": "OB-001",
+        "to": "OB-004",
+        "mechanism": "全表扫描需要顺序读取表中的所有数据页，当表数据量较大时，I/O开销和CPU处理时间急剧增加，导致查询响应时间从毫秒级飙升至分钟级，触发应用超时告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "参数类型隐式转换导致索引失效，关键查询响应时间飙升",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "16GB",
+        "maintenance_work_mem": "2GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示核心交易系统的订单查询接口平均响应时间从平时的50ms左右异常升高至超过30秒，大量应用连接超时，用户投诉无法查询订单。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主库，使用gsql连接数据库，首先检查当前活跃会话和慢查询。发现大量会话在执行同一条查询语句，状态为‘active’，且已运行较长时间。",
+        "commands_run": [
+          "gsql -d mydb -p 5432 -c \"SELECT pid, usename, application_name, state, query, now() - query_start AS duration FROM pg_stat_activity WHERE state = 'active' AND query NOT LIKE '%pg_stat_activity%' ORDER BY duration DESC LIMIT 10;\"",
+          "gsql -d mydb -p 5432 -c \"SELECT * FROM dbe_perf.statement WHERE query like '%SELECT * FROM orders WHERE customer_id%' ORDER BY start_time DESC LIMIT 1;\""
+        ],
+        "findings": "发现大量会话在执行 `SELECT * FROM orders WHERE customer_id = $1` 查询，参数 `$1` 的值在日志中显示为带引号的字符串（如 '10086'），而 `orders.customer_id` 字段定义为 `bigint`。这些查询的执行时间都已超过20秒。",
+        "observed_obs": [
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-01",
+          "B1-RC-02",
+          "C4-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B1-RC-01（缺少必要索引）：检查表结构确认 `customer_id` 字段上存在索引 `idx_orders_customer_id`。",
+          "B1-RC-02（统计信息滞后）：对 `orders` 表执行 `ANALYZE` 后，问题依旧，排除统计信息问题。",
+          "C4-RC-01（磁盘I/O时延高）：检查 `iostat` 和数据库 `pg_stat_io` 视图，未发现磁盘I/O等待异常高的现象。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "进一步分析具体查询的执行计划，以确认索引为何未被使用。",
+        "confirmed_rc": "D3-RC-03",
+        "evidence": "使用 `EXPLAIN (ANALYZE, BUFFERS)` 对问题查询进行分析。当使用字符串参数 `'10086'` 时，执行计划显示为对 `orders` 表的 `Seq Scan`，过滤条件为 `(customer_id = '10086'::bigint)`，表明发生了隐式类型转换。当使用正确的数值参数 `10086` 时，执行计划显示为 `Index Scan using idx_orders_customer_id`。这证实了由于应用传入字符串参数，导致优化器无法直接使用索引，必须对 `customer_id` 列进行隐式转换，从而触发了全表扫描。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复应用层代码，确保传入查询参数的数据类型与数据库表字段定义严格一致。",
+        "actions_taken": [
+          "立即联系应用开发团队，定位并修复发送查询的代码模块，将 `customer_id` 参数从字符串类型改为长整型（bigint）后再传入数据库。",
+          "作为临时缓解措施，在数据库会话级别为受影响的查询提示使用索引（但需注意GaussDB/openGauss对Hint的支持度），并建议开发团队尽快修复。",
+          "在数据库层面，考虑对 `orders` 表增加一个函数索引 `CREATE INDEX idx_orders_customer_id_text ON orders (cast(customer_id as text));` 以应对历史遗留的字符串参数查询（此方案需评估维护成本）。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

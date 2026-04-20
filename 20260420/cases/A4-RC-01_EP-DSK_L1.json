@@ -1,0 +1,120 @@
+{
+  "case_id": "A4-RC-01_EP-DSK_L1",
+  "rc_node": {
+    "id": "A4-RC-01",
+    "canonical_name": "CN进程OOM崩溃"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-01",
+        "type": "RC",
+        "canonical_name": "CN进程OOM崩溃",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-01",
+        "to": "OB-019",
+        "mechanism": "CN进程因内存泄漏或work_mem配置不当，导致其内存使用量持续增长，最终超过操作系统物理内存限制，触发Linux内核的OOM Killer机制。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-024",
+        "mechanism": "OOM Killer强制终止CN进程后，CN节点异常退出，导致其管理的WAL日志（pg_xlog）和临时文件（pg_tblspc）等无法被正常清理，这些残留文件持续占用磁盘空间，使得磁盘使用率超过告警阈值。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点OOM崩溃导致磁盘空间告警",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "work_mem": "64MB",
+        "shared_buffers": "32GB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示集群中CN-01节点的磁盘使用率达到95%，超过设定的90%阈值。告警信息显示为`/data/gaussdb`目录空间不足。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录CN-01节点，首先检查磁盘空间占用情况，发现`/data/gaussdb/pg_xlog`和`/data/gaussdb/pg_tblspc`目录下存在大量未清理的文件。尝试连接CN-01的数据库端口失败。通过`cm_ctl query`命令查看集群状态，发现CN-01状态为`Down`。",
+        "commands_run": [
+          "df -h /data/gaussdb",
+          "du -sh /data/gaussdb/pg_xlog /data/gaussdb/pg_tblspc",
+          "gsql -p 25308 -d postgres -c \"select 1;\"",
+          "cm_ctl query -Cvid all"
+        ],
+        "findings": "1. `/data/gaussdb`分区使用率95%。2. `pg_xlog`目录下存在大量时间戳为昨天的WAL文件。3. `pg_tblspc`目录下存在大量临时文件。4. 无法连接到CN-01的数据库。5. `cm_ctl`显示CN-01状态为`Down`，其他节点正常。",
+        "observed_obs": [
+          "OB-024",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-05",
+          "A4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-05 (日志文件无限增长)：检查`pg_log`目录大小正常，且CN已宕机，非日志滚动问题。A4-RC-02 (CN磁盘满致WAL写入失败)：磁盘满通常是WAL无法写入的结果，但本案例中CN已宕机，且残留WAL文件时间戳早于宕机时间，表明是宕机后WAL未被清理，而非写入失败导致宕机。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "检查操作系统日志`/var/log/messages`，发现CN-01进程被OOM Killer终止的记录。进一步分析CN-01宕机前的内存监控，发现其RSS内存使用量在宕机前半小时内从10GB持续线性增长至接近节点物理内存上限(64GB)。",
+        "confirmed_rc": "A4-RC-01",
+        "evidence": "1. 操作系统日志中存在条目：`kernel: Out of memory: Kill process 12345 (gaussdb) score 999`。2. 历史监控图表显示CN-01进程内存使用量在崩溃前持续异常增长，而其他CN节点内存使用平稳。3. 结合`pg_tblspc`下大量临时文件，推测是某个复杂查询或并发查询消耗了大量`work_mem`，导致进程总内存超限。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 临时清理CN-01节点残留的WAL和临时文件，释放磁盘空间。2. 调整CN节点的`work_mem`参数，从64MB降低至32MB，并设置`statement_mem`限制单个语句内存。3. 重启CN-01节点（`cm_ctl start -n CN-01`）。4. 对业务侧进行慢SQL审计，优化消耗大量内存的查询语句。",
+        "actions_taken": [
+          "rm -f /data/gaussdb/pg_xlog/0000* (谨慎操作，确认为旧文件后执行)",
+          "gs_guc reload -Z coordinator -N CN-01 -I all -c \"work_mem=32MB\"",
+          "cm_ctl start -n CN-01",
+          "使用dbe_perf.statement_history分析历史SQL"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

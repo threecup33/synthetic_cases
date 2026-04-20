@@ -1,0 +1,167 @@
+{
+  "case_id": "C2-RC-05_EP-DIO_L3",
+  "rc_node": {
+    "id": "C2-RC-05",
+    "canonical_name": "大量并发hash join同时持有内存"
+  },
+  "entry_point": "EP-DIO",
+  "entry_ob": {
+    "id": "OB-028",
+    "canonical_name": "磁盘I/O等待率高（await持续高）"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C2-RC-05",
+        "type": "RC",
+        "canonical_name": "大量并发hash join同时持有内存",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-020",
+        "type": "OB",
+        "canonical_name": "OS swap使用率持续上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-028",
+        "type": "OB",
+        "canonical_name": "磁盘I/O等待率高（await持续高）",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C2-RC-05",
+        "to": "OB-019",
+        "mechanism": "多个并发查询同时执行hash join操作，每个hash join都需要在work_mem中构建哈希表，导致进程总内存需求瞬间超过节点物理内存上限，触发Linux OOM Killer强制终止进程以回收内存。"
+      },
+      {
+        "from": "OB-019",
+        "to": "OB-020",
+        "mechanism": "OOM Killer虽然终止了部分进程，但内存压力并未完全解除。系统开始将不活跃的内存页交换（swap）到磁盘，以腾出物理内存给活跃进程，导致swap使用率持续上升。"
+      },
+      {
+        "from": "OB-020",
+        "to": "OB-004",
+        "mechanism": "由于大量内存页被交换到磁盘，当进程需要访问这些数据时，会产生大量的缺页中断（page fault），需要从swap分区读回数据，导致内存访问延迟急剧增加，表现为查询响应时间异常升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "查询响应时间升高导致大量查询长时间处于执行状态，无法完成。这些查询在等待I/O（从swap读数据）或CPU调度，在pg_stat_activity中显示为长时间running且无进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-028",
+        "mechanism": "大量长时间运行的查询持续产生I/O请求（从swap读数据、写WAL、写临时文件等），导致磁盘队列深度增加，I/O等待时间（await）持续处于高位，表现为磁盘I/O饱和。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C2-RC-01",
+      "wrong_rc_name": "shared_buffers配置过高挤占OS cache",
+      "supporting_obs": [
+        "OB-020",
+        "OB-004"
+      ],
+      "refutation_evidence": "通过gsql连接数据库，查询当前shared_buffers配置：`SHOW shared_buffers;`，结果为`16GB`。服务器总内存为`128GB`，shared_buffers占比约12.5%，符合GaussDB最佳实践（通常建议为总内存的25%-40%）。同时，检查`/proc/meminfo`发现`Cached`字段仍有大量可用，表明OS cache并未被严重挤占。因此排除此假设。"
+    }
+  ],
+  "narrative": {
+    "title": "GaussDB主节点因并发Hash Join导致内存耗尽触发OOM，进而引发磁盘I/O饱和",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "shared_buffers": "16GB",
+        "work_mem": "64MB",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点磁盘I/O等待时间（await）持续超过200ms（阈值50ms），且持续了10分钟。同时，业务侧反馈多个应用接口响应超时。",
+        "observed_obs": [
+          "OB-028"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录故障节点，首先检查系统资源状态和数据库活动会话。",
+        "commands_run": [
+          "iostat -x 1 5",
+          "free -h",
+          "vmstat 1 5",
+          "gsql -p 5432 -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_statistics WHERE state='active' ORDER BY query_start;\"",
+          "gsql -p 5432 -d postgres -c \"SELECT datname, count(*) FROM pg_stat_activity WHERE state='active' GROUP BY 1;\""
+        ],
+        "findings": "1. iostat显示sdb磁盘await高达250ms，util接近100%。2. free命令显示swap使用量从几乎为0增长到20GB且仍在上升。3. vmstat显示si（swap in）和so（swap out）持续非零。4. 数据库中有超过80个活跃会话，执行状态多为‘active’，且查询语句多为涉及多表关联的报表类SQL。",
+        "observed_obs": [
+          "OB-028",
+          "OB-020",
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "C2-RC-01",
+          "C2-RC-05"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01 — 通过检查shared_buffers配置（16GB）和系统缓存状态（Cached仍有大量），排除了shared_buffers配置过高挤占OS cache导致swap的假设。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+20m",
+        "description": "进一步分析具体SQL的执行计划和系统日志，定位内存消耗源头。",
+        "confirmed_rc": "C2-RC-05",
+        "evidence": "1. 查询系统日志`/var/log/messages`，发现约在告警开始前有多个`gaussdb`进程被OOM Killer终止的记录（OB-019）。2. 对几个长时间运行的活跃会话查询其执行计划：`gsql -c 'EXPLAIN (analyze, buffers) <具体查询文本>'`。发现多个查询的执行计划都包含`Hash Join`，且`Planning Time`中显示的`Planning Memory`预估均接近`work_mem`（64MB）。3. 估算并发量：80个活跃会话中，约30个正在执行包含Hash Join的查询。每个Hash Join预估消耗~64MB，30个并发则潜在峰值内存需求约1.92GB，这还不包括其他内存上下文。结合`dbe_perf.session_memory`视图查询，确认这些会话的`used_memory`和`peak_memory`都很高。结论：大量并发查询同时使用Hash Join，导致工作内存（work_mem）需求总和超过物理内存，触发OOM和swap，最终拖垮磁盘I/O。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时缓解与长期优化。",
+        "actions_taken": [
+          "【临时】通过`pg_terminate_backend()`终止部分非关键且长时间运行的报表查询，快速降低内存压力和并发度。",
+          "【临时】在业务低峰期，动态调整`work_mem`为`32MB`：`gsql -c 'ALTER SYSTEM SET work_mem TO \\\"32MB\\\"; SELECT pg_reload_conf();'`，以降低单个Hash Join的内存开销。",
+          "【长期】与开发团队 review 报表SQL，对关联字段增加索引，将部分Hash Join转化为更高效的Nested Loop或Merge Join。",
+          "【长期】考虑引入查询队列或调整业务调度，避免大量内存密集型查询同时并发执行。",
+          "【长期】监控`dbe_perf.session_memory`和Hash Join使用情况，设置预警。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

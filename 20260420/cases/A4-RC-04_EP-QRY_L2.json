@@ -1,0 +1,135 @@
+{
+  "case_id": "A4-RC-04_EP-QRY_L2",
+  "rc_node": {
+    "id": "A4-RC-04",
+    "canonical_name": "CN配置参数错误"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A4-RC-04",
+        "type": "RC",
+        "canonical_name": "CN配置参数错误",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-010",
+        "type": "OB",
+        "canonical_name": "锁等待出现",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A4-RC-04",
+        "to": "OB-005",
+        "mechanism": "CN节点上`statement_timeout`参数被误设为0（无限等待），导致任何被阻塞的查询都不会因超时而终止，持续显示为running状态。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-010",
+        "mechanism": "大量长时间running的查询（如被锁阻塞的DML）持续持有其已获得的锁（如行锁），并等待其他锁资源。这些会话在`pg_stat_activity`中表现为活跃状态，阻塞了后续需要相同锁资源的查询，形成锁等待链。"
+      },
+      {
+        "from": "OB-010",
+        "to": "OB-004",
+        "mechanism": "锁等待导致后续依赖相同数据对象的查询（无论是被直接阻塞还是等待锁队列）无法执行，应用端感知到的查询响应时间（从发送到收到结果）显著增加，甚至超时。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "CN节点statement_timeout参数误设致查询锁等待堆积与响应时间飙升",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "32GB",
+        "work_mem": "64MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控告警显示，多个业务服务的数据库查询平均响应时间（P99）从正常的几十毫秒飙升至数秒，部分接口开始超时。DBA通过gsql连接CN节点，执行简单查询也感觉明显卡顿。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先检查CN节点资源使用情况，CPU、内存、磁盘I/O均正常，排除硬件资源瓶颈。接着查询`dbe_perf.session_stat_activity`视图，发现大量查询状态为‘active’，但执行时间（query_start）已过去数分钟甚至更久，且这些查询多涉及同一张核心业务表。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT datname, usename, application_name, state, query_start, now()-query_start as duration, query FROM dbe_perf.session_stat_activity WHERE state='active' AND query NOT LIKE '%session_stat_activity%' ORDER BY duration DESC LIMIT 10;\"",
+          "top -H -p `head -1 /proc/`pidof gaussdb`/stat | awk '{print $4}'`"
+        ],
+        "findings": "发现超过20个会话执行时间超过300秒，状态仍为active，查询语句均为对表`t_order`的UPDATE或SELECT FOR UPDATE操作。系统负载不高。",
+        "observed_obs": [
+          "OB-005",
+          "OB-018"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01（等待行锁被其他事务阻塞）和B3-RC-01（长事务未及时提交持锁）是现象，但需要找到为什么这些阻塞查询不超时终止的根本原因。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA怀疑是锁等待导致。查询锁等待信息，确认存在锁等待链。但通常GaussDB会配置`statement_timeout`（例如5分钟）来自动终止长时间运行的语句。检查当前CN节点的参数配置，发现`statement_timeout`被设置为0。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT pg_blocking_pids(pid) as blocking_pids, pid, query FROM dbe_perf.session_stat_activity WHERE state='active' AND wait_event_type='Lock';\"",
+          "gsql -d postgres -p 25308 -c \"SHOW statement_timeout;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT name, setting, source FROM pg_settings WHERE name='statement_timeout';\""
+        ],
+        "confirmed_rc": "A4-RC-04",
+        "evidence": "`statement_timeout`参数显示为`0`，且`source`字段为`configuration file`，表明是在CN的`postgresql.conf`配置文件中被错误地设置为0（无限等待）。这使得任何被锁阻塞的DML语句永远不会因超时而被服务器取消，持续占用连接和持有/等待锁资源，导致锁等待链不断增长，最终表现为所有关联查询的响应时间异常升高。"
+      },
+      {
+        "phase": "resolution",
+        "description": "立即动态修改参数以快速恢复，并永久修正配置文件。",
+        "actions_taken": [
+          "使用gsql在CN节点执行：`ALTER SYSTEM SET statement_timeout TO '5min';`",
+          "执行`SELECT pg_reload_conf();`使动态参数生效。",
+          "终止部分最老的阻塞会话以快速打破锁等待链：`SELECT pg_terminate_backend(pid) FROM (SELECT pid FROM dbe_perf.session_stat_activity WHERE state='active' AND now()-query_start > '10 min' ORDER BY query_start LIMIT 5) t;`",
+          "检查应用日志，确认响应时间恢复正常。",
+          "永久修复：编辑CN节点的`/gaussdb/data/data_cn/postgresql.conf`文件，将`statement_timeout`设置为合理的值（如`300s`），并确保其他CN节点配置一致。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

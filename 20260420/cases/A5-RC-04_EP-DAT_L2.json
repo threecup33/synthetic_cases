@@ -1,0 +1,132 @@
+{
+  "case_id": "A5-RC-04_EP-DAT_L2",
+  "rc_node": {
+    "id": "A5-RC-04",
+    "canonical_name": "倒换时主集群未完全停止"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A5-RC-04",
+        "type": "RC",
+        "canonical_name": "倒换时主集群未完全停止",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A5-RC-04",
+        "to": "OB-055",
+        "mechanism": "容灾倒换脚本执行时，主集群的DN进程因网络或信号问题未能完全停止，导致备集群的DN在尝试以主节点身份启动时，检测到原主节点仍在运行或数据目录被锁定，出于数据一致性保护，拒绝接管。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-041",
+        "mechanism": "备DN拒绝接管后，集群无法形成有效的主备关系，CM（Cluster Manager）无法协调出可提供读写服务的DN主节点，导致整个集群对外表现为不可用状态，所有读写请求失败。"
+      },
+      {
+        "from": "OB-041",
+        "to": "OB-048",
+        "mechanism": "在集群不可用状态下，运维人员尝试使用gs_check工具进行健康检查或手动连接数据库进行数据验证时，由于集群状态异常，工具或客户端在读取数据页时可能遇到进程异常、文件锁冲突或WAL状态不一致，触发了数据页checksum校验失败的错误。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "容灾倒换后集群不可用并报数据页校验失败",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_double_write": "on",
+        "data_replicate_buffer_size": "16MB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "执行容灾倒换演练后，监控系统告警显示生产集群状态为不可用。运维人员尝试连接数据库失败，随后在巡检日志中发现gs_check工具报告多个DN存在数据页checksum校验失败的严重错误。",
+        "observed_obs": [
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "首先检查集群整体状态，发现集群无法提供服务。然后登录各节点，检查DN进程状态和CM状态，试图定位集群不可用的直接原因。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "gs_ctl query -D /gaussdb/data/dn1",
+          "ps -ef | grep gaussdb",
+          "tail -100 /gaussdb/log/pg_log/dn_6001/postgresql-2024-*.log"
+        ],
+        "findings": "cm_ctl查询显示集群状态为'Unavailable'。检查各DN节点日志发现，备集群的DN日志中存在'FATAL: lock file \"postmaster.pid\" already exists'以及'could not start the promotion process'等错误。而原主集群节点的DN进程仍然存在，但处于无响应的状态。",
+        "observed_obs": [
+          "OB-041",
+          "OB-055"
+        ],
+        "hypotheses_considered": [
+          "A5-RC-03",
+          "A5-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A5-RC-03（备集群数据未追齐主集群）：检查备集群DN的pg_stat_replication视图（倒换前）和WAL LSN信息，确认数据同步是正常的，无持续延迟。",
+          "A5-RC-02（倒换脚本配置错误）：复查倒换脚本，脚本逻辑正确，指向的IP、端口和数据目录路径均无误。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+30m",
+        "description": "深入分析原主集群节点DN进程未退出的原因。检查系统日志和倒换脚本执行日志，发现倒换脚本在向原主DN发送停止命令（gs_ctl stop）后，未充分等待和验证进程是否完全退出，便立即在备集群端执行了启动命令。原主DN因处理一个未完成的长事务或网络延迟，未能及时退出，导致其数据目录锁文件未被释放。",
+        "confirmed_rc": "A5-RC-04",
+        "evidence": "1. 在原主节点执行`ps -ef | grep gaussdb`，确认DN进程（pid: 12345）仍然存在，但状态为`Sl`（多线程，已中断睡眠）。2. 检查原主DN数据目录，`postmaster.pid`文件存在且内容中的PID与当前进程PID一致。3. 查看倒换脚本日志，显示`gs_ctl stop`命令发出后，仅等待了5秒就执行了下一步，而系统日志显示该DN进程在10秒后才开始处理停止信号。"
+      },
+      {
+        "phase": "resolution",
+        "description": "首先强制停止原主集群所有残留的数据库进程，清理锁文件，然后重新在备集群端执行DN启动和集群重构流程。",
+        "actions_taken": [
+          "在原主集群各节点执行 `gs_ctl stop -D /gaussdb/data/dnX -m immediate -f` 强制停止进程。",
+          "确认原主集群所有DN进程退出后，手动删除各DN数据目录下的 `postmaster.pid` 文件。",
+          "在备集群端，使用 `cm_ctl start -n all` 启动集群管理服务。",
+          "使用 `cm_ctl switchover -n <备集群DN节点ID>` 触发正式的切换流程。",
+          "优化容灾倒换脚本，在发送停止命令后增加循环检查，直到确认原主进程完全退出且锁文件消失，再执行后续步骤。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

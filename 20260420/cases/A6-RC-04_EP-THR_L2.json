@@ -1,0 +1,130 @@
+{
+  "case_id": "A6-RC-04_EP-THR_L2",
+  "rc_node": {
+    "id": "A6-RC-04",
+    "canonical_name": "进程等待I/O响应无超时机制"
+  },
+  "entry_point": "EP-THR",
+  "entry_ob": {
+    "id": "OB-014",
+    "canonical_name": "线程池队列积压"
+  },
+  "complexity": {
+    "chain_depth": 3,
+    "ob_count": 3,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 4,
+    "level": "L1"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-04",
+        "type": "RC",
+        "canonical_name": "进程等待I/O响应无超时机制",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-04",
+        "to": "OB-005",
+        "mechanism": "数据库进程在执行查询时，需要从磁盘读取数据页。由于底层存储I/O响应异常缓慢且数据库内核没有设置I/O等待超时，导致该进程在read()系统调用上无限期挂起，查询状态持续显示为‘running’但无任何进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-015",
+        "mechanism": "多个并发查询进程都因等待缓慢的存储I/O而挂起，这些进程状态为‘active’并持续占用线程池中的工作线程。由于线程池大小（thread_pool_attr）配置有限，活跃线程数很快达到上限，没有空闲线程可供新连接使用。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-014",
+        "mechanism": "当所有工作线程都被因I/O挂起的查询占用后，新的客户端连接请求无法立即获得处理线程，只能进入线程池的等待队列。随着新请求不断到达，队列长度持续增长，形成积压，最终触发连接排队告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "存储I/O无响应致线程池积压",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "thread_pool_attr": "16, (nobind)",
+        "max_connections": "1000"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示数据库连接池队列积压，大量应用连接请求超时。通过gsql尝试连接数据库，响应缓慢，部分连接被拒绝。",
+        "observed_obs": [
+          "OB-014"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "登录主库节点，检查数据库状态和活动会话。",
+        "commands_run": [
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity WHERE pid <> pg_backend_pid() GROUP BY state;\"",
+          "gsql -d postgres -c \"SELECT pid, query_start, state, query FROM dbe_perf.session_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 10;\"",
+          "gsql -d postgres -c \"SHOW thread_pool_attr;\""
+        ],
+        "findings": "1. 发现大量会话状态为‘active’。2. 查看具体活动会话，发现多个简单查询（如 SELECT * FROM large_table WHERE id = ?）的‘query_start’时间已过去数分钟，但状态仍为‘active’，且查询本身并不复杂。3. 线程池配置为16个工作线程，当前活跃会话数已达到16。",
+        "observed_obs": [
+          "OB-005",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "B2-RC-01",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "B2-RC-01 (等待行锁被其他事务阻塞): 检查pg_locks和pg_stat_activity的wait_event_type/wait_event字段，未发现锁等待事件。",
+          "B4-RC-02 (大量慢查询长期占用线程): 查询语句本身很简单，执行计划正常，理论上应快速返回，不符合典型慢查询特征。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "怀疑是底层I/O问题。进一步检查操作系统层面和数据库I/O状态。",
+        "confirmed_rc": "A6-RC-04",
+        "evidence": "1. 在操作系统层面，对挂起的数据库进程执行strace -p <pid>，发现多个进程卡在read()系统调用上，指向数据文件。2. 使用iostat命令检查磁盘，发现对应数据盘的await（平均I/O等待时间）指标异常高，持续在数秒甚至数十秒，而util（利用率）并不高，表明存储设备响应异常缓慢。3. 检查数据库日志（pg_log），未发现I/O错误报告。结合现象，根因为存储子系统响应缓慢，而数据库进程在发起I/O请求后，因内核无等待超时机制而无限期挂起，占用了所有工作线程。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复措施",
+        "actions_taken": [
+          "1. 紧急联系存储团队，检查并修复底层存储设备的性能问题。",
+          "2. 在存储问题修复期间，作为临时规避措施，通过操作系统命令（kill -SIGTERM）终止部分因I/O挂起时间过长的数据库后端进程，释放线程池资源，恢复部分服务。",
+          "3. 评估并优化数据库的I/O相关参数（如effective_io_concurrency），但在此案例中主要依赖存储侧的修复。",
+          "4. 后续建议：评估存储架构，考虑增加数据库层面的I/O超时或可中断机制（需产品特性支持），并加强存储性能监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

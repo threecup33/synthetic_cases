@@ -1,0 +1,168 @@
+{
+  "case_id": "E3-RC-03_EP-CLU_L3",
+  "rc_node": {
+    "id": "E3-RC-03",
+    "canonical_name": "目标节点资源不足（磁盘/内存）"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-03",
+        "type": "RC",
+        "canonical_name": "目标节点资源不足（磁盘/内存）",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-025",
+        "type": "OB",
+        "canonical_name": "WAL目录大小异常增长",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-03",
+        "to": "OB-024",
+        "mechanism": "运维操作（如数据导入、大事务）在目标DN上执行，产生大量临时数据和WAL日志，快速消耗磁盘空间，导致磁盘使用率超过阈值。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-025",
+        "mechanism": "磁盘空间不足，导致WAL日志无法被正常归档或清理，WAL文件在pg_xlog目录下持续堆积，目录大小异常增长。"
+      },
+      {
+        "from": "OB-025",
+        "to": "OB-056",
+        "mechanism": "WAL目录空间耗尽，导致数据库进程（gaussdb）无法写入新的WAL日志，进程因I/O错误而异常退出。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "集群管理器（CM）通过心跳检测发现该DN进程已退出，连续多次心跳超时后，CM将其标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式集群中，由于一个DN下线，导致数据分片不完整，集群无法提供完整的读写服务，CM将集群状态切换为不可用（Unavailable）。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "E3-RC-01",
+      "wrong_rc_name": "前置环境条件检查未通过",
+      "supporting_obs": [
+        "OB-056"
+      ],
+      "refutation_evidence": "DBA检查了运维操作（数据迁移脚本）的日志，发现脚本在启动前成功执行了`gs_ssh -c \"df -h /data\"`等磁盘空间检查命令，当时磁盘使用率为75%，低于告警阈值。这表明前置检查已通过，问题是在操作执行过程中动态产生的。"
+    }
+  ],
+  "narrative": {
+    "title": "数据迁移致DN磁盘耗尽引发集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_connections": "1000",
+        "shared_buffers": "16GB",
+        "wal_keep_segments": "1024"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发集群状态告警，显示集群状态为“不可用”。所有业务应用连接数据库均报错“无法连接到服务器”。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过cm_ctl工具检查集群状态，确认集群状态为Unavailable，并发现其中一个DN（dn_6002）状态为Down。随后登录该DN所在主机，发现gaussdb进程已不存在。检查系统日志（/var/log/messages）发现OOM Killer并未触发，但有数据库进程因“No space left on device”退出的记录。这初步排除了内存问题，指向磁盘空间。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "ps -ef | grep gaussdb",
+          "tail -100 /var/log/messages | grep -E \"gaussdb|oom\""
+        ],
+        "findings": "集群状态Unavailable，dn_6002状态Down。主机上无gaussdb进程，系统日志显示进程因磁盘空间不足退出。",
+        "observed_obs": [
+          "OB-040",
+          "OB-056"
+        ],
+        "hypotheses_considered": [
+          "E3-RC-01",
+          "C2-RC-01",
+          "E3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-01：系统日志未记录OOM Killer活动，且free命令显示仍有可用内存。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "DBA检查dn_6002的数据目录磁盘使用情况，发现已100%耗尽。进一步定位到pg_xlog目录异常巨大。结合时间线分析，发现故障前正在对该DN对应的分片执行一个大型数据迁移任务（使用gsql执行INSERT...SELECT）。该任务产生了海量的WAL日志。由于归档目录（配置在另一块盘）的可用空间也所剩无几，归档进程缓慢，导致主数据盘的WAL无法及时清理而堆积，最终写满磁盘。",
+        "commands_run": [
+          "df -h /data/gaussdb/data/dn1",
+          "du -sh /data/gaussdb/data/dn1/pg_xlog",
+          "ls -lht /data/gaussdb/data/dn1/pg_xlog | head -20",
+          "gsql -p 15400 -d postgres -c \"select * from pg_stat_archiver;\""
+        ],
+        "confirmed_rc": "E3-RC-03",
+        "evidence": "1. `df`命令显示数据盘使用率100%。2. `du`命令显示pg_xlog目录占用超过300GB，远超正常范围。3. `pg_stat_archiver`视图显示last_failed_time不为空，归档持续失败。4. 运维操作日志与磁盘空间消耗的时间线完全吻合。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急清理：临时移动或删除部分非关键日志文件（如旧的pg_log），释放少量空间。2. 停止归档压力：暂时调整归档命令，或清理归档目标磁盘空间。3. 重启DN：在确保有足够空间后，使用`cm_ctl start -n dn_6002`启动下线的DN。4. 监控归档：确保归档恢复正常，WAL目录大小回落。5. 优化运维：修改数据迁移方案，采用分批导入、调整`wal_level`或`max_wal_size`，并在操作前进行更严格的动态磁盘空间评估。",
+        "actions_taken": [
+          "清理磁盘空间",
+          "解决归档阻塞",
+          "cm_ctl start重启DN",
+          "优化数据迁移脚本与预检查"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,120 @@
+{
+  "case_id": "A3-RC-04_EP-CLU_L1",
+  "rc_node": {
+    "id": "A3-RC-04",
+    "canonical_name": "脑裂致多节点同时竞选"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A3-RC-04",
+        "type": "RC",
+        "canonical_name": "脑裂致多节点同时竞选",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-044",
+        "type": "OB",
+        "canonical_name": "选主流程启动未完成",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A3-RC-04",
+        "to": "OB-044",
+        "mechanism": "由于网络分区（脑裂）导致集群内部分为两个或多个无法通信的子集，每个子集内的节点都认为对方已下线，从而各自独立地发起选主流程，试图选举出新的主节点。"
+      },
+      {
+        "from": "OB-044",
+        "to": "OB-041",
+        "mechanism": "多个并发的选主流程相互冲突，无法达成多数派共识，导致集群长时间无法选举出有效的主节点。没有主节点，数据库无法处理读写请求，集群整体服务不可用。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络分区引发脑裂，集群选主失败导致服务不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "enable_auto_switchover": "on",
+        "enable_consensus": "on",
+        "enable_dcf": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统发出集群状态告警，显示集群状态为不可用。业务应用反馈所有数据库连接均失败，无法执行任何SQL操作。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录任一CN节点，尝试使用gsql连接本地数据库失败。转而使用cm_ctl工具检查集群整体状态。",
+        "commands_run": [
+          "cm_ctl query -Cvd",
+          "cm_ctl check -v"
+        ],
+        "findings": "cm_ctl query命令显示集群状态为'Unavailable'。cm_ctl check命令输出显示，三个DN节点均在线，但集群共识状态异常，提示正在进行选主但未完成。",
+        "observed_obs": [
+          "OB-044"
+        ],
+        "hypotheses_considered": [
+          "A3-RC-01",
+          "A3-RC-03",
+          "A3-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "A3-RC-01 (网络抖动致选主超时)：检查网络监控历史，未发现大规模、持续的丢包或延迟抖动。",
+          "A3-RC-03 (CM配置错误致选主失败)：对比三个节点的cm_agent.ini配置文件，参数完全一致，且近期无变更。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "深入分析各DN节点的日志，以确认选主流程的具体冲突原因。",
+        "confirmed_rc": "A3-RC-04",
+        "evidence": "分别查看三个DN节点的pg_log/dn_*/postgresql-*.log。发现日志时间戳T+0m附近，DN1和DN2的日志显示它们彼此能通信，但认为DN3已下线，并开始在两节点间发起选主。同时，DN3的日志显示它认为DN1和DN2已下线，并尝试以单节点身份“自举”为主节点。这表明网络出现了分区，将集群分裂为{DN1, DN2}和{DN3}两个部分，两部分同时发起选主，形成脑裂，导致共识无法达成。进一步检查操作系统日志/var/log/messages，在对应时间点发现交换机端口flapping的记录，证实了网络分区事件。"
+      },
+      {
+        "phase": "resolution",
+        "description": "修复网络分区，并手动干预集群状态以恢复服务。",
+        "actions_taken": [
+          "1. 联系网络团队，修复交换机故障，恢复节点间网络全联通。",
+          "2. 网络恢复后，使用cm_ctl工具强制停止当前冲突的选主流程：`cm_ctl switchover --reset`。",
+          "3. 指定一个健康的DN（如DN1）作为新的主节点，触发一次受控的切换：`cm_ctl switchover -n 1`。",
+          "4. 使用`cm_ctl query -Cvd`确认集群状态恢复为'Normal'，主备关系重建。",
+          "5. 验证业务连接和基本读写功能恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

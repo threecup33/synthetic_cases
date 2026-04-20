@@ -1,0 +1,163 @@
+{
+  "case_id": "C3-RC-03_EP-CLU_L3",
+  "rc_node": {
+    "id": "C3-RC-03",
+    "canonical_name": "表/索引膨胀致空间持续增长"
+  },
+  "entry_point": "EP-CLU",
+  "entry_ob": {
+    "id": "OB-041",
+    "canonical_name": "集群进入不可用状态"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C3-RC-03",
+        "type": "RC",
+        "canonical_name": "表/索引膨胀致空间持续增长",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-027",
+        "type": "OB",
+        "canonical_name": "pg_database_size突增",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-054",
+        "type": "OB",
+        "canonical_name": "DN启动时数据目录I/O错误",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-041",
+        "type": "OB",
+        "canonical_name": "集群进入不可用状态",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C3-RC-03",
+        "to": "OB-027",
+        "mechanism": "由于表/索引膨胀，物理存储空间持续增长，导致数据库整体大小（pg_database_size）快速增加。"
+      },
+      {
+        "from": "OB-027",
+        "to": "OB-024",
+        "mechanism": "数据库文件（数据文件、索引文件）的持续膨胀，最终占满了数据目录所在分区的磁盘空间，导致磁盘使用率达到100%。"
+      },
+      {
+        "from": "OB-024",
+        "to": "OB-054",
+        "mechanism": "磁盘空间耗尽后，数据库进程（DN）在启动或运行中尝试写入新数据或WAL日志时，因无法分配磁盘块而发生I/O错误，进程异常退出。"
+      },
+      {
+        "from": "OB-054",
+        "to": "OB-040",
+        "mechanism": "DN进程因I/O错误退出后，集群管理器（CM）通过心跳检测发现该DN节点下线，并触发告警。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-041",
+        "mechanism": "在分布式部署中，当超过半数的DN节点（多数派）因磁盘满导致的I/O错误而相继下线后，集群因无法满足多数派存活条件而进入不可用状态，拒绝所有读写请求。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C3-RC-01",
+      "wrong_rc_name": "归档进程长期阻塞致WAL无法释放",
+      "supporting_obs": [
+        "OB-024",
+        "OB-025"
+      ],
+      "refutation_evidence": "DBA检查了WAL目录（`pg_xlog`）大小，发现其增长正常，未出现异常堆积。通过查询`pg_stat_archiver`视图，确认`last_failed_time`为NULL，`last_archived_wal`和`last_archived_time`持续更新，表明归档进程运行正常，WAL日志被及时归档和清理。因此排除归档阻塞导致WAL积压占满磁盘的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB集群因表膨胀致磁盘满触发DN下线，集群不可用",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "autovacuum": "on",
+        "autovacuum_vacuum_scale_factor": "0.2",
+        "autovacuum_analyze_scale_factor": "0.1"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发集群状态告警，显示集群状态为“不可用”。应用侧反馈所有数据库连接均失败，业务中断。",
+        "observed_obs": [
+          "OB-041"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先通过集群管理工具检查集群状态，发现超过半数的DN节点状态异常。随后登录到其中一个异常的DN节点进行排查。",
+        "commands_run": [
+          "cm_ctl query -Cvid",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM dbe_perf.global_instance_time;\"",
+          "tail -100 /gaussdb/data/dn1/pg_log/postgresql-*.log"
+        ],
+        "findings": "`cm_ctl query`显示两个DN节点状态为“Down”。检查其中一个DN的日志，发现大量“could not extend file \"base/...\": No space left on device”和“FATAL:  could not write to file \"pg_xlog/...\": No space left on device”错误，最终进程退出。",
+        "observed_obs": [
+          "OB-040",
+          "OB-054"
+        ],
+        "hypotheses_considered": [
+          "C3-RC-01",
+          "C3-RC-03"
+        ],
+        "hypotheses_eliminated": [
+          "C3-RC-01"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "确认磁盘空间耗尽是直接原因后，DBA进一步分析是何种数据占用了大量空间。检查数据库大小和表空间使用情况，定位到具体膨胀的表。",
+        "confirmed_rc": "C3-RC-03",
+        "evidence": "1. 使用`df -h`确认数据盘使用率100%。2. 在幸存的CN节点上，使用`SELECT pg_database_size('业务库');`发现数据库大小在过去一周内增长了300%，远超业务数据增量。3. 查询`dbe_perf.stat_user_tables`，发现核心交易表`t_order`的`n_live_tup`为5000万，`n_dead_tup`高达2亿，且`last_autovacuum`为3天前。4. 使用`pg_relation_size`函数计算该表及其索引大小，发现其物理空间是逻辑数据量的5倍以上，确认存在严重的表与索引膨胀。根本原因是该表存在高频的UPDATE/DELETE操作，而`autovacuum_vacuum_scale_factor`（0.2）设置对于此超大表来说阈值过高，导致autovacuum未能及时触发清理死元组，空间无法回收，持续膨胀直至占满磁盘。"
+      },
+      {
+        "phase": "resolution",
+        "description": "紧急清理磁盘空间，恢复集群，并优化表维护策略。",
+        "actions_taken": [
+          "1. 临时清理服务器其他日志文件，释放少量空间。",
+          "2. 在CN节点使用`gsql`连接，对膨胀最严重的表`t_order`执行`VACUUM FULL`（需在业务低峰期，并评估锁影响）。",
+          "3. 重启因磁盘满退出的DN进程。",
+          "4. 监控`cm_ctl`显示集群状态恢复为“Normal”。",
+          "5. 长期优化：针对`t_order`表设置更小的、基于行数的autovacuum阈值（`ALTER TABLE t_order SET (autovacuum_vacuum_scale_factor = 0.05, autovacuum_vacuum_threshold = 5000);`），并考虑定期在维护窗口执行`REINDEX`。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

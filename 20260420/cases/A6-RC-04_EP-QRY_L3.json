@@ -1,0 +1,162 @@
+{
+  "case_id": "A6-RC-04_EP-QRY_L3",
+  "rc_node": {
+    "id": "A6-RC-04",
+    "canonical_name": "进程等待I/O响应无超时机制"
+  },
+  "entry_point": "EP-QRY",
+  "entry_ob": {
+    "id": "OB-004",
+    "canonical_name": "查询响应时间异常升高"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "A6-RC-04",
+        "type": "RC",
+        "canonical_name": "进程等待I/O响应无超时机制",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-047",
+        "type": "OB",
+        "canonical_name": "strace显示进程卡在系统调用",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-014",
+        "type": "OB",
+        "canonical_name": "线程池队列积压",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-015",
+        "type": "OB",
+        "canonical_name": "活跃线程数达到配置上限",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "A6-RC-04",
+        "to": "OB-047",
+        "mechanism": "数据库后端进程在执行查询时，需要从存储读取数据页。当底层存储（如SAN/NAS）出现I/O响应延迟或故障时，进程在read()/pread()等系统调用上等待，而数据库内核未设置I/O等待超时，导致进程无限期挂起。"
+      },
+      {
+        "from": "OB-047",
+        "to": "OB-005",
+        "mechanism": "由于进程在系统调用层面被挂起，无法继续执行查询逻辑，因此在数据库层面，该查询会话的状态持续显示为‘active’且运行时间不断增长，但没有任何进展。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-014",
+        "mechanism": "线程池模型下，每个活跃查询会占用一个工作线程。被I/O挂起的线程无法释放，导致后续到达的查询请求无法立即获得工作线程，只能在队列中等待，形成积压。"
+      },
+      {
+        "from": "OB-014",
+        "to": "OB-015",
+        "mechanism": "随着越来越多的查询因等待I/O而被挂起，所有配置的工作线程（max_thread_pool_size）逐渐被占满，活跃线程数达到上限，系统无法再分配新的线程处理请求。"
+      },
+      {
+        "from": "OB-015",
+        "to": "OB-004",
+        "mechanism": "当所有工作线程被挂起且队列积压时，新到达的查询请求要么在队列中长时间等待，要么因线程池满而被快速拒绝（取决于配置），导致整体查询响应时间（包括等待时间和执行时间）异常升高，用户体验到服务变慢或超时。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "A6-RC-02",
+      "wrong_rc_name": "长事务未提交持续占用资源",
+      "supporting_obs": [
+        "OB-005",
+        "OB-010"
+      ],
+      "refutation_evidence": "通过 gsql 连接数据库，查询 dbe_perf.session_stat 和 pg_stat_activity，发现长时间运行的会话并非处于事务空闲（idle in transaction）状态，且其 wait_event 并非锁等待。进一步查询 pg_locks 和 pg_stat_activity 的关联信息，未发现这些挂起的会话持有阻塞其他会话的锁。排除了长事务持锁导致阻塞的假设。"
+    }
+  ],
+  "narrative": {
+    "title": "存储I/O无响应致线程池耗尽引发查询超时",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "max_thread_pool_size": "200",
+        "thread_pool_attr": "'16,200,2'"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "应用监控平台触发大量数据库查询超时告警，用户投诉核心业务页面加载缓慢，部分交易失败。DBA登录监控系统，发现多个业务数据库节点的平均查询响应时间（P99）从平时的50ms飙升至10s以上。",
+        "observed_obs": [
+          "OB-004"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录受影响最严重的一个CN节点，使用gsql连接后检查当前活动会话和系统负载。",
+        "commands_run": [
+          "gsql -d postgres -p 25308 -c \"SELECT count(*), state FROM dbe_perf.session_stat GROUP BY state;\"",
+          "gsql -d postgres -p 25308 -c \"SELECT pid, query_start, state, wait_event, query FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start LIMIT 10;\"",
+          "top -H -p `head -1 /gaussdb/data/data_dn1/postmaster.pid`",
+          "gsql -d postgres -p 25308 -c \"SELECT * FROM dbe_perf.thread_wait_status WHERE thread_name like '%Worker%';\""
+        ],
+        "findings": "发现大量会话状态为‘active’，但已运行数分钟至数十分钟，远超正常执行时间（OB-005）。top命令显示数据库进程CPU占用率很低，但线程数很多。thread_wait_status显示大量Worker线程处于‘IO’等待事件。同时，通过gsql执行简单查询（如SELECT 1）也变得非常缓慢，提示线程池可能已满。",
+        "observed_obs": [
+          "OB-005",
+          "OB-014",
+          "OB-015"
+        ],
+        "hypotheses_considered": [
+          "A6-RC-02",
+          "B4-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "A6-RC-02 (长事务持锁)：通过检查pg_stat_activity和pg_locks，未发现idle in transaction会话或明显的锁等待链。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "怀疑是底层I/O问题导致进程挂起。选取一个挂起的后端进程PID，使用strace进行跟踪，并检查存储状态。",
+        "confirmed_rc": "A6-RC-04",
+        "evidence": "执行 `strace -p <pid_of_hung_worker>`，发现进程反复卡在 `pread64` 系统调用上，长时间无返回。同时，运维团队反馈存储阵列的一个控制器出现异常，导致部分LUN的I/O路径响应极慢甚至超时。数据库进程在发起读数据页的I/O请求后，因存储故障无法获得响应，而GaussDB内核在该处未设置I/O超时，导致进程永久挂起（OB-047）。一个接一个的工作线程因此被占用，最终耗尽线程池，引发级联故障。"
+      },
+      {
+        "phase": "resolution",
+        "description": "协调存储团队紧急修复故障控制器，恢复I/O路径。重启受影响的DN实例以释放所有挂起的进程。作为长期改进，评估并测试数据库相关I/O超时参数（如recovery_io_wait_timeout）的适用性，并推动存储层高可用架构优化。",
+        "actions_taken": [
+          "存储团队切换故障控制器，恢复I/O服务。",
+          "使用 cm_ctl 依次重启受影响的DN节点：`cm_ctl restart -n <node_name> -D <data_dir>`。",
+          "监控线程池状态和查询响应时间，确认恢复正常。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

@@ -1,0 +1,168 @@
+{
+  "case_id": "D2-RC-01_EP-DAT_L3",
+  "rc_node": {
+    "id": "D2-RC-01",
+    "canonical_name": "硬件故障致数据页损坏"
+  },
+  "entry_point": "EP-DAT",
+  "entry_ob": {
+    "id": "OB-048",
+    "canonical_name": "数据页checksum校验失败"
+  },
+  "complexity": {
+    "chain_depth": 4,
+    "ob_count": 5,
+    "red_herring_count": 1,
+    "convergence_count": 1,
+    "score": 7,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "D2-RC-01",
+        "type": "RC",
+        "canonical_name": "硬件故障致数据页损坏",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-040",
+        "type": "OB",
+        "canonical_name": "CM检测到DN下线",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-043",
+        "type": "OB",
+        "canonical_name": "集群进入降级运行状态",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-055",
+        "type": "OB",
+        "canonical_name": "备DN拒绝接管",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-048",
+        "type": "OB",
+        "canonical_name": "数据页checksum校验失败",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "D2-RC-01",
+        "to": "OB-056",
+        "mechanism": "磁盘硬件（如SSD/HDD）出现坏块或介质故障，导致GaussDB DN进程在尝试读取或写入损坏的数据页时，因无法处理底层I/O错误而异常崩溃。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-040",
+        "mechanism": "DN进程异常退出后，集群管理器（CM）通过心跳机制检测到该DN节点失活，将其标记为下线状态。"
+      },
+      {
+        "from": "OB-040",
+        "to": "OB-043",
+        "mechanism": "由于一个DN下线，导致该DN所在的复制组（主备）或分片（分布式）可用性受损，集群整体服务能力下降，进入降级运行状态，但其他健康节点仍可提供服务。"
+      },
+      {
+        "from": "OB-043",
+        "to": "OB-055",
+        "mechanism": "集群降级后，运维人员尝试手动触发备DN接管故障主DN的角色。然而，备DN在启动恢复进程时，需要读取主DN的WAL日志并回放以追上数据。"
+      },
+      {
+        "from": "OB-055",
+        "to": "OB-048",
+        "mechanism": "备DN在回放WAL日志或应用增量数据到其本地数据文件时，尝试读取或修改某个特定的数据页。由于该数据页在物理存储上已损坏（根因），其checksum值与存储的内容不匹配，导致备DN的恢复进程因数据完整性校验失败而拒绝接管，并在日志中报出checksum错误。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "D2-RC-02",
+      "wrong_rc_name": "脑裂致主备数据分叉",
+      "supporting_obs": [
+        "OB-043",
+        "OB-055"
+      ],
+      "refutation_evidence": "通过检查CM日志（`cm_ctl query -Cv`）和主备DN的WAL发送/接收状态（`select * from pg_stat_get_wal_senders();` 和 `select * from pg_stat_get_wal_receiver();`），发现故障发生前主备复制链路一直正常，sent_lsn和replay_lsn基本同步，没有出现网络分区导致的双主写入时间窗口。此外，检查故障DN的pg_xlog/目录，未发现因脑裂而产生的异常时间线分叉文件。因此排除脑裂导致数据不一致的可能性。"
+    }
+  ],
+  "narrative": {
+    "title": "分布式GaussDB因磁盘坏块导致数据页损坏及备库接管失败",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 6,
+      "db_version": "GaussDB 6.0",
+      "key_config": {
+        "数据页checksum": "on",
+        "wal_level": "hot_standby",
+        "synchronous_commit": "on"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统告警显示集群状态为“降级”。同时，运维平台收到一条来自DN2备节点的严重告警，日志中频繁出现“invalid page in block %u of relation %s”及“page verification failed, calculated checksum %u but expected %u”的错误信息。",
+        "observed_obs": [
+          "OB-043",
+          "OB-048"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+10m",
+        "description": "DBA登录运维平台，首先使用cm_ctl检查集群状态，确认DN2主节点已下线，集群处于降级模式。尝试通过cm_ctl命令手动启动DN2主节点失败。随后登录DN2备节点，查看其pg_log日志，发现大量checksum校验失败记录，指向同一个数据文件（oid: 16401）的特定数据块。同时，备节点在尝试以主节点模式启动进行数据恢复时，也因同样的checksum错误而中止，并记录“standby reject to promote”。",
+        "commands_run": [
+          "cm_ctl query -Cv",
+          "cm_ctl start -n dn2_primary -D /gaussdb/data/dn2",
+          "tail -100 /gaussdb/data/dn2_standby/pg_log/postgresql-*.log | grep -E '(checksum|invalid page)'",
+          "gsql -p 26000 -d postgres -c \"select * from pg_stat_get_wal_receiver();\""
+        ],
+        "findings": "集群降级，DN2主节点无法启动。DN2备节点日志明确显示特定数据页checksum校验失败，导致其拒绝提升为主。备节点的WAL接收进程状态正常，显示与旧主断开前同步正常。",
+        "observed_obs": [
+          "OB-040",
+          "OB-055",
+          "OB-048"
+        ],
+        "hypotheses_considered": [
+          "D2-RC-01",
+          "D2-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "初步怀疑是脑裂（D2-RC-02）导致主备数据分叉，进而引发checksum不一致。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+45m",
+        "description": "为了排除脑裂，DBA深入检查了CM和DN的日志。CM日志显示DN2主节点是“异常退出”，而非“网络隔离”。进一步分析，在DN2主节点异常退出前的系统日志（/var/log/messages）中，发现了磁盘控制器报出的“I/O error”和“medium error”记录，时间点与DN进程崩溃吻合。使用`smartctl -a /dev/sdb`命令检查承载DN2数据的磁盘，发现多项SMART属性（如Reallocated_Sector_Ct, Current_Pending_Sector）值严重超标，确认存在物理坏块。结合备节点报出的固定数据页错误，根因指向存储硬件故障导致的数据页物理损坏。",
+        "confirmed_rc": "D2-RC-01",
+        "evidence": "1. 操作系统日志（/var/log/messages）在DN2主节点崩溃时刻记录磁盘I/O错误和介质错误。2. SMART工具检测显示磁盘存在大量重映射扇区和待处理坏块，硬件健康状态为FAILED。3. 备节点和尝试恢复的主节点均在同一物理数据块上报checksum失败，且错误位置固定，符合硬件故障导致特定位置数据损坏的特征。"
+      },
+      {
+        "phase": "resolution",
+        "description": "1. 紧急隔离故障节点DN2，避免损坏扩散。使用cm_ctl设置DN2为不可用。2. 由于数据页损坏，常规恢复手段无效。从最近的全量备份（使用gs_basebackup创建）中恢复DN2的数据目录到新的健康磁盘上。3. 利用归档的WAL日志，将恢复的DN2数据追赶到当前时间点（PITR）。4. 将恢复后的DN2作为新的备节点重新加入集群，同步数据。5. 验证数据一致性后，进行主备切换，恢复集群完整状态。6. 更换故障磁盘，并加强磁盘健康状态的监控告警。",
+        "actions_taken": [
+          "cm_ctl set --mode unavailable -n dn2 -D /gaussdb/data/dn2",
+          "更换故障磁盘硬件",
+          "在新磁盘上执行: gs_basebackup -D /new_gaussdb_data/dn2 -h <healthy_dn_host> -p <port> -U replica",
+          "配置recovery.conf并启动恢复进程",
+          "gs_ctl build -b full -D /new_gaussdb_data/dn2",
+          "cm_ctl switchover -n dn2_standby",
+          "部署磁盘SMART监控脚本"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

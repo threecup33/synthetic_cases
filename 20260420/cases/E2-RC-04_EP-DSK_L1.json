@@ -1,0 +1,122 @@
+{
+  "case_id": "E2-RC-04_EP-DSK_L1",
+  "rc_node": {
+    "id": "E2-RC-04",
+    "canonical_name": "网络中断致远程备份失败"
+  },
+  "entry_point": "EP-DSK",
+  "entry_ob": {
+    "id": "OB-024",
+    "canonical_name": "磁盘使用率超过阈值"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E2-RC-04",
+        "type": "RC",
+        "canonical_name": "网络中断致远程备份失败",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-037",
+        "type": "OB",
+        "canonical_name": "归档命令执行失败",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-024",
+        "type": "OB",
+        "canonical_name": "磁盘使用率超过阈值",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E2-RC-04",
+        "to": "OB-037",
+        "mechanism": "数据库配置的归档命令（archive_command）指向远程NFS存储。由于网络中断，归档进程（archiver）无法将已写满的WAL日志文件传输到远程目标路径，导致归档命令持续执行失败。"
+      },
+      {
+        "from": "OB-037",
+        "to": "OB-024",
+        "mechanism": "归档命令失败导致WAL日志文件无法被成功清理。根据GaussDB/openGauss的WAL管理机制，未成功归档的WAL文件会一直保留在pg_xlog（或pg_wal）目录下。随着数据库持续运行产生新的WAL日志，该目录占用的磁盘空间持续增长，最终触发磁盘使用率告警。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "网络中断导致归档失败，进而引发主库磁盘空间耗尽",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "archive_mode": "on",
+        "archive_command": "cp %p /nfs/backup/wal_archive/%f",
+        "wal_keep_segments": "64"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控系统触发告警，显示数据库主节点（Primary）的根分区磁盘使用率超过90%阈值。",
+        "observed_obs": [
+          "OB-024"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录主节点，首先检查数据库目录占用情况，发现pg_xlog目录异常巨大。随后检查数据库日志和归档状态。",
+        "commands_run": [
+          "df -h /",
+          "du -sh /gaussdb/data/db1/pg_xlog",
+          "tail -100 /gaussdb/data/db1/pg_log/postgresql-*.log",
+          "gsql -p 26000 -d postgres -c \"SELECT * FROM pg_stat_archiver;\""
+        ],
+        "findings": "1. 根分区使用率95%。2. pg_xlog目录占用超过200GB。3. 数据库日志中频繁出现 'archive command failed with exit code 1' 错误。4. pg_stat_archiver视图显示 last_failed_time 为当前时间，last_failed_wal 不断更新，但 last_archived_wal 长时间未变，表明归档持续失败。",
+        "observed_obs": [
+          "OB-024",
+          "OB-037"
+        ],
+        "hypotheses_considered": [
+          "E2-RC-01",
+          "E2-RC-04",
+          "C3-RC-01"
+        ],
+        "hypotheses_eliminated": [
+          "E2-RC-01：检查远程NFS挂载点，其剩余空间充足，排除目标路径磁盘满。",
+          "C3-RC-01：归档进程本身并未阻塞，日志显示它在不断尝试执行命令，但命令本身失败。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+15m",
+        "description": "手动测试归档命令，并检查网络连通性，以确认失败原因。",
+        "confirmed_rc": "E2-RC-04",
+        "evidence": "1. 在操作系统层面手动执行配置的归档命令（如 `cp /gaussdb/data/db1/pg_xlog/0000000100000001000000DE /nfs/backup/wal_archive/`），命令卡住后超时失败。2. 使用 `ping` 和 `traceroute` 检查到NFS服务器的网络，发现存在严重丢包和延迟，最终确认是机房之间的专线网络发生中断，导致数据库服务器无法访问远程备份存储。"
+      },
+      {
+        "phase": "resolution",
+        "description": "临时清理空间并修复网络，长期优化归档策略。",
+        "actions_taken": [
+          "紧急联系网络团队修复中断的专线。",
+          "在网络恢复前，为避免磁盘写满导致数据库只读，手动将部分较旧的、未归档的WAL文件移动到其他临时分区（需谨慎评估数据丢失风险，并确保备库同步正常）。",
+          "网络恢复后，观察pg_stat_archiver视图，确认last_archived_wal开始推进，归档恢复正常。",
+          "制定长期预案：增加本地归档作为缓冲，或配置多个归档目标；加强网络链路监控。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

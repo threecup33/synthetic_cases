@@ -1,0 +1,119 @@
+{
+  "case_id": "E3-RC-04_EP-MEM_L1",
+  "rc_node": {
+    "id": "E3-RC-04",
+    "canonical_name": "版本兼容性问题"
+  },
+  "entry_point": "EP-MEM",
+  "entry_ob": {
+    "id": "OB-019",
+    "canonical_name": "OOM Killer触发"
+  },
+  "complexity": {
+    "chain_depth": 2,
+    "ob_count": 2,
+    "red_herring_count": 0,
+    "convergence_count": 1,
+    "score": 3,
+    "level": "L2"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "E3-RC-04",
+        "type": "RC",
+        "canonical_name": "版本兼容性问题",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-056",
+        "type": "OB",
+        "canonical_name": "单DN进程异常退出",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-019",
+        "type": "OB",
+        "canonical_name": "OOM Killer触发",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "E3-RC-04",
+        "to": "OB-056",
+        "mechanism": "在openGauss 5.0.0集群上，使用为openGauss 3.1.0版本设计的gs_basebackup工具执行物理备份。新版本数据库的数据文件格式或内部结构发生变化，导致旧版备份工具在读取数据时，其内存管理逻辑与新版数据库不兼容，在处理特定数据块时触发内存访问越界或无限循环，最终引起备份进程（gs_basebackup）自身内存泄漏并异常崩溃。"
+      },
+      {
+        "from": "OB-056",
+        "to": "OB-019",
+        "mechanism": "备份进程（gs_basebackup）因版本不兼容导致内存泄漏，其RSS（常驻内存集）持续快速增长，迅速耗尽节点的物理内存。当系统物理内存和交换空间（swap）均被占满后，Linux内核的OOM Killer被触发，选择并终止该内存泄漏的gs_basebackup进程以回收内存，防止系统完全僵死。"
+      }
+    ]
+  },
+  "red_herrings": [],
+  "narrative": {
+    "title": "使用不兼容版本备份工具导致进程内存泄漏触发OOM",
+    "environment": {
+      "cluster_type": "分布式",
+      "node_count": 3,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_process_memory": "32GB",
+        "shared_buffers": "8GB"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "DBA收到监控系统告警，显示集群中一个数据节点（DN）所在服务器的物理内存使用率在短时间内飙升至99%，随后触发OOM Killer。告警信息显示被终止的进程名为`gs_basebackup`。",
+        "observed_obs": [
+          "OB-019"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA登录到发生OOM的节点，首先检查系统日志（/var/log/messages）确认OOM事件详情，然后检查数据库进程状态和备份任务。",
+        "commands_run": [
+          "grep -i 'killed process' /var/log/messages | tail -5",
+          "ps aux | grep gaussdb",
+          "ps aux | grep gs_basebackup",
+          "cm_ctl query -Cvd",
+          "free -h"
+        ],
+        "findings": "1. 系统日志确认`gs_basebackup`进程因占用过多内存被OOM Killer终止。2. 当前已无`gs_basebackup`进程运行。3. `cm_ctl query`显示所有DN进程状态正常，集群运行无异常。4. 系统内存使用已恢复正常。5. 进一步查询备份任务日志，发现该备份任务在OOM发生前刚刚启动不久。",
+        "observed_obs": [],
+        "hypotheses_considered": [
+          "C2-RC-03",
+          "C2-RC-04"
+        ],
+        "hypotheses_eliminated": [
+          "C2-RC-03 (长连接内存泄漏未释放)：备份进程`gs_basebackup`是短连接工具，任务结束后进程即退出，不符合长连接特征。",
+          "C2-RC-04 (进程动态内存持续增长未释放)：虽然现象符合，但需要定位是哪个进程以及为何会内存泄漏。初步怀疑是备份工具本身的问题。"
+        ]
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+25m",
+        "description": "DBA检查备份脚本和工具版本，并与数据库版本进行比对。",
+        "confirmed_rc": "E3-RC-04",
+        "evidence": "1. 执行 `gs_basebackup -V` 检查备份工具版本，输出显示为 `gs_basebackup (openGauss) 3.1.0`。2. 通过 `gsql -d postgres -c 'select version();'` 确认数据库版本为 `openGauss 5.0.0`。3. 查阅官方文档，确认 openGauss 5.0.0 在数据页格式、WAL记录等方面进行了不向后兼容的优化，要求备份/恢复工具必须使用匹配的主版本号（5.x）。使用 3.1.0 版本的 `gs_basebackup` 访问 5.0.0 的数据文件，存在未定义的兼容性风险。4. 复盘备份日志，发现进程在崩溃前正在读取某个特定表的数据文件。综合判断，根因是使用了与数据库主版本不兼容的备份工具执行物理备份，导致工具进程内部处理错误，引发内存泄漏并最终被OOM Killer清除。"
+      },
+      {
+        "phase": "resolution",
+        "description": "停止使用不兼容的备份工具，升级备份环境。",
+        "actions_taken": [
+          "立即停止所有使用旧版本（3.1.0）`gs_basebackup`工具的定时备份任务。",
+          "从官方渠道获取与生产环境数据库版本（openGauss 5.0.0）完全一致的安装包。",
+          "在备份服务器上部署 openGauss 5.0.0 客户端工具，包括 `gs_basebackup`、`gsql` 等。",
+          "使用新版本的 `gs_basebackup` 工具执行一次全量备份测试，验证备份过程正常且无内存异常增长。",
+          "更新运维手册和自动化脚本，明确备份工具版本必须与目标数据库主版本严格一致。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}

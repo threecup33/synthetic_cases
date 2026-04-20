@@ -1,0 +1,227 @@
+{
+  "case_id": "C5-RC-04_EP-NET_L4",
+  "rc_node": {
+    "id": "C5-RC-04",
+    "canonical_name": "网络设备配置不当（限速/双工）"
+  },
+  "entry_point": "EP-NET",
+  "entry_ob": {
+    "id": "OB-032",
+    "canonical_name": "网络带宽使用率接近上限"
+  },
+  "complexity": {
+    "chain_depth": 5,
+    "ob_count": 7,
+    "red_herring_count": 2,
+    "convergence_count": 2,
+    "score": 11,
+    "level": "L3"
+  },
+  "causal_graph": {
+    "nodes": [
+      {
+        "id": "C5-RC-04",
+        "type": "RC",
+        "canonical_name": "网络设备配置不当（限速/双工）",
+        "role": "root_cause"
+      },
+      {
+        "id": "B1-RC-10",
+        "type": "RC",
+        "canonical_name": "连接数过高致资源争抢",
+        "role": "root_cause"
+      },
+      {
+        "id": "OB-033",
+        "type": "OB",
+        "canonical_name": "网络设备丢包率上升",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-034",
+        "type": "OB",
+        "canonical_name": "主备复制延迟持续升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-035",
+        "type": "OB",
+        "canonical_name": "WAL sender进程断开",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-004",
+        "type": "OB",
+        "canonical_name": "查询响应时间异常升高",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-005",
+        "type": "OB",
+        "canonical_name": "语句长时间running无进展",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-018",
+        "type": "OB",
+        "canonical_name": "pg_stat_activity显示大量active查询",
+        "role": "intermediate"
+      },
+      {
+        "id": "OB-032",
+        "type": "OB",
+        "canonical_name": "网络带宽使用率接近上限",
+        "role": "surface"
+      }
+    ],
+    "edges": [
+      {
+        "from": "C5-RC-04",
+        "to": "OB-033",
+        "mechanism": "网络交换机端口被错误配置为半双工模式，导致数据包在发送和接收时发生冲突，引发大量丢包和重传。"
+      },
+      {
+        "from": "OB-033",
+        "to": "OB-034",
+        "mechanism": "主备节点间WAL日志传输因丢包重传而效率低下，备库接收WAL日志的速度远低于主库生成速度，导致复制延迟持续增长。"
+      },
+      {
+        "from": "OB-034",
+        "to": "OB-035",
+        "mechanism": "备库长时间无法追平主库，主库的WAL sender进程因发送缓冲区积压和网络超时而频繁断开连接。"
+      },
+      {
+        "from": "OB-035",
+        "to": "OB-032",
+        "mechanism": "WAL sender进程断开后，主库会尝试重新建立连接并快速重传积压的WAL日志，这种突发性的重传流量瞬间占满网络带宽。"
+      },
+      {
+        "from": "B1-RC-10",
+        "to": "OB-018",
+        "mechanism": "应用连接池配置过大，导致大量并发连接涌入数据库，pg_stat_activity视图显示大量状态为‘active’的会话。"
+      },
+      {
+        "from": "OB-018",
+        "to": "OB-004",
+        "mechanism": "大量活跃查询并发执行，争抢CPU、内存和I/O资源，导致单个查询的平均响应时间显著升高。"
+      },
+      {
+        "from": "OB-004",
+        "to": "OB-005",
+        "mechanism": "部分复杂查询因资源争抢和网络延迟（等待结果集返回给客户端）而长时间处于‘running’状态，无法完成。"
+      },
+      {
+        "from": "OB-005",
+        "to": "OB-032",
+        "mechanism": "大量长时间运行的查询持续占用连接，并不断向客户端返回数据，这些持续的数据流叠加在一起，构成了稳定的高网络带宽占用。"
+      }
+    ]
+  },
+  "red_herrings": [
+    {
+      "wrong_rc_id": "C5-RC-01",
+      "wrong_rc_name": "大量数据复制/迁移占用带宽",
+      "supporting_obs": [
+        "OB-032"
+      ],
+      "refutation_evidence": "通过查询 `dbe_perf.session_stat` 和 `pg_stat_activity`，未发现长时间运行的 `gs_dump`、`gs_basebackup` 或 `COPY` 等数据迁移进程。同时检查后台任务日志，确认近期无计划内的数据迁移作业。"
+    },
+    {
+      "wrong_rc_id": "C5-RC-02",
+      "wrong_rc_name": "主备同步数据量突增",
+      "supporting_obs": [
+        "OB-032",
+        "OB-034"
+      ],
+      "refutation_evidence": "通过 `gsql` 连接主库查询 `pg_stat_replication`，发现 `sent_lsn` 和 `write_lsn` 差距并不大，说明WAL生成速率正常。进一步检查业务表，未发现有大事务或批量数据写入的迹象，排除了因业务写入突增导致WAL日志量暴涨的可能。"
+    }
+  ],
+  "narrative": {
+    "title": "网络双工模式错误与高并发叠加导致带宽持续饱和及复制异常",
+    "environment": {
+      "cluster_type": "主备",
+      "node_count": 2,
+      "db_version": "openGauss 5.0.0",
+      "key_config": {
+        "max_connections": "1000",
+        "wal_sender_timeout": "60s",
+        "replconninfo1": "localhost=192.168.1.10 localport=5432 remotehost=192.168.1.11 remoteport=5432"
+      }
+    },
+    "sections": [
+      {
+        "phase": "alert",
+        "timestamp_offset": "T+0m",
+        "description": "监控平台触发告警，显示数据库主备节点间网络链路带宽使用率持续超过95%，告警级别为严重。",
+        "observed_obs": [
+          "OB-032"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+5m",
+        "description": "DBA首先登录数据库主机，使用系统命令和数据库视图进行初步排查。怀疑是数据迁移或主备同步异常。",
+        "commands_run": [
+          "iftop -i eth0 -P",
+          "gsql -d postgres -c \"SELECT pid, usename, application_name, client_addr, state, query FROM pg_stat_activity WHERE state='active' AND backend_type='client backend';\"",
+          "gsql -d postgres -c \"SELECT pid, application_name, sent_lsn, write_lsn, flush_lsn, replay_lsn, sync_state, sync_priority FROM pg_stat_replication;\""
+        ],
+        "findings": "1. `iftop` 显示 `eth0` 网卡双向流量均很高。2. `pg_stat_activity` 显示有超过300个活跃的客户端查询。3. `pg_stat_replication` 显示备库的 `replay_lsn` 严重落后于 `sent_lsn`，且 `sync_state` 在 `async` 和 `disconnected` 间跳动。",
+        "observed_obs": [
+          "OB-018",
+          "OB-034",
+          "OB-035"
+        ],
+        "hypotheses_considered": [
+          "C5-RC-01",
+          "C5-RC-02"
+        ],
+        "hypotheses_eliminated": [
+          "C5-RC-01：未发现数据迁移进程。",
+          "C5-RC-02：主库WAL生成速率平稳，非业务写入导致。"
+        ]
+      },
+      {
+        "phase": "investigation",
+        "timestamp_offset": "T+20m",
+        "description": "排除数据迁移和业务写入突增后，开始深入分析网络质量和应用行为。发现应用响应变慢，并检查网络设备配置。",
+        "commands_run": [
+          "ping -c 100 -f 192.168.1.11",
+          "ethtool eth0 | grep -E \"Speed|Duplex\"",
+          "gsql -d postgres -c \"SELECT count(*), state FROM pg_stat_activity GROUP BY state;\"",
+          "netstat -s | grep -E \"segments retransmited|packet errors\""
+        ],
+        "findings": "1. `ping` 测试显示有约15%的丢包率。2. `ethtool` 显示 `eth0` 协商速度为 `1000Mb/s`，但双工模式为 `Half`（半双工）。3. `netstat` 显示TCP重传报文段数量异常高。4. 应用侧反馈多个查询超时。检查数据库，发现部分简单查询也执行缓慢。",
+        "observed_obs": [
+          "OB-033",
+          "OB-004",
+          "OB-005"
+        ],
+        "hypotheses_considered": [
+          "B1-RC-10",
+          "C5-RC-04"
+        ],
+        "hypotheses_eliminated": []
+      },
+      {
+        "phase": "root_cause",
+        "timestamp_offset": "T+35m",
+        "description": "结合所有证据，确认根本原因有两个，且相互影响，共同导致了网络带宽饱和的表象。",
+        "confirmed_rc": "C5-RC-04, B1-RC-10",
+        "evidence": "1. **网络设备配置不当 (C5-RC-04)**：`ethtool` 输出确认为半双工模式，`ping` 丢包和 `netstat` 重传数据证实了网络层存在严重冲突和效率低下，这是导致主备复制延迟和WAL sender断连的直接原因。2. **连接数过高 (B1-RC-10)**：`pg_stat_activity` 显示活跃连接数远超正常业务水平，应用连接池配置过大，产生了大量并发查询，这些查询本身消耗带宽，并在网络质量差的情况下恶化了排队和超时问题。两个根因的效应在网络带宽使用率（OB-032）上汇聚叠加。"
+      },
+      {
+        "phase": "resolution",
+        "description": "分两步实施修复：首先修复网络配置，然后优化应用连接。",
+        "actions_taken": [
+          "1. 联系网络管理员，将连接数据库服务器的交换机端口强制设置为全双工（Full Duplex）模式。",
+          "2. 在数据库服务器上重启网络服务或重启网卡，使新配置生效。",
+          "3. 通知应用团队，将数据库连接池的最大连接数从1000下调至合理的200。",
+          "4. 观察 `pg_stat_replication` 和网络监控，确认复制延迟消失，带宽使用率恢复正常水平。"
+        ]
+      }
+    ]
+  },
+  "new_ob_candidates": [],
+  "mode": "direct"
+}
